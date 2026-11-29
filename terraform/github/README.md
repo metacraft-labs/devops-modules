@@ -325,7 +325,8 @@ See [`tf-bootstrap.example.nix`](./tf-bootstrap.example.nix) and
 ## `governance.nix` — GitHub governance engine
 
 Maps a declarative **governance model** (repositories, memberships, teams,
-branch protection, Environments, Actions permissions/variables, issue labels)
+branch protection, Environments, Actions permissions/variables/access levels,
+issue labels)
 plus a **secret manifest** and the GitHub-encrypted **payloads** rendered by
 `github-governance-secrets-render` into `github_*` Terraform resources, and
 exposes the rich `output` block the bootstrap helper reads. It is the engine
@@ -493,6 +494,36 @@ and guessing could strip privileges or invent them.
 
 [`tests/test-org-wide-team-grants.sh`](./tests/test-org-wide-team-grants.sh)
 covers the expansion, both precedence directions, and both throws.
+
+### Actions access from other repositories (`actionsRepositoryAccessLevels`)
+
+A private or internal repository's actions and reusable workflows are usable
+from other repositories only as far as its "Actions > General > Access" setting
+allows. At `none`, the default for a new private repository, a caller's
+`uses: <owner>/<repo>/.github/workflows/<file>@<ref>` fails at workflow
+resolution
+([GitHub docs](https://docs.github.com/en/actions/sharing-automations/sharing-actions-and-workflows-with-your-organization)).
+The optional `actionsRepositoryAccessLevels` list governs it:
+
+```nix
+actionsRepositoryAccessLevels = [
+  { repository = "shared-ci"; accessLevel = "organization"; }  # none | user | organization | enterprise
+];
+```
+
+Each row renders one `github_actions_repository_access_level` (importable by
+bare repository name) and the model gains the
+`github_governance_actions_repository_access_level_count` output. A model
+without rows renders exactly as before. The list is sparse: name only the
+repositories whose level you govern. Removing a row destroys the resource, and
+the provider's delete sets the level back to `none`, so removal revokes the
+access.
+
+The render throws on an unknown level, on a repository listed twice, on one the
+model does not know, on an archived one, and on a public one: GitHub answers 422
+for a public repository, whose actions every repository may use already.
+[`tests/test-actions-repository-access-level.sh`](./tests/test-actions-repository-access-level.sh)
+covers the shape, the absent-list identity and each rejection.
 
 ### Security posture the engine models
 
