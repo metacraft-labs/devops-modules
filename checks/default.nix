@@ -71,6 +71,7 @@
     ./gosti-serve-migrate-state.nix
     ./gosti-serve-survives-incus-blip.nix
     ./gosti-serve-win-libvirt.nix
+    ./gosti-serve-busy-not-restarted.nix
     ./runner-label-taxonomy.nix
     ./s3-artifact-store.nix
     ./repro-binary-cache-systemd.nix
