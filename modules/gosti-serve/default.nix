@@ -650,6 +650,34 @@
           '';
         };
 
+        allowRunquotaClasses = mkOption {
+          # gosti's own rule for a RunQuota class name; a name it would refuse
+          # at start fails evaluation here instead of crash-looping the unit.
+          type = types.listOf (types.strMatching "[A-Za-z0-9_-]{1,64}");
+          default = [ ];
+          example = [ "ci" ];
+          description = ''
+            RunQuota reservation classes whose sockets callers may forward a
+            per-job Incus container to (`run --ephemeral --backend incus
+            --incus-share-host-runquota --incus-runquota-host-socket
+            <dir>/class-<class>.sock`). Exported to the daemon as
+            `GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES` (comma-separated), the
+            environment form of `serve --allow-runquota-class`.
+
+            Empty (default) exports nothing, and serve keeps its own default:
+            a caller may forward a container only to the RunQuota daemon's
+            shared endpoint, never to a class socket. A gosti that predates
+            the variable ignores it, so setting this before a host's gosti
+            moves forward is harmless.
+
+            The serve user must also be able to reach the socket: it needs the
+            `runquota` group in {option}`extraGroups` (asserted) to enter the
+            rendezvous directory, and the class socket must admit it: owned by
+            the serve user, or in the rendezvous directory's group with mode
+            0660 (the forwarder carries that one gid and no other), or 0666.
+          '';
+        };
+
         openFilesLimit = mkOption {
           type = types.int;
           default = 8192;
@@ -828,6 +856,20 @@
               not be exposed on a public interface.
             '';
           }
+          {
+            # A class socket is useless to a serve daemon that cannot reach
+            # the RunQuota rendezvous directory, which the `runquota` group
+            # owns. Asserted rather than added implicitly: the group belongs
+            # to the RunQuota deployment, and a unit naming a group the host
+            # lacks fails to start.
+            assertion = cfg.allowRunquotaClasses == [ ] || lib.elem "runquota" cfg.extraGroups;
+            message = ''
+              services.gosti-serve.allowRunquotaClasses is set, but
+              services.gosti-serve.extraGroups lacks "runquota": the daemon
+              cannot reach the RunQuota rendezvous directory to forward a
+              container to a class socket. Add "runquota" to extraGroups.
+            '';
+          }
         ];
 
         users.users.${cfg.user} = {
@@ -977,7 +1019,12 @@
             Environment = [
               "HOME=/var/lib/${runtimeDir}"
               "GOSTI_EPHEMERAL_LABEL_DIR=${labelDir}"
-            ];
+            ]
+            # Only when classes are allowed, so a host that allows none keeps
+            # a byte-identical unit.
+            ++ optional (
+              cfg.allowRunquotaClasses != [ ]
+            ) "GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES=${lib.concatStringsSep "," cfg.allowRunquotaClasses}";
 
             # ---- systemd hardening (mirrors the garm incus-strict posture) ----
             NoNewPrivileges = true;
