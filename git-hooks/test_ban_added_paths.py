@@ -64,6 +64,20 @@ class BanAddedPathsTest(unittest.TestCase):
         git(self.repo, "add", rel)
         self.assertEqual(self.run_hook(rel), 1)
 
+    @unittest.expectedFailure
+    def test_recording_renamed_into_a_ct_path_is_refused(self):
+        """A rename to a `*.ct` path adds a recording at that path.
+
+        Staged as `R100`, not `A`, so the `--diff-filter=A` candidate list
+        never sees it. Expected to fail until the candidate list also takes
+        renames and copies (`--diff-filter=ACR`); the fix removes the marker.
+        """
+        rel = self.write("rec/fresh.txt")
+        git(self.repo, "add", rel)
+        git(self.repo, "commit", "-qm", "base")
+        git(self.repo, "mv", rel, "rec/fresh.ct")
+        self.assertEqual(self.run_hook("rec/fresh.ct"), 1)
+
     # -- the legitimate cases that must be accepted ----------------------
     def test_modified_preexisting_recording_is_accepted(self):
         """The property that makes this adoptable without a flag day.
