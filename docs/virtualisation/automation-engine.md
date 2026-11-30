@@ -65,6 +65,10 @@ health_check:
 
 ## Command Reference
 
+[YAML-AUTOMATION-SCHEMA.md](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md)
+defines the config format: every command, its fields and the allowed key and
+modifier names. This section shows the commands in use.
+
 ### Wait Commands
 
 Wait for text to appear on screen before proceeding.
@@ -97,16 +101,17 @@ Click on text found via OCR.
 - click:
     text: 'Agree'
     index: -1 # Click last occurrence
-    xoffset: 50 # Offset from text center
-    yoffset: 0
+    offset: # Offset from text center
+      x: 50
+      y: 0
 ```
 
 **Parameters:**
 
 - `text` (required): Text to click on
 - `index` (optional): Which occurrence to click (0 = first, -1 = last)
-- `xoffset` (optional): Horizontal offset from text center in pixels
-- `yoffset` (optional): Vertical offset from text center in pixels
+- `offset.x` (optional): Horizontal offset from text center in pixels
+- `offset.y` (optional): Vertical offset from text center in pixels
 
 ### Click at Coordinates
 
@@ -172,7 +177,9 @@ Press key combinations.
     key: enter
 ```
 
-**Available modifiers:** `cmd`, `ctrl`, `alt`, `shift`
+**Modifiers:** the names in
+[YAML-AUTOMATION-SCHEMA.md, "Hotkeys"](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md#7-hotkeys-key-combinations).
+The Windows key is `super`.
 
 ### Delay Commands
 
@@ -366,7 +373,7 @@ boot_commands:
   - delay: 2
   - type: 'OOBE\BYPASSNRO'
   - key: enter
-  - delay: 30  # VM will reboot
+  - delay: 30 # VM will reboot
 
   # After reboot, continue with local account
   - wait:
@@ -379,7 +386,7 @@ boot_commands:
 
   # Create local account
   - wait:
-      text: 'Who's going to use this device'
+      text: "Who's going to use this device"
   - type: 'agent'
   - click: 'Next'
   - delay: 2
@@ -421,7 +428,7 @@ boot_commands:
 
   # Enable OpenSSH Server
   - hotkey:
-      modifiers: [win]
+      modifiers: [super]
       key: r
   - delay: 1
   - type: 'powershell -Command "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic"'
