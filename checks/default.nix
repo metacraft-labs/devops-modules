@@ -96,5 +96,6 @@
     ./setup-nix-transfer-resilience.nix
     ./terraform-ci-matrix.nix
     ./vm-automation-darwin-builder-invocation.nix
+    ./vm-images-macos-release-mapping.nix
   ];
 }

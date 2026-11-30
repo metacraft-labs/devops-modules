@@ -7,10 +7,14 @@ These configs use VNC + OCR to interact with the GUI during unattended setup.
 
 ### macOS
 
-- **macos-ventura.yml** - macOS Ventura (13.x) Setup Assistant automation
-- **macos-sonoma.yml** - macOS Sonoma (14.x) Setup Assistant automation
-- **macos-sequoia.yml** - macOS Sequoia (15.x) Setup Assistant automation
-- **macos-tahoe.yml** - macOS Tahoe (16.x) Setup Assistant automation
+- **macos-ventura.yml** - macOS Ventura Setup Assistant automation
+- **macos-sonoma.yml** - macOS Sonoma Setup Assistant automation
+- **macos-sequoia.yml** - macOS Sequoia Setup Assistant automation
+- **macos-tahoe.yml** - macOS Tahoe Setup Assistant automation
+
+The major version of each release is in the
+[macOS Release Names](../../../docs/virtualisation/vm-images.md#macos-release-names)
+table.
 
 ### Windows
 
