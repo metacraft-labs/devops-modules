@@ -405,10 +405,31 @@ boot_commands:
   - click: 'Next'
   - delay: 2
 
-  # Security questions (skip with empty answers)
+  # Security questions: three, each picked from its drop-down and answered
   - wait:
-      text: 'security questions'
-  # ... handle security questions
+      text: 'Choose a security question'
+      timeout: 120
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 2
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 2
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 5
 
   # Privacy settings - decline all
   - wait:
@@ -426,12 +447,23 @@ boot_commands:
       text: 'Recycle Bin'
       timeout: 300
 
-  # Enable OpenSSH Server
+  # Enable OpenSSH Server from an elevated PowerShell. Add-WindowsCapability
+  # and Set-Service need Administrator, and Add-WindowsCapability -Online
+  # downloads the capability from Windows Update, so the guest needs network
+  # access at this point (only the OOBE network screen was skipped).
   - hotkey:
       modifiers: [super]
       key: r
-  - delay: 1
-  - type: 'powershell -Command "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic"'
+  - delay: 2
+  - type: 'powershell'
+  - hotkey:
+      modifiers: [ctrl, shift]
+      key: enter # Run as Administrator
+  - delay: 3
+  - key: left # Select "Yes" in the UAC prompt
+  - key: enter
+  - delay: 3
+  - type: 'Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service -Name sshd -StartupType Automatic; Start-Service sshd'
   - key: enter
   - delay: 30
 
