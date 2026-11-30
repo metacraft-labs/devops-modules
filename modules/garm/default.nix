@@ -327,6 +327,14 @@
         + optionalString (p.remote.incusReprobuildStoreGuestPath != "") ''
           incus_reprobuild_store_guest_path = "${tomlStr p.remote.incusReprobuildStoreGuestPath}"
         ''
+        # The host RunQuota grant, likewise omitted when off: a serve host
+        # whose gosti predates the flags would refuse the create.
+        + optionalString p.remote.incusShareHostRunquota ''
+          incus_share_host_runquota = true
+        ''
+        + optionalString (p.remote.incusRunquotaHostSocket != "") ''
+          incus_runquota_host_socket = "${tomlStr p.remote.incusRunquotaHostSocket}"
+        ''
         + optionalString (p.remote.incusProfiles != [ ]) ''
           incus_profiles = ${builtins.toJSON p.remote.incusProfiles}
         ''
@@ -2882,6 +2890,41 @@
                       (gosti `--incus-reprobuild-store-guest-path`). Empty
                       mirrors the host path. Requires
                       `remote.incusReprobuildStore`.
+                    '';
+                  };
+                  incusShareHostRunquota = mkOption {
+                    type = types.bool;
+                    default = false;
+                    description = ''
+                      Lease from the SERVING host's RunQuota daemon, for a
+                      remote Incus provider. When true, the provider appends
+                      gosti's fixed `--incus-share-host-runquota` flag, and the
+                      serving host's gosti adds a proxy device that listens in
+                      each per-job container at the standard RunQuota socket
+                      path and forwards to the host daemon as the serve
+                      daemon's user, so builds in the container lease from the
+                      host budget. No session is forwarded: a job chooses its
+                      own session inside the guest. The serving host needs a
+                      gosti that knows the flag (an older one refuses the
+                      create), and its serve user must be able to reach the
+                      RunQuota socket. Rejected for non-remote providers and
+                      non-Incus targets.
+                    '';
+                  };
+                  incusRunquotaHostSocket = mkOption {
+                    type = types.str;
+                    default = "";
+                    example = "/run/runquota/class-ci.sock";
+                    description = ''
+                      The host socket each container's RunQuota rendezvous
+                      forwards to (gosti `--incus-runquota-host-socket`): the
+                      daemon's endpoint or a class socket beside it, so the
+                      container's builds run in that class. The serve daemon
+                      admits a class socket only for a class on its
+                      `services.gosti-serve.allowRunquotaClasses` list. Empty
+                      (default) uses the daemon's endpoint. Absolute, clean
+                      and at most 107 bytes. Requires
+                      `remote.incusShareHostRunquota`.
                     '';
                   };
                   incusLimitsCpu = mkOption {
@@ -5481,6 +5524,35 @@
             ++ lib.mapAttrsToList (n: p: {
               assertion = p.remote.incusReprobuildStoreGuestPath == "" || p.remote.incusReprobuildStore != "";
               message = "services.garm.providers.${n}.remote.incusReprobuildStoreGuestPath requires remote.incusReprobuildStore.";
+            }) cfg.providers
+            ++ lib.mapAttrsToList (n: p: {
+              assertion =
+                (!p.remote.incusShareHostRunquota && p.remote.incusRunquotaHostSocket == "")
+                || (providerIsRemote p && p.remote.targetBackend == "incus");
+              message = "services.garm.providers.${n}.remote.incusShareHostRunquota/incusRunquotaHostSocket require backend = \"remote\" and remote.targetBackend = \"incus\"; they map only to gosti --incus-share-host-runquota/--incus-runquota-host-socket on the Incus ephemeral path.";
+            }) cfg.providers
+            ++ lib.mapAttrsToList (n: p: {
+              assertion = p.remote.incusRunquotaHostSocket == "" || p.remote.incusShareHostRunquota;
+              message = "services.garm.providers.${n}.remote.incusRunquotaHostSocket requires remote.incusShareHostRunquota.";
+            }) cfg.providers
+            ++ lib.mapAttrsToList (n: p: {
+              assertion =
+                let
+                  s = p.remote.incusRunquotaHostSocket;
+                in
+                s == ""
+                || (
+                  lib.hasPrefix "/" s
+                  && !lib.hasSuffix "/" s
+                  && !lib.hasInfix "//" s
+                  && !lib.hasInfix "/./" s
+                  && !lib.hasInfix "/../" s
+                  && !lib.hasSuffix "/." s
+                  && !lib.hasSuffix "/.." s
+                  # sun_path holds 107 bytes plus the NUL (unix(7)).
+                  && builtins.stringLength s <= 107
+                );
+              message = "services.garm.providers.${n}.remote.incusRunquotaHostSocket must be an absolute, clean path of at most 107 bytes (the provider forwards it verbatim, and a Unix socket path can be no longer).";
             }) cfg.providers
             ++ lib.mapAttrsToList (n: p: {
               assertion =

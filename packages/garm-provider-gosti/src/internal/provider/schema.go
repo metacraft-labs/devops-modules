@@ -69,6 +69,15 @@ const configJSONSchema = `{
 					"default": false,
 					"description": "Remote Incus only: append the fixed gosti --incus-nested-kvm grant, which maps only host /dev/kvm at guest /dev/kvm, verifies exact mode 0666, and opens it read-write. Device path and mode are not configurable. Default false preserves the existing remote create argv."
 				},
+				"incus_share_host_runquota": {
+					"type": "boolean",
+					"default": false,
+					"description": "Remote Incus only: append the fixed gosti --incus-share-host-runquota grant, so each per-job container's builds lease from the serving host's RunQuota daemon through a proxy device. No session is forwarded; the job sets its own. The serving host's gosti must know the flag. Default false preserves the existing remote create argv."
+				},
+				"incus_runquota_host_socket": {
+					"type": "string",
+					"description": "Remote Incus only, with incus_share_host_runquota: the host socket the guest's RunQuota rendezvous forwards to, the daemon's endpoint or a class socket beside it (eg /run/runquota/class-ci.sock; the serve daemon must allow the class). Absolute and clean. Empty uses the daemon's endpoint."
+				},
 				"incus_profiles": {
 					"type": "array",
 					"items": {"type": "string", "minLength": 1},

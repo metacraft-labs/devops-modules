@@ -819,3 +819,83 @@ func TestRemoteCreateNonIncusTargetsNeverReceiveSharedStores(t *testing.T) {
 		})
 	}
 }
+
+// TestRemoteCreateIncusHostRunQuotaFollowsSharedStores proves the host
+// RunQuota grant: --incus-share-host-runquota (and the host socket the guest's
+// rendezvous forwards to, when one is configured) is forwarded only when the
+// operator opts in, after the shared stores and before the resource caps. The
+// provider never sends a session: the job's session is set per job inside the
+// guest, not per container. Unset emits nothing, so a host whose gosti
+// predates the flags keeps receiving an argv it accepts.
+func TestRemoteCreateIncusHostRunQuotaFollowsSharedStores(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		share  bool
+		socket string
+		flags  []string
+	}{
+		{name: "unset emits nothing", flags: nil},
+		// A socket without the grant is refused by config validation; a
+		// directly constructed backend must still send neither flag, since
+		// gosti refuses --incus-runquota-host-socket on its own.
+		{name: "socket without share emits nothing", socket: "/run/runquota/class-ci.sock", flags: nil},
+		{name: "share uses the daemon endpoint", share: true,
+			flags: []string{"--incus-share-host-runquota"}},
+		{name: "share with a class socket", share: true, socket: "/run/runquota/class-ci.sock",
+			flags: []string{"--incus-share-host-runquota",
+				"--incus-runquota-host-socket", "/run/runquota/class-ci.sock"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, fs, closeFn := newFakeBackend(t, "incus", 0)
+			defer closeFn()
+			b.IncusShareHostNixStore = true
+			b.IncusShareHostRunQuota = tc.share
+			b.IncusRunQuotaHostSocket = tc.socket
+			b.IncusLimitsCPU = 6
+
+			if _, err := b.Create(context.Background(), CreateArgs{Name: "job-rq"}); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			want := []string{"run", "--ephemeral", "--backend", "incus", "--baseline", "job-rq",
+				"--incus-share-host-nix-store"}
+			want = append(want, tc.flags...)
+			want = append(want, "--cpus", "6", "--keep", "--log-format", "json")
+			if !reflect.DeepEqual(fs.execArgv[0], want) {
+				t.Fatalf("create argv=%v want exact %v", fs.execArgv[0], want)
+			}
+			for _, a := range fs.execArgv[0] {
+				if a == "--incus-runquota-session" {
+					t.Fatalf("create argv carries a per-container session: %v", fs.execArgv[0])
+				}
+			}
+			if err := b.Delete(context.Background(), "job-rq"); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			wantDelete := []string{"ephemeral-destroy", "--backend", "incus", "--baseline", "job-rq", "--log-format", "json"}
+			if !reflect.DeepEqual(fs.execArgv[1], wantDelete) {
+				t.Fatalf("delete argv=%v want exact %v", fs.execArgv[1], wantDelete)
+			}
+		})
+	}
+}
+
+// TestRemoteCreateNonIncusTargetsNeverReceiveHostRunQuota: the grant is
+// Incus-only even if a RemoteBackend is constructed with it set directly.
+func TestRemoteCreateNonIncusTargetsNeverReceiveHostRunQuota(t *testing.T) {
+	for _, target := range []string{"libvirt", "tart-linux-arm", "noop"} {
+		t.Run(target, func(t *testing.T) {
+			b, fs, closeFn := newFakeBackend(t, target, 0)
+			defer closeFn()
+			b.IncusShareHostRunQuota = true
+			b.IncusRunQuotaHostSocket = "/run/runquota/class-ci.sock"
+			if _, err := b.Create(context.Background(), CreateArgs{Name: "job-x"}); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			for _, a := range fs.execArgv[0] {
+				if strings.Contains(a, "runquota") {
+					t.Fatalf("%s create argv carries a RunQuota element %q: %v", target, a, fs.execArgv[0])
+				}
+			}
+		})
+	}
+}

@@ -56,6 +56,8 @@ top@{ ... }:
           incusShareHostNixStore = true;
           incusReprobuildStore = "/var/lib/reprobuild/shared-store";
           incusReprobuildStoreGuestPath = "/srv/repro-store";
+          incusShareHostRunquota = true;
+          incusRunquotaHostSocket = "/run/runquota/class-ci.sock";
           incusProfiles = [
             "default"
             "ci-store"
@@ -103,6 +105,37 @@ top@{ ... }:
           incusReprobuildStoreGuestPath = "/srv/repro-store";
         }
       );
+      badRunquotaTarget = mkSystem (
+        remoteProvider "libvirt" {
+          incusShareHostRunquota = true;
+        }
+      );
+      badRunquotaSocketOnly = mkSystem (
+        remoteProvider "incus" {
+          incusRunquotaHostSocket = "/run/runquota/class-ci.sock";
+        }
+      );
+      badRunquotaSocket =
+        socket:
+        mkSystem (
+          remoteProvider "incus" {
+            incusShareHostRunquota = true;
+            incusRunquotaHostSocket = socket;
+          }
+        );
+      # Each must be refused by the clean-path rule alone.
+      uncleanRunquotaSockets = [
+        "run/runquota/class-ci.sock"
+        "/run/runquota/../runquota/class-ci.sock"
+        "/run/runquota/./class-ci.sock"
+        "/run//runquota/class-ci.sock"
+        "/run/runquota/"
+        "/"
+        # 108 bytes: one past a Unix socket path's limit.
+        ("/" + lib.concatStrings (lib.replicate 107 "a"))
+      ];
+      # 107 bytes: the longest accepted.
+      longestRunquotaSocket = badRunquotaSocket ("/" + lib.concatStrings (lib.replicate 106 "a"));
       badNonRemote = mkSystem {
         backend = "libvirt";
         remote = {
@@ -117,6 +150,7 @@ top@{ ... }:
       kvmMessage = "remote.incusNestedKvm requires backend = \"remote\" and remote.targetBackend = \"incus\"";
       limitsMessage = "remote.incusLimitsCpu/incusLimitsMemoryMb require backend = \"remote\" and remote.targetBackend = \"incus\"";
       profilesMessage = "remote.incusProfiles requires backend = \"remote\" and remote.targetBackend = \"incus\"";
+      runquotaMessage = "remote.incusShareHostRunquota/incusRunquotaHostSocket require backend = \"remote\" and remote.targetBackend = \"incus\"";
       storesMessage = "remote.incusShareHostNixStore/incusReprobuildStore/incusReprobuildStoreGuestPath require backend = \"remote\" and remote.targetBackend = \"incus\"";
       isExactFailure =
         needle: config:
@@ -164,7 +198,27 @@ top@{ ... }:
             (
               !isExactFailure "incusReprobuildStoreGuestPath requires remote.incusReprobuildStore" badGuestPathOnly
             )
-            "a reprobuild guest path without a store was not refused exactly once: ${toString (failedMessages badGuestPathOnly)}";
+            "a reprobuild guest path without a store was not refused exactly once: ${toString (failedMessages badGuestPathOnly)}"
+        ++
+          lib.optional (!isExactFailure runquotaMessage badRunquotaTarget)
+            "remote host RunQuota did not fail exactly once for targetBackend=libvirt: ${toString (failedMessages badRunquotaTarget)}"
+        ++
+          lib.optional
+            (
+              !isExactFailure "incusRunquotaHostSocket requires remote.incusShareHostRunquota" badRunquotaSocketOnly
+            )
+            "a RunQuota host socket without the grant was not refused exactly once: ${toString (failedMessages badRunquotaSocketOnly)}"
+        ++ lib.concatMap (
+          socket:
+          lib.optional
+            (
+              !isExactFailure "incusRunquotaHostSocket must be an absolute, clean path" (badRunquotaSocket socket)
+            )
+            "the unclean RunQuota host socket ${socket} was not refused exactly once: ${toString (failedMessages (badRunquotaSocket socket))}"
+        ) uncleanRunquotaSockets
+        ++ lib.optional (
+          failedMessages longestRunquotaSocket != [ ]
+        ) "a 107-byte RunQuota host socket was refused: ${toString (failedMessages longestRunquotaSocket)}";
     in
     {
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -191,7 +245,7 @@ top@{ ... }:
 
               grep -Fx '[remote]' "$default_config"
               grep -Fx 'target_backend = "incus"' "$default_config"
-              if grep -Eq '^incus_(security_nesting|nested_kvm|limits_cpu|limits_memory_mb|profiles|share_host_nix_store|reprobuild_store|reprobuild_store_guest_path)[[:space:]]*=' "$default_config"; then
+              if grep -Eq '^incus_(security_nesting|nested_kvm|limits_cpu|limits_memory_mb|profiles|share_host_nix_store|reprobuild_store|reprobuild_store_guest_path|share_host_runquota|runquota_host_socket)[[:space:]]*=' "$default_config"; then
                 echo "default remote provider rendered an unrequested Incus capability" >&2
                 cat "$default_config" >&2
                 exit 1
@@ -206,12 +260,14 @@ top@{ ... }:
               grep -Fx 'incus_limits_cpu = 6' "$enabled_config"
               grep -Fx 'incus_limits_memory_mb = 16384' "$enabled_config"
               grep -Fx 'incus_profiles = ["default","ci-store"]' "$enabled_config"
-              # PM2/PM3 land in the [remote] table (after its header), the
+              # PM2/PM3 and the host RunQuota grant land in the [remote] table (after its header), the
               # table garm-provider-gosti reads remote.* from.
               remote_line="$(grep -nFx '[remote]' "$enabled_config" | cut -d: -f1)"
               for key in 'incus_share_host_nix_store = true' \
                 'incus_reprobuild_store = "/var/lib/reprobuild/shared-store"' \
-                'incus_reprobuild_store_guest_path = "/srv/repro-store"'; do
+                'incus_reprobuild_store_guest_path = "/srv/repro-store"' \
+                'incus_share_host_runquota = true' \
+                'incus_runquota_host_socket = "/run/runquota/class-ci.sock"'; do
                 line="$(grep -nFx "$key" "$enabled_config" | cut -d: -f1)"
                 test -n "$line"
                 test "$line" -gt "$remote_line"
