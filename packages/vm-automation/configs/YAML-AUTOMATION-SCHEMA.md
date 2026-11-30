@@ -34,6 +34,19 @@ health_check:
   command: "sw_vers"  # Command to run for health check
 ```
 
+## Execution
+
+The runner executes `boot_commands` in order, one at a time. A command that
+cannot complete ends the run: a `wait` whose text has not appeared when its
+`timeout` expires, a `click` whose text is not on screen, or a VNC or OCR
+error. The remaining commands and the health check do not run, and the runner
+exits with a non-zero status. There is no conditional command: a config that
+expects one of several screens waits for text that each of them shows.
+
+`max_install_time` bounds the whole run, from the VNC connection through the
+last health-check attempt, including `boot_wait`, delays, OCR and the health
+check's retries. A run that exceeds it ends the same way as a failed command.
+
 ## Command Types
 
 ### 1. Wait for Text (OCR-based)

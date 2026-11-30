@@ -494,17 +494,21 @@ When text appears multiple times (e.g., "Agree" in license AND button):
     index: 0
 ```
 
-### Coordinate Fallback
+### Clicking at Coordinates
 
-When OCR fails to recognize text reliably:
+A `wait` that times out ends the run
+([Execution](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md#execution)),
+so a config has no "try OCR, else click" fallback. When OCR cannot read a
+control reliably, wait for other text that identifies the same screen, then
+click the control's known position:
 
 ```yaml
-# First try OCR
+# Identify the screen by text OCR reads reliably
 - wait:
-    text: 'Continue'
-    timeout: 10
+    text: 'Terms and Conditions'
+    timeout: 60
 
-# If that fails, use known coordinates
+# Click the control OCR cannot read
 - click_at:
     x: 960
     y: 900
@@ -528,8 +532,8 @@ Add delays after actions that trigger UI changes:
 OCR may not perfectly match text. Try:
 
 1. **Partial text**: Use shorter, unique substrings
-2. **Coordinates**: Fall back to known positions
-3. **Multiple attempts**: Retry with delays
+2. **Coordinates**: Identify the screen by other text, then use `click_at`
+3. **Longer timeouts**: `wait` polls OCR until its timeout expires
 
 ### Screen Resolution
 
