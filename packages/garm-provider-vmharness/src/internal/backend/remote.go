@@ -98,6 +98,11 @@ type RemoteBackend struct {
 	// ephemeral path applies as `limits.cpu` / `limits.memory` before start.
 	IncusLimitsCPU      int
 	IncusLimitsMemoryMB int
+	// IncusCPUIdle / IncusMemoryLowMB map only to gosti `--incus-cpu-idle` /
+	// `--incus-memory-low-mb` (cgroup cpu.idle and memory.low on the per-job
+	// container). false/0 = unset, emitting nothing.
+	IncusCPUIdle     bool
+	IncusMemoryLowMB int
 	// LibvirtUEFILoader / LibvirtUEFINVRAMTemplate / LibvirtCPUs /
 	// LibvirtMemoryMB are trusted provider-admin settings for the remote
 	// libvirt recipe (empty/0 = unset). They map only to vm-harness's
@@ -202,6 +207,13 @@ var ephemeralRecipe = remoteRecipe{
 			}
 			if backend.IncusLimitsMemoryMB > 0 {
 				argv = append(argv, "--memory-mb", strconv.Itoa(backend.IncusLimitsMemoryMB))
+			}
+			// Scheduling class and reclaim protection, likewise absent when unset.
+			if backend.IncusCPUIdle {
+				argv = append(argv, "--incus-cpu-idle")
+			}
+			if backend.IncusMemoryLowMB > 0 {
+				argv = append(argv, "--incus-memory-low-mb", strconv.Itoa(backend.IncusMemoryLowMB))
 			}
 		}
 		// Remote libvirt: UEFI firmware and per-job size. Unset emits nothing,
