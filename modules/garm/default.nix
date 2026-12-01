@@ -325,6 +325,13 @@
         + optionalString (p.remote.incusLimitsMemoryMb > 0) ''
           incus_limits_memory_mb = ${toString p.remote.incusLimitsMemoryMb}
         ''
+        # Scheduling class and reclaim protection, likewise omitted when unset.
+        + optionalString p.remote.incusCpuIdle ''
+          incus_cpu_idle = true
+        ''
+        + optionalString (p.remote.incusMemoryLowMb > 0) ''
+          incus_memory_low_mb = ${toString p.remote.incusMemoryLowMb}
+        ''
         # Remote libvirt firmware + per-job size, likewise omitted when unset.
         + optionalString (p.remote.libvirtUefiLoader != null) ''
           libvirt_uefi_loader = "${p.remote.libvirtUefiLoader}"
@@ -2843,6 +2850,33 @@
                       and target rules as `incusLimitsCpu`.
                     '';
                   };
+                  incusCpuIdle = mkOption {
+                    type = types.bool;
+                    default = false;
+                    description = ''
+                      Run every per-job container of a remote Incus provider at
+                      cgroup `cpu.idle = 1` (gosti `--incus-cpu-idle`): it gets
+                      CPU only when no normal task wants it, and every core
+                      nobody else uses. This is how one provider's jobs yield to
+                      another's on the same host without a core held idle
+                      (infra docs/CI-Runner-Priority.md). UNLIKE `incusLimitsCpu`,
+                      a gosti serve daemon without the flag refuses the create,
+                      so enable it only after every serve host runs a gosti
+                      that has it. Remote Incus providers only.
+                    '';
+                  };
+                  incusMemoryLowMb = mkOption {
+                    type = types.ints.unsigned;
+                    default = 0;
+                    example = 12288;
+                    description = ''
+                      MiB of each per-job container's working set protected from
+                      reclaim (cgroup `memory.low`, gosti
+                      `--incus-memory-low-mb`). 0 (default) sets nothing. At
+                      most `incusLimitsMemoryMb` when that is set. Same rollout
+                      and target rules as `incusCpuIdle`.
+                    '';
+                  };
                   libvirtUefiLoader = mkOption {
                     type = types.nullOr types.str;
                     default = null;
@@ -5354,6 +5388,17 @@
                 (p.remote.incusLimitsCpu == 0 && p.remote.incusLimitsMemoryMb == 0)
                 || (providerIsRemote p && p.remote.targetBackend == "incus");
               message = "services.garm.providers.${n}.remote.incusLimitsCpu/incusLimitsMemoryMb require backend = \"remote\" and remote.targetBackend = \"incus\"; they map only to vm-harness --cpus/--memory-mb on the Incus ephemeral path.";
+            }) cfg.providers
+            ++ lib.mapAttrsToList (n: p: {
+              assertion =
+                (!p.remote.incusCpuIdle && p.remote.incusMemoryLowMb == 0)
+                || (providerIsRemote p && p.remote.targetBackend == "incus");
+              message = "services.garm.providers.${n}.remote.incusCpuIdle/incusMemoryLowMb require backend = \"remote\" and remote.targetBackend = \"incus\"; they map only to gosti --incus-cpu-idle/--incus-memory-low-mb on the Incus ephemeral path.";
+            }) cfg.providers
+            ++ lib.mapAttrsToList (n: p: {
+              assertion =
+                p.remote.incusLimitsMemoryMb == 0 || p.remote.incusMemoryLowMb <= p.remote.incusLimitsMemoryMb;
+              message = "services.garm.providers.${n}.remote.incusMemoryLowMb (${toString p.remote.incusMemoryLowMb}) exceeds remote.incusLimitsMemoryMb (${toString p.remote.incusLimitsMemoryMb}): memory.low cannot protect more than the container may hold.";
             }) cfg.providers
             ++ lib.mapAttrsToList (n: p: {
               assertion =

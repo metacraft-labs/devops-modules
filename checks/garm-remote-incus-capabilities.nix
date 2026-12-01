@@ -53,6 +53,8 @@ top@{ ... }:
           incusNestedKvm = true;
           incusLimitsCpu = 6;
           incusLimitsMemoryMb = 16384;
+          incusCpuIdle = true;
+          incusMemoryLowMb = 12288;
           incusShareHostNixStore = true;
           incusReprobuildStore = "/var/lib/reprobuild/shared-store";
           incusReprobuildStoreGuestPath = "/srv/repro-store";
@@ -65,6 +67,17 @@ top@{ ... }:
       badLimitsTarget = mkSystem (
         remoteProvider "libvirt" {
           incusLimitsCpu = 6;
+        }
+      );
+      badIdleTarget = mkSystem (
+        remoteProvider "libvirt" {
+          incusCpuIdle = true;
+        }
+      );
+      badMemoryLowAboveCap = mkSystem (
+        remoteProvider "incus" {
+          incusLimitsMemoryMb = 8192;
+          incusMemoryLowMb = 12288;
         }
       );
       badProfilesTarget = mkSystem (remoteProvider "noop" { incusProfiles = [ "ci-store" ]; });
@@ -116,6 +129,7 @@ top@{ ... }:
       securityMessage = "remote.incusSecurityNesting requires backend = \"remote\" and remote.targetBackend = \"incus\"";
       kvmMessage = "remote.incusNestedKvm requires backend = \"remote\" and remote.targetBackend = \"incus\"";
       limitsMessage = "remote.incusLimitsCpu/incusLimitsMemoryMb require backend = \"remote\" and remote.targetBackend = \"incus\"";
+      idleMessage = "remote.incusCpuIdle/incusMemoryLowMb require backend = \"remote\" and remote.targetBackend = \"incus\"";
       profilesMessage = "remote.incusProfiles requires backend = \"remote\" and remote.targetBackend = \"incus\"";
       storesMessage = "remote.incusShareHostNixStore/incusReprobuildStore/incusReprobuildStoreGuestPath require backend = \"remote\" and remote.targetBackend = \"incus\"";
       isExactFailure =
@@ -144,6 +158,12 @@ top@{ ... }:
         ++
           lib.optional (!isExactFailure limitsMessage badLimitsTarget)
             "remote.incusLimitsCpu did not fail exactly once for targetBackend=libvirt: ${toString (failedMessages badLimitsTarget)}"
+        ++
+          lib.optional (!isExactFailure idleMessage badIdleTarget)
+            "remote.incusCpuIdle did not fail exactly once for targetBackend=libvirt: ${toString (failedMessages badIdleTarget)}"
+        ++
+          lib.optional (!isExactFailure "exceeds remote.incusLimitsMemoryMb" badMemoryLowAboveCap)
+            "remote.incusMemoryLowMb above incusLimitsMemoryMb was not refused exactly once: ${toString (failedMessages badMemoryLowAboveCap)}"
         ++ lib.optional (
           !isExactFailure profilesMessage badProfilesTarget
         ) "remote profiles did not fail exactly once for targetBackend=noop"
@@ -188,7 +208,7 @@ top@{ ... }:
 
               grep -Fx '[remote]' "$default_config"
               grep -Fx 'target_backend = "incus"' "$default_config"
-              if grep -Eq '^incus_(security_nesting|nested_kvm|limits_cpu|limits_memory_mb|profiles|share_host_nix_store|reprobuild_store|reprobuild_store_guest_path)[[:space:]]*=' "$default_config"; then
+              if grep -Eq '^incus_(security_nesting|nested_kvm|limits_cpu|limits_memory_mb|cpu_idle|memory_low_mb|profiles|share_host_nix_store|reprobuild_store|reprobuild_store_guest_path)[[:space:]]*=' "$default_config"; then
                 echo "default remote provider rendered an unrequested Incus capability" >&2
                 cat "$default_config" >&2
                 exit 1
@@ -202,6 +222,8 @@ top@{ ... }:
               test "$nesting_line" -lt "$kvm_line"
               grep -Fx 'incus_limits_cpu = 6' "$enabled_config"
               grep -Fx 'incus_limits_memory_mb = 16384' "$enabled_config"
+              grep -Fx 'incus_cpu_idle = true' "$enabled_config"
+              grep -Fx 'incus_memory_low_mb = 12288' "$enabled_config"
               grep -Fx 'incus_profiles = ["default","ci-store"]' "$enabled_config"
               # PM2/PM3 land in the [remote] table (after its header), the
               # table garm-provider-gosti reads remote.* from.
