@@ -210,15 +210,21 @@ func TestRemoteCreateIncusCapabilityFlagOrderAndDeleteIsolation(t *testing.T) {
 
 func TestRemoteCreateIncusResourceLimitsFollowCapabilities(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		cpus     int
-		memoryMB int
-		suffix   []string
+		name        string
+		cpus        int
+		memoryMB    int
+		cpuIdle     bool
+		memoryLowMB int
+		suffix      []string
 	}{
 		{name: "unset emits nothing", suffix: nil},
 		{name: "cpu only", cpus: 6, suffix: []string{"--cpus", "6"}},
 		{name: "memory only", memoryMB: 16384, suffix: []string{"--memory-mb", "16384"}},
 		{name: "both in fixed order", cpus: 6, memoryMB: 16384, suffix: []string{"--cpus", "6", "--memory-mb", "16384"}},
+		{name: "cpu idle", cpuIdle: true, suffix: []string{"--incus-cpu-idle"}},
+		{name: "memory low", memoryLowMB: 12288, suffix: []string{"--incus-memory-low-mb", "12288"}},
+		{name: "all four in fixed order", cpus: 6, memoryMB: 24576, cpuIdle: true, memoryLowMB: 12288,
+			suffix: []string{"--cpus", "6", "--memory-mb", "24576", "--incus-cpu-idle", "--incus-memory-low-mb", "12288"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, fs, closeFn := newFakeBackend(t, "incus", 0)
@@ -226,6 +232,8 @@ func TestRemoteCreateIncusResourceLimitsFollowCapabilities(t *testing.T) {
 			b.IncusSecurityNesting = true
 			b.IncusLimitsCPU = tc.cpus
 			b.IncusLimitsMemoryMB = tc.memoryMB
+			b.IncusCPUIdle = tc.cpuIdle
+			b.IncusMemoryLowMB = tc.memoryLowMB
 
 			if _, err := b.Create(context.Background(), CreateArgs{Name: "job-lim"}); err != nil {
 				t.Fatalf("Create: %v", err)

@@ -171,6 +171,22 @@ type RemoteConfig struct {
 	// `limits.memory = <n>MiB`. Same rules as IncusLimitsCPU.
 	IncusLimitsMemoryMB int `toml:"incus_limits_memory_mb"`
 
+	// IncusCPUIdle runs every remote Incus per-job container's cgroup at
+	// cpu.idle = 1, via gosti `--incus-cpu-idle`: the container gets CPU only
+	// when no normal task wants it, and every core nobody else uses. It is how
+	// one provider's jobs yield to another's without any core held idle (infra
+	// docs/CI-Runner-Priority.md). false (default) emits nothing.
+	//
+	// UNLIKE `--cpus`, a gosti serve daemon older than the flag refuses the
+	// create, so enable it only once every serve host runs a gosti that has it.
+	IncusCPUIdle bool `toml:"incus_cpu_idle"`
+
+	// IncusMemoryLowMB, when > 0, protects that many MiB of each container's
+	// working set from reclaim (cgroup memory.low), via gosti
+	// `--incus-memory-low-mb`. Same rollout rule as IncusCPUIdle, and at most
+	// IncusLimitsMemoryMB when that is set.
+	IncusMemoryLowMB int `toml:"incus_memory_low_mb"`
+
 	// LibvirtUEFILoader / LibvirtUEFINVRAMTemplate are the OVMF code firmware
 	// and vars template, as paths ON THE REMOTE HOST, for a remote libvirt
 	// provider. They map only to gosti `--uefi-loader` /
@@ -216,7 +232,8 @@ func (r *RemoteConfig) HasLibvirtSettings() bool {
 
 // HasIncusLimits reports whether any per-job Incus resource cap is set.
 func (r *RemoteConfig) HasIncusLimits() bool {
-	return r.IncusLimitsCPU != 0 || r.IncusLimitsMemoryMB != 0
+	return r.IncusLimitsCPU != 0 || r.IncusLimitsMemoryMB != 0 ||
+		r.IncusCPUIdle || r.IncusMemoryLowMB != 0
 }
 
 // HasIncusSharedStores reports whether any remote PM2/PM3 shared-store
@@ -620,12 +637,15 @@ func (c *Config) Validate() error {
 		(c.Backend != BackendRemote || c.Remote.TargetBackend != string(BackendIncus)) {
 		return fmt.Errorf("remote Incus capabilities incus_security_nesting/incus_nested_kvm require backend %q with remote.target_backend %q", BackendRemote, BackendIncus)
 	}
-	if c.Remote != nil && (c.Remote.IncusLimitsCPU < 0 || c.Remote.IncusLimitsMemoryMB < 0) {
-		return fmt.Errorf("remote incus_limits_cpu/incus_limits_memory_mb must be >= 0")
+	if c.Remote != nil && (c.Remote.IncusLimitsCPU < 0 || c.Remote.IncusLimitsMemoryMB < 0 || c.Remote.IncusMemoryLowMB < 0) {
+		return fmt.Errorf("remote incus_limits_cpu/incus_limits_memory_mb/incus_memory_low_mb must be >= 0")
 	}
 	if c.Remote != nil && c.Remote.HasIncusLimits() &&
 		(c.Backend != BackendRemote || c.Remote.TargetBackend != string(BackendIncus)) {
-		return fmt.Errorf("remote incus_limits_cpu/incus_limits_memory_mb require backend %q with remote.target_backend %q", BackendRemote, BackendIncus)
+		return fmt.Errorf("remote incus_limits_cpu/incus_limits_memory_mb/incus_cpu_idle/incus_memory_low_mb require backend %q with remote.target_backend %q", BackendRemote, BackendIncus)
+	}
+	if c.Remote != nil && c.Remote.IncusLimitsMemoryMB > 0 && c.Remote.IncusMemoryLowMB > c.Remote.IncusLimitsMemoryMB {
+		return fmt.Errorf("remote incus_memory_low_mb (%d) exceeds incus_limits_memory_mb (%d): memory.low cannot protect more than the container may hold", c.Remote.IncusMemoryLowMB, c.Remote.IncusLimitsMemoryMB)
 	}
 	if c.Remote != nil && (c.Remote.LibvirtCPUs < 0 || c.Remote.LibvirtMemoryMB < 0) {
 		return fmt.Errorf("remote libvirt_cpus/libvirt_memory_mb must be >= 0")

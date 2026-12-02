@@ -176,6 +176,8 @@ func NewWithConfig(cfg *config.Config) (*Provider, error) {
 			IncusProfiles:                 append([]string(nil), cfg.Remote.IncusProfiles...),
 			IncusLimitsCPU:                cfg.Remote.IncusLimitsCPU,
 			IncusLimitsMemoryMB:           cfg.Remote.IncusLimitsMemoryMB,
+			IncusCPUIdle:                  cfg.Remote.IncusCPUIdle,
+			IncusMemoryLowMB:              cfg.Remote.IncusMemoryLowMB,
 			LibvirtUEFILoader:             cfg.Remote.LibvirtUEFILoader,
 			LibvirtUEFINVRAMTemplate:      cfg.Remote.LibvirtUEFINVRAMTemplate,
 			LibvirtCPUs:                   cfg.Remote.LibvirtCPUs,
