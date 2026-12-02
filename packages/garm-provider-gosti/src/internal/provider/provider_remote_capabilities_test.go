@@ -272,7 +272,9 @@ func TestConfigSchemaPinsRemoteIncusCapabilityBoundary(t *testing.T) {
 		"incus_limits_memory_mb",
 		"incus_nested_kvm",
 		"incus_profiles",
+		"incus_runquota_host_socket",
 		"incus_security_nesting",
+		"incus_share_host_runquota",
 		"request_timeout_sec",
 		"target_backend",
 		"tart_cpus",
@@ -291,7 +293,7 @@ func TestConfigSchemaPinsRemoteIncusCapabilityBoundary(t *testing.T) {
 	if profiles.Type != "array" || string(profiles.Default) != "[]" {
 		t.Fatalf("remote profiles schema=%+v want array default []", profiles)
 	}
-	for _, key := range []string{"incus_security_nesting", "incus_nested_kvm"} {
+	for _, key := range []string{"incus_security_nesting", "incus_nested_kvm", "incus_share_host_runquota"} {
 		prop, ok := remote.Properties[key]
 		if !ok {
 			t.Fatalf("remote schema missing %q", key)
@@ -362,5 +364,35 @@ func TestGuestSizeReachesGostiBackends(t *testing.T) {
 	}
 	if b.TartCPUs != 4 || b.TartMemoryMB != 12288 || b.TartDiskGB != 100 {
 		t.Fatalf("remote Tart size was not propagated: %+v", b)
+	}
+}
+
+// The host RunQuota grant parsed from the provider config reaches the remote
+// backend, and is refused on construction for a non-Incus target.
+func TestRemoteIncusHostRunQuotaReachesBackend(t *testing.T) {
+	p, err := NewWithConfig(&config.Config{
+		Backend: config.BackendRemote,
+		Remote: &config.RemoteConfig{
+			Endpoint: "runner.example.test:8873", TargetBackend: "incus", AuthToken: "test-token",
+			IncusShareHostRunQuota:  true,
+			IncusRunQuotaHostSocket: "/run/runquota/class-ci.sock",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := p.backend.(*backend.RemoteBackend)
+	if !b.IncusShareHostRunQuota || b.IncusRunQuotaHostSocket != "/run/runquota/class-ci.sock" {
+		t.Fatalf("host RunQuota grant was not propagated: %+v", b)
+	}
+
+	if _, err := NewWithConfig(&config.Config{
+		Backend: config.BackendRemote,
+		Remote: &config.RemoteConfig{
+			Endpoint: "runner.example.test:8873", TargetBackend: "libvirt", AuthToken: "test-token",
+			IncusShareHostRunQuota: true,
+		},
+	}); err == nil {
+		t.Fatal("host RunQuota grant accepted for a libvirt target")
 	}
 }

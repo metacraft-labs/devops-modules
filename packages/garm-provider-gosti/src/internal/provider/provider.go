@@ -65,6 +65,9 @@ func NewWithConfig(cfg *config.Config) (*Provider, error) {
 		if err := cfg.Remote.ValidateIncusSharedStores(cfg.Backend); err != nil {
 			return nil, err
 		}
+		if err := cfg.Remote.ValidateIncusHostRunQuota(cfg.Backend); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Remote != nil && (cfg.Remote.IncusSecurityNesting || cfg.Remote.IncusNestedKvm) &&
 		(cfg.Backend != config.BackendRemote || cfg.Remote.TargetBackend != string(config.BackendIncus)) {
@@ -173,6 +176,8 @@ func NewWithConfig(cfg *config.Config) (*Provider, error) {
 			IncusShareHostNixStore:        cfg.Remote.IncusShareHostNixStore,
 			IncusReprobuildStore:          cfg.Remote.IncusReprobuildStore,
 			IncusReprobuildStoreGuestPath: cfg.Remote.IncusReprobuildStoreGuestPath,
+			IncusShareHostRunQuota:        cfg.Remote.IncusShareHostRunQuota,
+			IncusRunQuotaHostSocket:       cfg.Remote.IncusRunQuotaHostSocket,
 			IncusProfiles:                 append([]string(nil), cfg.Remote.IncusProfiles...),
 			IncusLimitsCPU:                cfg.Remote.IncusLimitsCPU,
 			IncusLimitsMemoryMB:           cfg.Remote.IncusLimitsMemoryMB,

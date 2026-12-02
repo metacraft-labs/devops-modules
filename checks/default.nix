@@ -68,9 +68,11 @@
     ./gosti-serve-inventory-textfile.nix
     ./gosti-serve-darwin-posture.nix
     ./gosti-serve-identity.nix
+    ./gosti-serve-runquota-classes.nix
     ./gosti-serve-migrate-state.nix
     ./gosti-serve-survives-incus-blip.nix
     ./gosti-serve-win-libvirt.nix
+    ./gosti-serve-busy-not-restarted.nix
     ./runner-label-taxonomy.nix
     ./s3-artifact-store.nix
     ./repro-binary-cache-systemd.nix
@@ -93,5 +95,6 @@
     ./secret-integration
     ./setup-nix-transfer-resilience.nix
     ./terraform-ci-matrix.nix
+    ./vm-automation-darwin-builder-invocation.nix
   ];
 }

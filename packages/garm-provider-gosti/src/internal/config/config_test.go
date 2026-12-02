@@ -517,3 +517,77 @@ incus_reprobuild_store_guest_path = "/srv/../etc"`, match: "absolute, clean"},
 		})
 	}
 }
+
+func TestRemoteIncusHostRunQuotaParseAndValidate(t *testing.T) {
+	t.Setenv(DefaultAuthTokenEnv, "")
+	const head = `
+backend = "remote"
+[remote]
+endpoint = "runner.example.test:8873"
+auth_token = "t"
+`
+	cfg, err := ParseBytes([]byte(head + `target_backend = "incus"
+`))
+	if err != nil {
+		t.Fatalf("default remote config rejected: %v", err)
+	}
+	if cfg.Remote.IncusShareHostRunQuota || cfg.Remote.IncusRunQuotaHostSocket != "" {
+		t.Fatalf("host RunQuota must default off: %+v", cfg.Remote)
+	}
+
+	cfg, err = ParseBytes([]byte(head + `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "/run/runquota/class-ci.sock"
+`))
+	if err != nil {
+		t.Fatalf("remote host RunQuota config rejected: %v", err)
+	}
+	if !cfg.Remote.IncusShareHostRunQuota || cfg.Remote.IncusRunQuotaHostSocket != "/run/runquota/class-ci.sock" {
+		t.Fatalf("remote host RunQuota options did not parse: %+v", cfg.Remote)
+	}
+
+	// Exactly 107 bytes is the longest socket path accepted.
+	longest := "/" + strings.Repeat("a", 106)
+	if _, err := ParseBytes([]byte(head + `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "` + longest + `"
+`)); err != nil {
+		t.Fatalf("a 107-byte socket path was refused: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		body  string
+		match string
+	}{
+		{name: "share on libvirt", body: `target_backend = "libvirt"
+incus_share_host_runquota = true`, match: `remote.target_backend "incus"`},
+		{name: "socket on tart", body: `target_backend = "tart-linux-arm"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "/run/runquota/class-ci.sock"`, match: `remote.target_backend "incus"`},
+		{name: "socket without share", body: `target_backend = "incus"
+incus_runquota_host_socket = "/run/runquota/class-ci.sock"`, match: "requires incus_share_host_runquota"},
+		{name: "relative socket", body: `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "run/runquota/class-ci.sock"`, match: "absolute, clean"},
+		{name: "unclean socket", body: `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "/run/runquota/../runquota/class-ci.sock"`, match: "absolute, clean"},
+		{name: "root socket", body: `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "/"`, match: "absolute, clean"},
+		{name: "socket longer than sun_path", body: `target_backend = "incus"
+incus_share_host_runquota = true
+incus_runquota_host_socket = "/` + strings.Repeat("a", 107) + `"`, match: "longer than a Unix socket path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseBytes([]byte(head + tc.body + "\n"))
+			if err == nil {
+				t.Fatalf("invalid remote host RunQuota config accepted")
+			}
+			if !strings.Contains(err.Error(), tc.match) {
+				t.Fatalf("error %q does not mention %q", err, tc.match)
+			}
+		})
+	}
+}

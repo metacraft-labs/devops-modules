@@ -261,6 +261,50 @@ The remote counterparts of the local `incusShareHostNixStore`,
 Every serving host needs a gosti that knows these flags before a provider
 sets them: an older one refuses the create.
 
+### Remote Incus containers and the host RunQuota daemon
+
+Two more `remote` options let builds in each per-job container lease from the
+serving host's RunQuota daemon. They follow the same
+`backend = "remote"` / `remote.targetBackend = "incus"` rule and the same
+omit-when-unset rendering:
+
+- `incusShareHostRunquota` (default `false`) maps only to
+  `--incus-share-host-runquota`. The serving host's gosti adds a proxy device
+  that listens in the container at the standard RunQuota socket path
+  (`/run/runquota/runquotad.sock`) and forwards to the host daemon, connecting
+  as the serve daemon's user. The provider sends no session: each job chooses
+  its own inside the guest, so every container lease is attributed to the
+  serve user and grouped by the job's session.
+- `incusRunquotaHostSocket` (default `""`) maps only to
+  `--incus-runquota-host-socket <path>` and requires `incusShareHostRunquota`.
+  It names the host socket the container forwards to. gosti accepts only the
+  daemon's endpoint (the serve process's `RUNQUOTA_SOCKET`, else
+  `/run/runquota/runquotad.sock`) or a class socket beside it,
+  `class-<class>.sock` in the same directory, compared verbatim. On a class
+  socket the container's builds run in that class. Empty uses the endpoint.
+  The path must be absolute, clean and at most 107 bytes (the Unix socket path
+  limit). The module and the provider check only that form; the serving
+  gosti refuses any other path when the container is created.
+
+What the serving host needs before a provider sets them:
+
+- a gosti that knows the flags (gosti `0832f21` or later on its `agents`
+  branch); an older one refuses the create;
+- a RunQuota daemon that admits clients from a container's user and pid
+  namespaces;
+- the `runquota` group in `services.gosti-serve.extraGroups`, so the
+  forwarder can enter the rendezvous directory;
+- for a class socket: the class listed in
+  `services.gosti-serve.allowRunquotaClasses` (serve admits no class socket
+  by default; the module asserts the `runquota` group when the list is
+  non-empty), and a class socket the forwarder can open. Incus's forwarder
+  connects as the `gosti-serve` user with a single gid, the rendezvous
+  directory's, and no supplementary groups, so the socket must be owned by
+  `gosti-serve`, or belong to the rendezvous directory's group with mode
+  `0660`, or be `0666`; a socket whose group is any other group refuses it.
+  Owning it by `gosti-serve` with mode `0660` lets a second group (the
+  runner accounts') claim the class too.
+
 The older permissive `extra_specs` schema still advertises similarly named
 local-Incus keys for compatibility, although the provider does not currently
 consume them. This milestone deliberately neither implements nor expands that

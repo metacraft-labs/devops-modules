@@ -89,6 +89,16 @@ type RemoteBackend struct {
 	IncusShareHostNixStore        bool
 	IncusReprobuildStore          string
 	IncusReprobuildStoreGuestPath string
+	// IncusShareHostRunQuota / IncusRunQuotaHostSocket are the trusted
+	// provider-admin grant that lets each remote Incus guest lease from the
+	// SERVING host's RunQuota daemon. They map only to gosti's
+	// --incus-share-host-runquota and --incus-runquota-host-socket (the
+	// daemon's endpoint or a class socket beside it, which the serve daemon
+	// checks against its own endpoint and its --allow-runquota-class list).
+	// No session is forwarded: the job's session is chosen per job inside the
+	// guest, not per container.
+	IncusShareHostRunQuota  bool
+	IncusRunQuotaHostSocket string
 	// IncusProfiles is trusted provider configuration, not CreateArgs or bootstrap.
 	// Names and their order are forwarded to the existing Incus profile mechanism.
 	IncusProfiles []string
@@ -170,7 +180,8 @@ var ephemeralRecipe = remoteRecipe{
 		// firmware pair then --cpus/--memory-mb; for Tart --cpus/--memory-mb —
 		// and the pre-existing lifecycle/logging suffix last. At most one
 		// target block applies to any create. The Incus block is profiles,
-		// nesting, nested KVM, shared stores (Nix, then reprobuild), caps.
+		// nesting, nested KVM, shared stores (Nix, then reprobuild), the host
+		// RunQuota grant, caps.
 		//
 		// With profiles empty, capability grants off and resource limits unset,
 		// the legacy argv remains unchanged apart from the deliberate
@@ -197,6 +208,16 @@ var ephemeralRecipe = remoteRecipe{
 				argv = append(argv, "--incus-reprobuild-store", backend.IncusReprobuildStore)
 				if backend.IncusReprobuildStoreGuestPath != "" {
 					argv = append(argv, "--incus-reprobuild-store-guest-path", backend.IncusReprobuildStoreGuestPath)
+				}
+			}
+			// The host RunQuota grant follows the shared stores, before the
+			// resource caps. Unset emits nothing, so a serve host whose gosti
+			// predates these flags (and would refuse them) keeps receiving an
+			// argv it accepts.
+			if backend.IncusShareHostRunQuota {
+				argv = append(argv, "--incus-share-host-runquota")
+				if backend.IncusRunQuotaHostSocket != "" {
+					argv = append(argv, "--incus-runquota-host-socket", backend.IncusRunQuotaHostSocket)
 				}
 			}
 			// Resource caps follow the capability grants. Unset (0) emits

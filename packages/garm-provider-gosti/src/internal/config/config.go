@@ -153,6 +153,24 @@ type RemoteConfig struct {
 	// host path. Only meaningful with IncusReprobuildStore.
 	IncusReprobuildStoreGuestPath string `toml:"incus_reprobuild_store_guest_path"`
 
+	// IncusShareHostRunQuota lets each remote Incus guest lease from the
+	// SERVING host's RunQuota daemon. It maps only to
+	// --incus-share-host-runquota, whose gosti implementation adds a proxy
+	// device that listens in the guest at the standard RunQuota socket path
+	// and forwards to the host daemon as the serve daemon's user. The serving
+	// host needs a gosti that knows the flag (an older one refuses the
+	// create). Default false preserves the create argv.
+	IncusShareHostRunQuota bool `toml:"incus_share_host_runquota"`
+
+	// IncusRunQuotaHostSocket, when non-empty, is the host socket the guest's
+	// RunQuota rendezvous forwards to (--incus-runquota-host-socket): the
+	// daemon's endpoint or a class socket beside it, such as
+	// /run/runquota/class-ci.sock. The serve daemon admits a class socket only
+	// for a class on its --allow-runquota-class list. Must be an absolute,
+	// clean path, and requires IncusShareHostRunQuota. Empty (default) lets
+	// gosti use the daemon's endpoint.
+	IncusRunQuotaHostSocket string `toml:"incus_runquota_host_socket"`
+
 	// IncusProfiles selects existing remote-host profiles in administrator order.
 	// Empty preserves Incus's automatic default profile; an explicit list must
 	// include default when its root disk and NIC are needed. Never pool/user-data.
@@ -252,6 +270,41 @@ func (r *RemoteConfig) ValidateIncusSharedStores(backend BackendKind) error {
 	}
 	return nil
 }
+
+// ValidateIncusHostRunQuota checks the remote host RunQuota grant: it applies
+// only to a remote Incus target, a host socket needs the grant, and the
+// socket path must be absolute and clean (it is forwarded verbatim and the
+// serve daemon compares it verbatim).
+func (r *RemoteConfig) ValidateIncusHostRunQuota(backend BackendKind) error {
+	if !r.IncusShareHostRunQuota && r.IncusRunQuotaHostSocket == "" {
+		return nil
+	}
+	if backend != BackendRemote || r.TargetBackend != string(BackendIncus) {
+		return fmt.Errorf("remote incus_share_host_runquota/incus_runquota_host_socket require backend %q with remote.target_backend %q", BackendRemote, BackendIncus)
+	}
+	if r.IncusRunQuotaHostSocket == "" {
+		return nil
+	}
+	if !r.IncusShareHostRunQuota {
+		return fmt.Errorf("remote incus_runquota_host_socket requires incus_share_host_runquota")
+	}
+	// "/" is absolute and clean but names no socket; gosti refuses it too.
+	if p := r.IncusRunQuotaHostSocket; !path.IsAbs(p) || path.Clean(p) != p || p == "/" {
+		return fmt.Errorf("remote incus_runquota_host_socket %q must be an absolute, clean path", p)
+	}
+	// A Unix socket path holds at most 107 bytes plus the terminating NUL
+	// (sun_path is 108 bytes on Linux); gosti refuses a longer one.
+	if len(r.IncusRunQuotaHostSocket) > UnixSocketPathMaxBytes {
+		return fmt.Errorf("remote incus_runquota_host_socket is %d bytes, longer than a Unix socket path can be (%d)",
+			len(r.IncusRunQuotaHostSocket), UnixSocketPathMaxBytes)
+	}
+	return nil
+}
+
+// UnixSocketPathMaxBytes is the longest path a Unix socket can be bound or
+// connected at: Linux's sun_path is 108 bytes including the terminating NUL
+// (see unix(7)). gosti applies the same bound to the host RunQuota socket.
+const UnixSocketPathMaxBytes = 107
 
 // ValidateIncusProfiles is shared by file validation and direct construction.
 func (r *RemoteConfig) ValidateIncusProfiles(backend BackendKind) error {
@@ -613,6 +666,9 @@ func (c *Config) Validate() error {
 			return err
 		}
 		if err := c.Remote.ValidateIncusSharedStores(c.Backend); err != nil {
+			return err
+		}
+		if err := c.Remote.ValidateIncusHostRunQuota(c.Backend); err != nil {
 			return err
 		}
 	}

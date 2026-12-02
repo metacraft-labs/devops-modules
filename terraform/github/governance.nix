@@ -881,6 +881,93 @@ let
         }
       );
 
+  # Who outside a repository may use its actions and reusable workflows: the
+  # repository's "Actions > General > Access" setting, `access_level` of
+  # `github_actions_repository_access_level`
+  # (https://docs.github.com/en/rest/actions/permissions#set-the-level-of-access-for-workflows-outside-of-the-repository).
+  # It applies to private and internal repositories only; GitHub answers 422 for
+  # a public one, whose actions every repository may use already. `none` (the
+  # default for a new private repository) makes a cross-repository
+  # `uses: <owner>/<repo>/.github/workflows/<file>@<ref>` fail at workflow
+  # resolution
+  # (https://docs.github.com/en/actions/sharing-automations/sharing-actions-and-workflows-with-your-organization).
+  #
+  # Optional and sparse: a consumer lists only the repositories whose level it
+  # governs. Destroying the resource sets the level back to `none` (provider
+  # 6.12.1 `resourceGithubActionsRepositoryAccessLevelDelete`), so removing a
+  # row revokes the access rather than leaving it unmanaged.
+  actionsRepositoryAccessLevelValues = [
+    "none"
+    "user"
+    "organization"
+    "enterprise"
+  ];
+  actionsRepositoryAccessLevels = governance.actionsRepositoryAccessLevels or [ ];
+  actionsRepositoryAccessLevelViolations =
+    concatMap (
+      row:
+      if !(elem (row.accessLevel or null) actionsRepositoryAccessLevelValues) then
+        [
+          "${row.repository or "<no repository>"}: accessLevel `${
+            toString (row.accessLevel or "<missing>")
+          }` is not one of ${concatStringsSep ", " actionsRepositoryAccessLevelValues}"
+        ]
+      else
+        [ ]
+    ) actionsRepositoryAccessLevels
+    ++ concatMap (
+      row:
+      let
+        modelled = filter (repo: repo.name == (row.repository or null)) governance.repositories;
+        repo = head modelled;
+      in
+      if modelled == [ ] then
+        [ "${row.repository or "<no repository>"}: not a repository in the governance model" ]
+      else if (repo.visibility or "private") == "public" then
+        [
+          "${repo.name}: is public; the access level applies to private and internal repositories only (GitHub answers 422), and a public repository's actions are usable everywhere already"
+        ]
+      else if repo.archived or false then
+        [ "${repo.name}: is archived; GitHub refuses Actions settings writes to an archived repository" ]
+      else
+        [ ]
+    ) actionsRepositoryAccessLevels
+    # Only rows that name a repository take part in the duplicate check; a row
+    # without one is already reported above, and must not abort the render with
+    # a bare "attribute 'repository' missing" before its message is shown.
+    ++ (
+      let
+        named = filter (row: row ? repository) actionsRepositoryAccessLevels;
+      in
+      map (repository: "${repository}: listed more than once") (
+        filter (repository: length (filter (row: row.repository == repository) named) > 1) (
+          attrNames (
+            listToAttrs (
+              map (row: {
+                name = row.repository;
+                value = true;
+              }) named
+            )
+          )
+        )
+      )
+    );
+  # The rows, refused as a whole when any is invalid. The throw sits here, not
+  # only in the render chain below, because the count output reads these
+  # resources too and would otherwise fail first with a bare attribute error.
+  checkedActionsRepositoryAccessLevels =
+    if actionsRepositoryAccessLevelViolations != [ ] then
+      throw "governance: Actions repository access levels are invalid:\n  - ${concatStringsSep "\n  - " actionsRepositoryAccessLevelViolations}"
+    else
+      actionsRepositoryAccessLevels;
+  actionsRepositoryAccessLevelResources =
+    listToResourceAttrs checkedActionsRepositoryAccessLevels
+      (row: "actions-repository-access-level:${row.repository}")
+      (row: {
+        repository = row.repository;
+        access_level = row.accessLevel;
+      });
+
   actionsVariableResources =
     listToResourceAttrs governance.actionsVariables
       (variable: "actions-variable:${variable.repository}:${variable.name}")
@@ -1057,6 +1144,9 @@ let
     }
     // optionalAttrs (actionsRepositoryPermissionResources != { }) {
       github_actions_repository_permissions = actionsRepositoryPermissionResources;
+    }
+    // optionalAttrs (actionsRepositoryAccessLevelResources != { }) {
+      github_actions_repository_access_level = actionsRepositoryAccessLevelResources;
     }
     // optionalAttrs (actionsVariableResources != { }) {
       github_actions_variable = actionsVariableResources;
@@ -1560,6 +1650,14 @@ in
     github_environment_secret_count = {
       value = length environmentSecrets;
       description = "Environment GitHub Actions secret resources emitted by Terraform.";
+    };
+  }
+  # Emitted only when the model governs an access level, so a consumer that
+  # does not renders exactly as before this dimension existed.
+  // optionalAttrs (actionsRepositoryAccessLevelResources != { }) {
+    github_governance_actions_repository_access_level_count = {
+      value = countAttrs actionsRepositoryAccessLevelResources;
+      description = "Repository Actions access-level (use from other repositories) resources emitted by the governance model.";
     };
   };
 }
