@@ -21,7 +21,7 @@ on:
       ref:
         description: 'nixos-modules ref to fetch the checker from.'
         type: string
-        default: 'main'
+        default: 'dev'
       billed_labels:
         description: 'Extra runner labels to treat as billed, space-separated.'
         type: string

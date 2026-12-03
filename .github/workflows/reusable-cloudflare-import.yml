@@ -36,7 +36,7 @@ on:
         description: 'nixos-modules ref providing the shared import tooling'
         type: string
         required: false
-        default: 'main'
+        default: 'dev'
       runner:
         description: 'JSON-encoded runner labels (infra exemption)'
         type: string
