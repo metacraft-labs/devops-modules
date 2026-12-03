@@ -34,6 +34,19 @@ health_check:
   command: "sw_vers"  # Command to run for health check
 ```
 
+## Execution
+
+The runner executes `boot_commands` in order, one at a time. A command that
+cannot complete ends the run: a `wait` whose text has not appeared when its
+`timeout` expires, a `click` whose text is not on screen, or a VNC or OCR
+error. The remaining commands and the health check do not run, and the runner
+exits with a non-zero status. There is no conditional command: a config that
+expects one of several screens waits for text that each of them shows.
+
+`max_install_time` bounds the whole run, from the VNC connection through the
+last health-check attempt, including `boot_wait`, delays, OCR and the health
+check's retries. A run that exceeds it ends the same way as a failed command.
+
 ## Command Types
 
 ### 1. Wait for Text (OCR-based)
@@ -212,14 +225,17 @@ health_check:
 
 ## Schema Validation
 
-The automation runner should validate:
+The automation runner validates the whole config before it runs the first
+command, and refuses a config that breaks any of these rules, naming the
+command:
 
 1. **boot_wait** is a positive number
 2. Each command has required fields for its type
-3. **timeout** values are positive integers
-4. **coordinates** (x, y) are non-negative integers
-5. **modifiers** are from the allowed list
-6. **keys** are from the allowed list (enter, tab, space, a-z, 0-9, f1-f12, arrows, etc.)
+3. Each command has no field its type does not define
+4. **timeout** values are positive integers
+5. **coordinates** (x, y) are non-negative integers
+6. **modifiers** are from the allowed list
+7. **keys** are from the allowed list (enter, tab, space, a-z, 0-9, f1-f12, arrows, etc.)
 
 ## Parser Implementation Notes
 

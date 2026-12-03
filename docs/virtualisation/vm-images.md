@@ -150,13 +150,18 @@ vmImages.darwin.makeRunScript {
 
 ### macOS Release Names
 
-| macOS Version | Release Name | Major Version |
-| ------------- | ------------ | ------------- |
-| macOS 15      | Tahoe        | 15            |
-| macOS 14      | Sequoia      | 14            |
-| macOS 14      | Sonoma       | 14            |
-| macOS 13      | Ventura      | 13            |
-| macOS 12      | Monterey     | 12            |
+This table is the one mapping between release names and major versions. The
+`majorVersion` of `fetchMacOSInstallAssistant`, the `release` of
+`fetchMacOSBaseSystem` and the automation config of the same release
+(`packages/vm-automation/configs/macos-<release>.yml`) name the same row.
+
+| Release Name | Major Version |
+| ------------ | ------------- |
+| Tahoe        | 26            |
+| Sequoia      | 15            |
+| Sonoma       | 14            |
+| Ventura      | 13            |
+| Monterey     | 12            |
 
 ## Windows VMs
 

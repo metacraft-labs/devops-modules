@@ -15,11 +15,17 @@
 # WHAT IS STUBBED, AND WHY. `nix` is a shim first on PATH. The real command would build the CI image
 # (hours, and forbidden here); the unit under test is WHICH commands reach the bridge and WHAT
 # ARGUMENTS they arrive with, not what nix does. The shim records argv and RUNQUOTA_RUN_WIDTH, then
-# for `build` starts one `sleep 0.2537` per slot nix would use (max-jobs x cores; unconstrained is
-# modelled as 8) and waits. The odd duration is one nothing else on a host runs, so sampling /proc by
-# exact command line counts CPU slots in use across all sessions. `nix run` records and returns at
-# once. Not exercised: real nix's treatment of --max-jobs/--cores, and distributed builds (the
-# adapter's `--max-jobs 1` limits local jobs only).
+# for `build` starts one `sleep $STUB_SLEEP` per slot nix would use (max-jobs x cores; unconstrained
+# is modelled as 8), holds them all together until every one is running and the /proc sampler has
+# made a full pass after that (at least 0.25 s), then ends them. STUB_SLEEP is unique to this run
+# (its fraction is derived from its pid), so sampling /proc by exact command line counts this run's
+# slots only, even when another copy of a test of this shape runs on the same host. `nix run`
+# records and returns at once. Not exercised: real nix's treatment of --max-jobs/--cores, and
+# distributed builds (the adapter's `--max-jobs 1` limits local jobs only).
+#
+# TIMING. Nothing here depends on how the host schedules the test: a build holds all its slots
+# together until the /proc sampler has made a full pass that began after they were up, and the
+# sessions start only after the sampler's first pass.
 #
 # WHAT IT ASSERTS
 #   1. static: every executable `nix build` line of the Justfile carries the bridge, and the `nix run`
@@ -40,6 +46,9 @@ MUTATE=0
 [ "${1:-}" = "--mutate" ] && MUTATE=1
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUDGET=3
+# The RQ= and --mutate controls must exceed the budget by construction, not by timing: the stub
+# models an unbounded build as 8 slots held together until the sampler has seen them.
+[ 8 -gt "$BUDGET" ] || { echo "test_runquota_bridge: an unbounded build (8 slots) must exceed BUDGET" >&2; exit 2; }
 SESSIONS=6
 PASS=0; FAILED=0
 pass() { PASS=$((PASS + 1)); echo "  ok   $1"; }
@@ -61,15 +70,31 @@ JUST="$(command -v just || true)"
 # A Unix socket path is limited to ~100 bytes: keep the scratch directory under a short parent.
 S="$(mktemp -d "/tmp/rqd.XXXXXX")" || die "mktemp failed"
 DAEMON_PID=""
+# stop_daemon PID SOCKET: stop a daemon this script started, and only if the pid still names its
+# socket: TERM, up to 5 s for it to exit (a zombie has exited; it is this script's child), then KILL.
+stop_daemon() {
+  local pid="$1" sock="$2" st
+  [ -n "$pid" ] || return 0
+  ps -o args= -p "$pid" 2>/dev/null | grep -q -- "--socket $sock" || return 0
+  kill "$pid" 2>/dev/null
+  for _ in $(seq 50); do
+    st="$(ps -o stat= -p "$pid" 2>/dev/null)"
+    case "$st" in ''|Z*) return 0 ;; esac
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null
+}
 cleanup() {
+  # Daemons are stopped on every exit, RQB_KEEP included: RQB_KEEP keeps the files, never a process.
+  # (A kept run once left its daemon running for hours after its directory had been deleted.)
+  stop_daemon "$DAEMON_PID" "$S/rq.sock"
   [ -n "${RQB_KEEP:-}" ] && { echo "kept $S" >&2; return; }
-  # Stop only the daemon this script started, and only if the pid still names it.
-  if [ -n "$DAEMON_PID" ] && ps -o args= -p "$DAEMON_PID" 2>/dev/null | grep -q -- "--socket $S/rq.sock"; then
-    kill "$DAEMON_PID" 2>/dev/null
-  fi
   rm -rf "$S"
 }
 trap cleanup EXIT
+# A signal ends the script through `exit`, so the EXIT trap (cleanup) runs then too.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- the tree under test: a scratch copy of the real Justfile (or of the mutated one) -------------
 TREE="$S/tree"
@@ -84,14 +109,26 @@ fi
 
 # --- private daemon ------------------------------------------------------------------------------
 export RUNQUOTA_SOCKET="$S/rq.sock" RUNQUOTA_ENDPOINT_SCOPE=private
+# Isolate the private daemon from this host's configuration. Without --host-config it reads
+# /etc/runquota/runquotad.toml where one exists, and settings there (predictive admission into the
+# tails of running leases, an admission order, a starvation bound) would make what this test
+# measures depend on the host it runs on. The file names only the default it relies on.
+printf '[admission]\npredictive = "off"\n' >"$S/host.toml"
+# CPU pressure is read from a file held at zero for the same reason. It has no effect in the runquota
+# installed today, where pressure only gates predictive admission and widening; newer builds also
+# hold declared-width admissions on pressure (above a floor of one slot at this budget), and a
+# loaded host would then serialise the leases this test measures.
+printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"$S/psi"
 runquotad --socket "$S/rq.sock" --cpu-milli $((BUDGET * 1000)) --memory-bytes 17179869184 \
-  --no-write-stats --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
+  --no-write-stats --host-config "$S/host.toml" --cpu-pressure-file "$S/psi" --estimate-db "$S/est.db" --observation-db "$S/obs.db" --log-file "$S/rqd.log" \
   >"$S/rqd.out" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 100); do runquota status >/dev/null 2>&1 && break; sleep 0.1; done
 runquota status >/dev/null 2>&1 || die "the private runquotad did not answer: $(tail -3 "$S/rqd.log" "$S/rqd.out" 2>/dev/null)"
 
 # --- the nix stub --------------------------------------------------------------------------------
+# A slot's command line: a long sleep the stub ends itself, unique to this run (see the header).
+STUB_SLEEP="59.$(printf '%07d' "$$")"; export STUB_SLEEP
 mkdir -p "$S/bin"
 cat >"$S/bin/nix" <<'EOF2'
 #!/usr/bin/env bash
@@ -118,16 +155,44 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-for _ in $(seq $((jobs * cores))); do sleep 0.2537 & done
-wait
+t0="$(date +%s.%N)"
+# Hold the slots TOGETHER: start them all, keep them until every one is running and the sampler
+# has made a full pass after that (at least 0.25 s), then end them. Separate fixed-length sleeps
+# overlapped only by luck: on a saturated host the second slot of a build could start after the
+# first had ended, and a run read a peak of 1.
+slots=()
+trap 'kill "${slots[@]}" 2>/dev/null' EXIT   # a stub that is killed leaves no slot behind
+for _ in $(seq $((jobs * cores))); do sleep "$STUB_SLEEP" & slots+=($!); done
+# A fork that has returned is not yet a `sleep` in /proc: wait until every slot has exec'd it
+# (bounded, 5 s per slot), so the sampler passes counted below can see all of them.
+for pid in "${slots[@]}"; do
+  for _ in $(seq 500); do
+    [ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" = "sleep $STUB_SLEEP " ] && break
+    sleep 0.01
+  done
+done
+# Keep holding until the sampler (when one is running) has made a full pass that began after the
+# slots were all up, so it sees them however the host schedules it. Bounded at 30 s.
+c0=""; [ -n "${SAMPLER_PASSES:-}" ] && [ -e "$SAMPLER_PASSES" ] && c0="$(cat "$SAMPLER_PASSES" 2>/dev/null)"
+sleep 0.25
+if [ -n "$c0" ]; then
+  for _ in $(seq 300); do c="$(cat "$SAMPLER_PASSES" 2>/dev/null)"; [ "${c:-0}" -ge $((c0 + 2)) ] && break; sleep 0.1; done
+fi
+kill "${slots[@]}" 2>/dev/null
+wait "${slots[@]}" 2>/dev/null || true
+slots=()   # reaped: the EXIT trap must not signal pids that may have been reused
+# One write per line, as for the log: when this build held its slots, for the failure dump.
+printf '%s %s W=%s slots=%s\n' "$t0" "$(date +%s.%N)" "${RUNQUOTA_RUN_WIDTH:-unset}" "$((jobs * cores))" >>"$NIX_STUB_TIMELINE"
 EOF2
 chmod +x "$S/bin/nix"
-export PATH="$S/bin:$PATH" NIX_STUB_LOG="$S/stub.log"
+export PATH="$S/bin:$PATH" NIX_STUB_LOG="$S/stub.log" NIX_STUB_TIMELINE="$S/timeline"
 unset RUNQUOTA_RUN_WIDTH RQ NIX_STUB_FAIL CI
 
 cat >"$S/sample.py" <<'EOF2'
 import os, sys, time
-stop, out = sys.argv[1], sys.argv[2]
+stop, out, dur, ready, passes_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+passes = 0
+want = b'sleep\x00' + dur.encode() + b'\x00'
 peak = 0
 while not os.path.exists(stop):
     n = 0
@@ -135,11 +200,17 @@ while not os.path.exists(stop):
         if p.isdigit():
             try:
                 with open('/proc/%s/cmdline' % p, 'rb') as f:
-                    if f.read() == b'sleep\x000.2537\x00':
+                    if f.read() == want:
                         n += 1
             except OSError:
                 pass
     peak = max(peak, n)
+    passes += 1
+    with open(passes_file + '.tmp', 'w') as f:
+        f.write(str(passes))
+    os.replace(passes_file + '.tmp', passes_file)  # a reader never sees half a number
+    if not os.path.exists(ready):
+        open(ready, 'w').close()  # one full pass done: the caller may start the sessions
     time.sleep(0.005)
 open(out, 'w').write(str(peak))
 EOF2
@@ -147,12 +218,32 @@ EOF2
 jt() { "$JUST" --justfile "$TREE/Justfile" --working-directory "$TREE" "$@"; }
 
 # measure_peak <label>: SESSIONS sessions of `just image` at once; print the peak slots in use.
+# dump_timeline <label>: when each stub build held its slots and when each session ran, relative to
+# the first session's start; printed when the "more than one slot" check fails, to diagnose it.
+dump_timeline() {
+  echo "  diagnosis: builds (start end width slots), then sessions, seconds from the first session start"
+  local t0; t0="$(sort -k4 -n "$S/sessions.$1" | awk 'NR == 1 { print $4 }')"
+  sort -n "$NIX_STUB_TIMELINE" | awk -v t="$t0" '{ printf "    build %.3f %.3f %s %s\n", $1 - t, $2 - t, $3, $4 }'
+  sort -k4 -n "$S/sessions.$1" | awk -v t="$t0" '{ printf "    session %s %s %.3f %s\n", $2, $3, $4 - t, $5 }'
+}
+
 measure_peak() {
   local label="$1" pids=() sp i p
-  rm -f "$S/stop" "$S/peak.$label"; : >"$NIX_STUB_LOG"
-  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" & sp=$!
+  rm -rf "$S/stop" "$S/peak.$label" "$S/ready.$label" "$S/passes.$label"; : >"$NIX_STUB_LOG"; : >"$NIX_STUB_TIMELINE"; : >"$S/sessions.$label"
+  python3 -I "$S/sample.py" "$S/stop" "$S/peak.$label" "$STUB_SLEEP" "$S/ready.$label" "$S/passes.$label" & sp=$!
+  # Start the sessions only after the sampler has made one full pass over /proc. A sampler that
+  # starts late misses the builds and reports a low peak, which passes the budget check without
+  # measuring anything (measured: with its start delayed 2.3 s, the peak read 0).
+  for _ in $(seq 1200); do [ -e "$S/ready.$label" ] && break; sleep 0.05; done
+  if [ ! -e "$S/ready.$label" ]; then
+    # `die` here would only end the $(...) subshell this runs in: stop the sampler, print nothing,
+    # and let the caller fail on the empty peak.
+    : >"$S/stop"; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+    echo "test_runquota_bridge: the /proc sampler did not complete a pass within 60 s" >&2
+    return 1
+  fi
   for i in $(seq "$SESSIONS"); do
-    jt image >"$S/session.$label.$i.out" 2>&1 & pids+=($!)
+    ( export SAMPLER_PASSES="$S/passes.$label"; echo "session $i start $(date +%s.%N)" >>"$S/sessions.$label"; jt image >"$S/session.$label.$i.out" 2>&1; rc=$?; echo "session $i end $(date +%s.%N) rc=$rc" >>"$S/sessions.$label"; exit "$rc" ) & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p"; done
   : >"$S/stop"; wait "$sp"
@@ -162,10 +253,12 @@ measure_peak() {
 if [ "$MUTATE" = 1 ]; then
   echo "== negative control: the bridge deleted from a copy of the Justfile =="
   peak="$(measure_peak mutant)"
+  [ -n "$peak" ] || die "no peak was measured (mutant)"
   if [ "$peak" -gt "$BUDGET" ]; then
     echo "MUTATION KILLED: without the bridge the peak was $peak slots, over the budget of $BUDGET"
     exit 0
   fi
+  dump_timeline mutant
   echo "MUTATION SURVIVED: peak $peak did not exceed the budget of $BUDGET; the test cannot see a missing bridge"
   exit 1
 fi
@@ -200,8 +293,10 @@ assert_lacks "CI=true drops --offline from the build, as before" "--offline" "$(
 
 echo "== 3. concurrency: $SESSIONS sessions, budget $BUDGET =="
 peak="$(measure_peak on)"
+[ -n "$peak" ] || die "no peak was measured (on)"
 assert_le "the peak slots in use never exceed the budget" "$BUDGET" "$peak"
 assert_ge "the peak exceeds 1 (the build really ran in parallel)" 2 "$peak"
+[ "$peak" -ge 2 ] || dump_timeline on
 assert_eq "every session ran its build and its nix run" "$((SESSIONS * 2))" "$(grep -c '^nix-' "$NIX_STUB_LOG")"
 
 echo "== 4. stdout and exit status =="
@@ -218,7 +313,9 @@ echo "== 5. the escape hatch and its controls =="
 RQ='' "$REPO_ROOT/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "RQ= runs nix with no lease and no width flag" "nix-build W=unset [build] [.#x]" "$(cat "$NIX_STUB_LOG")"
 peak_off="$(RQ='' measure_peak off)"
+[ -n "$peak_off" ] || die "no peak was measured (off)"
 assert_ge "RQ= turns the bridge off: the same sessions then exceed the budget" $((BUDGET + 1)) "$peak_off"
+[ "$peak_off" -gt "$BUDGET" ] || dump_timeline off
 # A runquota that predates the verb prints usage and exits 0 -- it must not be used.
 mkdir -p "$S/old"; printf '#!/usr/bin/env bash\necho "usage: runquota ..."; exit 0\n' >"$S/old/runquota"; chmod +x "$S/old/runquota"
 : >"$NIX_STUB_LOG"
@@ -227,7 +324,7 @@ assert_eq "a runquota without the run verb is not used; nix runs unchanged" "nix
 # A PATH of symlinks to just the tools the script and the stub use: whole tool directories can also
 # hold `runquota`, which would defeat the control.
 mkdir -p "$S/nort"
-for t in bash env tr dirname basename seq sleep cat; do ln -sf "$(command -v "$t")" "$S/nort/$t"; done
+for t in bash env tr dirname basename seq sleep cat date; do ln -sf "$(command -v "$t")" "$S/nort/$t"; done
 : >"$NIX_STUB_LOG"
 PATH="$S/bin:$S/nort" "$REPO_ROOT/scripts/runquota-bridge.sh" run -- nix build .#x >/dev/null
 assert_eq "with no runquota on PATH nix runs unchanged" "nix-build W=unset [build] [.#x]" "$(cat "$NIX_STUB_LOG")"

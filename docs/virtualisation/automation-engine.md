@@ -65,6 +65,10 @@ health_check:
 
 ## Command Reference
 
+[YAML-AUTOMATION-SCHEMA.md](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md)
+defines the config format: every command, its fields and the allowed key and
+modifier names. This section shows the commands in use.
+
 ### Wait Commands
 
 Wait for text to appear on screen before proceeding.
@@ -97,16 +101,17 @@ Click on text found via OCR.
 - click:
     text: 'Agree'
     index: -1 # Click last occurrence
-    xoffset: 50 # Offset from text center
-    yoffset: 0
+    offset: # Offset from text center
+      x: 50
+      y: 0
 ```
 
 **Parameters:**
 
 - `text` (required): Text to click on
 - `index` (optional): Which occurrence to click (0 = first, -1 = last)
-- `xoffset` (optional): Horizontal offset from text center in pixels
-- `yoffset` (optional): Vertical offset from text center in pixels
+- `offset.x` (optional): Horizontal offset from text center in pixels
+- `offset.y` (optional): Vertical offset from text center in pixels
 
 ### Click at Coordinates
 
@@ -172,7 +177,9 @@ Press key combinations.
     key: enter
 ```
 
-**Available modifiers:** `cmd`, `ctrl`, `alt`, `shift`
+**Modifiers:** the names in
+[YAML-AUTOMATION-SCHEMA.md, "Hotkeys"](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md#7-hotkeys-key-combinations).
+The Windows key is `super`.
 
 ### Delay Commands
 
@@ -366,7 +373,7 @@ boot_commands:
   - delay: 2
   - type: 'OOBE\BYPASSNRO'
   - key: enter
-  - delay: 30  # VM will reboot
+  - delay: 30 # VM will reboot
 
   # After reboot, continue with local account
   - wait:
@@ -379,7 +386,7 @@ boot_commands:
 
   # Create local account
   - wait:
-      text: 'Who's going to use this device'
+      text: "Who's going to use this device"
   - type: 'agent'
   - click: 'Next'
   - delay: 2
@@ -398,10 +405,31 @@ boot_commands:
   - click: 'Next'
   - delay: 2
 
-  # Security questions (skip with empty answers)
+  # Security questions: three, each picked from its drop-down and answered
   - wait:
-      text: 'security questions'
-  # ... handle security questions
+      text: 'Choose a security question'
+      timeout: 120
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 2
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 2
+  - click_at:
+      x: 960
+      y: 540
+  - key: enter
+  - type: 'answer'
+  - click: 'Next'
+  - delay: 5
 
   # Privacy settings - decline all
   - wait:
@@ -419,12 +447,23 @@ boot_commands:
       text: 'Recycle Bin'
       timeout: 300
 
-  # Enable OpenSSH Server
+  # Enable OpenSSH Server from an elevated PowerShell. Add-WindowsCapability
+  # and Set-Service need Administrator, and Add-WindowsCapability -Online
+  # downloads the capability from Windows Update, so the guest needs network
+  # access at this point (only the OOBE network screen was skipped).
   - hotkey:
-      modifiers: [win]
+      modifiers: [super]
       key: r
-  - delay: 1
-  - type: 'powershell -Command "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic"'
+  - delay: 2
+  - type: 'powershell'
+  - hotkey:
+      modifiers: [ctrl, shift]
+      key: enter # Run as Administrator
+  - delay: 3
+  - key: left # Select "Yes" in the UAC prompt
+  - key: enter
+  - delay: 3
+  - type: 'Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service -Name sshd -StartupType Automatic; Start-Service sshd'
   - key: enter
   - delay: 30
 
@@ -455,17 +494,21 @@ When text appears multiple times (e.g., "Agree" in license AND button):
     index: 0
 ```
 
-### Coordinate Fallback
+### Clicking at Coordinates
 
-When OCR fails to recognize text reliably:
+A `wait` that times out ends the run
+([Execution](../../packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md#execution)),
+so a config has no "try OCR, else click" fallback. When OCR cannot read a
+control reliably, wait for other text that identifies the same screen, then
+click the control's known position:
 
 ```yaml
-# First try OCR
+# Identify the screen by text OCR reads reliably
 - wait:
-    text: 'Continue'
-    timeout: 10
+    text: 'Terms and Conditions'
+    timeout: 60
 
-# If that fails, use known coordinates
+# Click the control OCR cannot read
 - click_at:
     x: 960
     y: 900
@@ -489,8 +532,8 @@ Add delays after actions that trigger UI changes:
 OCR may not perfectly match text. Try:
 
 1. **Partial text**: Use shorter, unique substrings
-2. **Coordinates**: Fall back to known positions
-3. **Multiple attempts**: Retry with delays
+2. **Coordinates**: Identify the screen by other text, then use `click_at`
+3. **Longer timeouts**: `wait` polls OCR until its timeout expires
 
 ### Screen Resolution
 
