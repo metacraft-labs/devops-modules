@@ -41,6 +41,30 @@
 # not fail every concurrent job; 401/403/404 are not retried, because a
 # missing or refused credential will still be refused later.
 #
+# On a GitHub-hosted runner (SETUP_NIX_PROBE_RUNNER_ENVIRONMENT=github-hosted,
+# which setup-nix passes from `runner.environment`) every cache other than
+# the upstream one is probed ONCE, with no retry and no backoff. Those runners
+# cannot reach the NetBird-gated organisation cache at all, so its retries
+# only measured a connect timeout five times: 1 min 10 s of every hosted
+# setup-reprobuild (metacraft-github-actions job 143962215118). The upstream
+# cache keeps its retries there, and self-hosted runners (any other value,
+# or none) keep the full retry loop for every cache: on them a private cache
+# is expected to answer, and a blip must not cost the job its cache.
+#
+# OUTPUTS (written to GITHUB_OUTPUT when it is set, in warn and fail mode,
+# after a probe that did not fail the job):
+#   removed-substituters    the caches this probe removed from
+#                           SETUP_NIX_PROBE_NIX_CONF, space-separated; empty
+#                           when it removed none
+#   remaining-substituters  the `substituters` setting Nix reports after the
+#                           removal (`nix config show substituters`: every
+#                           layer, the host's own caches included),
+#                           space-separated; empty when nix is not on PATH or
+#                           cannot say, which a consumer must read as
+#                           "unknown", never as "no cache"
+# setup-reprobuild reads both to decide whether asking the binary caches for
+# its package can succeed at all (substitute-repro-package.sh).
+#
 # PORTABILITY: this runs on runner images whose PATH is minimal — the macOS
 # self-hosted runners have curl and coreutils but NO grep/sed/awk. Everything
 # except curl, mktemp, head, tr and sleep is bash builtins. The contract suite
@@ -60,7 +84,10 @@
 #   SETUP_NIX_PROBE_UPSTREAM       the cache that must always be usable
 #                                  (default: https://cache.nixos.org; the
 #                                  contract suite points it at a local origin)
+#   SETUP_NIX_PROBE_RUNNER_ENVIRONMENT  `runner.environment`; `github-hosted`
+#                                  probes every non-upstream cache once
 #   GITHUB_STEP_SUMMARY            appended to when set
+#   GITHUB_OUTPUT                  receives the outputs above when set
 #
 # Contract suite: tests/probe-substituters-test.sh.
 
@@ -78,6 +105,7 @@ backoff="${SETUP_NIX_PROBE_BACKOFF:-2}"
 connect_timeout="${SETUP_NIX_PROBE_CONNECT_TIMEOUT:-8}"
 max_time="${SETUP_NIX_PROBE_MAX_TIME:-20}"
 upstream="${SETUP_NIX_PROBE_UPSTREAM:-https://cache.nixos.org}"
+runner_environment="${SETUP_NIX_PROBE_RUNNER_ENVIRONMENT:-}"
 
 case "$mode" in
   fail | warn) ;;
@@ -185,10 +213,17 @@ for raw in $substituters; do
     netrc_args=(--netrc-optional --netrc-file "$netrc")
   fi
 
+  # One attempt for a private cache on a GitHub-hosted runner (see header).
+  cache_attempts="$attempts"
+  if [[ "$runner_environment" == "github-hosted" ]] && ! is_upstream "$url"; then
+    cache_attempts=1
+    echo "substituter preflight: $url is probed once (GitHub-hosted runner: no retries for a cache other than $upstream)"
+  fi
+
   status="000"
   attempt=0
   delay="$backoff"
-  while [[ "$attempt" -lt "$attempts" ]]; do
+  while [[ "$attempt" -lt "$cache_attempts" ]]; do
     attempt=$((attempt + 1))
     : >"$body_file"
     : >"$err_file"
@@ -200,8 +235,8 @@ for raw in $substituters; do
     case "$status" in
       200 | 401 | 403 | 404) break ;;
     esac
-    if [[ "$attempt" -lt "$attempts" ]]; then
-      echo "substituter preflight: $url attempt $attempt/$attempts: HTTP $status $(first_bytes "$err_file" 200)— retrying in ${delay}s"
+    if [[ "$attempt" -lt "$cache_attempts" ]]; then
+      echo "substituter preflight: $url attempt $attempt/$cache_attempts: HTTP $status $(first_bytes "$err_file" 200)— retrying in ${delay}s"
       sleep "$delay"
       delay=$((delay * 2))
     fi
@@ -226,9 +261,9 @@ for raw in $substituters; do
   elif [[ "$status" == "404" ]]; then
     reason="HTTP 404: no nix-cache-info at this URL. The substituter URL is wrong (cache name typo, or the cache was deleted)."
   elif [[ "$status" == "000" ]]; then
-    reason="unreachable after $attempts attempt(s): $(first_bytes "$err_file" 300)"
+    reason="unreachable after $cache_attempts attempt(s): $(first_bytes "$err_file" 300)"
   else
-    reason="HTTP $status after $attempts attempt(s)"
+    reason="HTTP $status after $cache_attempts attempt(s)"
   fi
 
   echo "substituter preflight: FAIL $url — $reason"
@@ -257,6 +292,9 @@ fi
 
 # Warn mode: drop the unusable caches from nix.conf so no nix invocation in
 # the job waits connect-timeout x download-attempts on them.
+# A string, not an array: `"${empty[*]}"` is an unbound-variable error under
+# `set -u` in the bash 3.2 a macOS runner may run this with.
+removed=""
 if [[ "${#unusable[@]}" -gt 0 && -n "$nix_conf" ]]; then
   if [[ ! -f "$nix_conf" ]]; then
     echo "::error::SETUP_NIX_PROBE_NIX_CONF=$nix_conf does not exist; cannot remove the unusable substituters."
@@ -285,8 +323,26 @@ if [[ "${#unusable[@]}" -gt 0 && -n "$nix_conf" ]]; then
   if [[ "$changed" -eq 1 ]]; then
     printf '%s' "$rewritten" >"$nix_conf"
     echo "substituter preflight: removed from $nix_conf: ${unusable[*]}"
+    removed="${unusable[*]}"
   fi
 fi
 
 echo "substituter preflight: $probed probed, $warnings warning(s)"
+
+# Outputs (see header). The remaining list is Nix's own answer, read after the
+# rewrite above, so it covers every configuration layer (the host's caches
+# too) and is never a second parse of nix.conf here.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  remaining=""
+  if command -v nix >/dev/null 2>&1; then
+    remaining="$(nix --extra-experimental-features nix-command config show substituters 2>/dev/null ||
+      nix --extra-experimental-features nix-command show-config substituters 2>/dev/null)" || remaining=""
+    remaining="${remaining//[[:space:]]/ }"
+  fi
+  {
+    printf 'removed-substituters=%s\n' "$removed"
+    printf 'remaining-substituters=%s\n' "$remaining"
+  } >>"$GITHUB_OUTPUT"
+  echo "substituter preflight: substituters in effect after the preflight: ${remaining:-unknown (nix could not report them)}"
+fi
 exit 0

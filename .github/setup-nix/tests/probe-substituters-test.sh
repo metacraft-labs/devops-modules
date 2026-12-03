@@ -273,5 +273,75 @@ run summary 0 GITHUB_STEP_SUMMARY="$summary_file" SETUP_NIX_PROBE_SUBSTITUTERS="
   expect_in summary "| \`$base/ok\` | OK |" &&
   expect_in summary "| \`$base/acl\` | WARN (removed from substituters) — HTTP 403"
 
+# 16. On a GitHub-hosted runner a private cache is probed ONCE: no retry, no
+#     backoff (hosted runners never reach the NetBird-gated cache, and five
+#     attempts cost 1 min 10 s). Self-hosted runners, and a caller that names
+#     no environment, keep every attempt. The upstream cache keeps its retries
+#     everywhere.
+dead="http://127.0.0.1:$closed_port/private-cache"
+run hosted-once 0 SETUP_NIX_PROBE_RUNNER_ENVIRONMENT=github-hosted SETUP_NIX_PROBE_ATTEMPTS=3 \
+  SETUP_NIX_PROBE_SUBSTITUTERS="$base/ok $dead" &&
+  expect_in hosted-once "$dead is probed once" &&
+  expect_in hosted-once "unreachable after 1 attempt(s)" &&
+  expect_not_in hosted-once "retrying" &&
+  expect_in hosted-once "::warning title=Binary cache unusable::$dead"
+for environment in self-hosted ""; do
+  name="all-attempts-${environment:-unset}"
+  run "$name" 0 SETUP_NIX_PROBE_RUNNER_ENVIRONMENT="$environment" SETUP_NIX_PROBE_ATTEMPTS=3 \
+    SETUP_NIX_PROBE_SUBSTITUTERS="$base/ok $dead" &&
+    expect_in "$name" "attempt 1/3" && expect_in "$name" "attempt 2/3" &&
+    expect_in "$name" "unreachable after 3 attempt(s)" &&
+    expect_not_in "$name" "probed once"
+done
+run hosted-upstream-retried 1 SETUP_NIX_PROBE_RUNNER_ENVIRONMENT=github-hosted \
+  SETUP_NIX_PROBE_UPSTREAM="http://127.0.0.1:$closed_port" \
+  SETUP_NIX_PROBE_SUBSTITUTERS="http://127.0.0.1:$closed_port" &&
+  expect_in hosted-upstream-retried "attempt 1/2" &&
+  expect_in hosted-upstream-retried "unreachable after 2 attempt(s)" &&
+  expect_not_in hosted-upstream-retried "probed once"
+
+# 17. Outputs for setup-reprobuild: what was removed, and the substituters Nix
+#     reports afterwards. `nix` is a stand-in that answers `config show
+#     substituters`; without nix on PATH the remaining list is empty
+#     (unknown), and a probe that removed nothing says so with an empty value.
+nixbin="$work/nixbin"
+mkdir -p "$nixbin"
+for tool in bash curl mktemp head tr sleep; do
+  ln -s "$(command -v "$tool")" "$nixbin/$tool"
+done
+printf '#!%s\ncase "$*" in *"config show substituters") printf "%%s\\n" "$STUB_SUBSTITUTERS" ;; *) exit 1 ;; esac\n' \
+  "$(command -v bash)" >"$nixbin/nix"
+chmod +x "$nixbin/nix"
+output_file="$work/github-output"
+write_conf
+: >"$output_file"
+rc=0
+out="$(env -i PATH="$nixbin" HOME="$work" SETUP_NIX_PROBE_UPSTREAM="$base/ok" \
+  SETUP_NIX_PROBE_ATTEMPTS=1 SETUP_NIX_PROBE_BACKOFF=0 SETUP_NIX_PROBE_CONNECT_TIMEOUT=2 \
+  SETUP_NIX_PROBE_MAX_TIME=5 GITHUB_OUTPUT="$output_file" SETUP_NIX_PROBE_NIX_CONF="$conf" \
+  SETUP_NIX_PROBE_NETRC="$good_netrc" STUB_SUBSTITUTERS="$base/ok $base/private" \
+  SETUP_NIX_PROBE_SUBSTITUTERS="$base/ok $base/acl/ $base/private" bash "$probe" 2>&1)" || rc=$?
+if [[ "$rc" == 0 ]]; then
+  out="$(<"$output_file")"$'\n'
+  expect_in outputs "removed-substituters=$base/acl"$'\n'
+  expect_in outputs "remaining-substituters=$base/ok $base/private"$'\n'
+else
+  echo "FAIL [outputs]: exit $rc"
+  printf '%s\n' "$out" | sed 's/^/    /'
+  fail=$((fail + 1))
+fi
+write_conf
+: >"$output_file"
+run outputs-no-nix 0 GITHUB_OUTPUT="$output_file" SETUP_NIX_PROBE_NIX_CONF="$conf" \
+  SETUP_NIX_PROBE_SUBSTITUTERS="$base/ok $base/acl/" &&
+  out="$(<"$output_file")"$'\n' &&
+  expect_in outputs-no-nix "removed-substituters=$base/acl"$'\n' &&
+  expect_in outputs-no-nix $'\n'"remaining-substituters="$'\n'
+: >"$output_file"
+run outputs-none-removed 0 GITHUB_OUTPUT="$output_file" SETUP_NIX_PROBE_NIX_CONF="$conf" \
+  SETUP_NIX_PROBE_SUBSTITUTERS="$base/ok" &&
+  out="$(<"$output_file")"$'\n' &&
+  expect_in outputs-none-removed "removed-substituters="$'\n'
+
 echo "probe-substituters-test: $pass assertion(s) passed, $fail failed"
 [[ "$fail" -eq 0 ]]
