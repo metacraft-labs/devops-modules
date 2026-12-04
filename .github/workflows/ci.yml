@@ -207,6 +207,40 @@ jobs:
         # The test refuses to run if any harness tool is still missing.
         run: nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils nixpkgs#findutils --command bash .github/setup-nix/tests/write-netrc-test.sh
 
+  # The RunQuota bridge test (RQE-M6b): the `image` recipe's `nix build` must
+  # take a RunQuota lease. A recipe that loses `{{rq}}` still builds, only
+  # wider, so nothing but this test notices. It runs a private `runquotad` with
+  # a socket under /tmp and the real `runquota run`, and stubs `nix`; the
+  # default devShell carries `runquota`, `runquotad`, python3 and just
+  # (`packages.runquota`, the pinned Reprobuild's runquota). The second step
+  # deletes the bridge from a copy of the Justfile and requires the bound to
+  # fail ("MUTATION KILLED"), which is what shows the first step can fail.
+  test-runquota-bridge:
+    timeout-minutes: 30
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - name: Checkout first to use locally defined actions
+        uses: actions/checkout@v7
+
+      - name: Setup Nix
+        uses: ./.github/setup-nix
+        with:
+          push-to-cache: false
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
+          # reads it anonymously, gets 401, and builds from source on any
+          # runner whose host netrc does not already carry the credential.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          devshell: default
+
+      - name: The `image` recipe's build is bounded by a RunQuota lease
+        run: bash tests/test_runquota_bridge.sh
+
+      - name: 'Negative control: without the bridge the bound fails'
+        if: always()
+        run: bash tests/test_runquota_bridge.sh --mutate
+
   test-mcl-secret-integration:
     # Successful runs: at most 20 minutes (last 100 CI runs).
     timeout-minutes: 45

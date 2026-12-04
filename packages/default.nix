@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ lib, inputs, ... }:
 {
   perSystem =
     {
@@ -270,6 +270,18 @@
           + "so this attribute fails rather than forwarding — see "
           + "metacraft-specs/infrastructure/metacraft-cli.md section 2.5."
         );
+      }
+      # The RunQuota CLI and daemon (`runquota`, `runquotad`) at the revision
+      # the pinned Reprobuild locks as `runquota-src`, built by runquota's own
+      # `packages.default`. Taken from the pin rather than from a runquota input
+      # of this flake, so the organisation still has ONE pin: the runquota a
+      # consumer's shell or CI gets here is the one the pinned `repro` was
+      # built and tested against. The RunQuota bridge tests of this repository
+      # and its consumers (`tests/test_runquota_bridge.sh`) need both binaries
+      # on PATH; consumers add `inputs'.nixos-modules.packages.runquota` to the
+      # shell their CI enters.
+      // optionalAttrs (inputs.reprobuild.inputs.runquota-src.packages ? ${system}) {
+        runquota = inputs.reprobuild.inputs.runquota-src.packages.${system}.default;
       }
       // optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
         aztec = pkgs.callPackage ./aztec { };
