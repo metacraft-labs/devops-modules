@@ -104,7 +104,9 @@ inputs:
       network ACL, unreachable). `warn` (default): cache.nixos.org must be
       usable; any other unusable cache produces a warning annotation and is
       removed from this job's nix.conf so no nix command waits on it. `off`:
-      no probe. See probe-substituters.sh.
+      no probe. See probe-substituters.sh. On a GitHub-hosted runner
+      (`runner.environment`) every cache other than cache.nixos.org is probed
+      once, without retries; self-hosted runners retry every cache.
     required: false
     default: 'warn'
   netbird-setup-key:
@@ -615,11 +617,14 @@ runs:
     # will use, before any step asks it to substitute. An unreadable cache is
     # otherwise one warning line followed by a source build of the closure.
     - name: Probe binary caches
+      id: probe
       if: ${{ inputs.substituter-preflight != 'off' }}
       shell: bash
       env:
         SETUP_NIX_PROBE_SUBSTITUTERS: https://cache.nixos.org ${{ inputs.substituters }}
         SETUP_NIX_PROBE_MODE: ${{ inputs.substituter-preflight }}
+        # `github-hosted` probes the private caches once (no retries).
+        SETUP_NIX_PROBE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
         netrc="$MCL_JOB_CREDENTIALS_DIR/netrc"
         if [ ! -e "$netrc" ]; then
