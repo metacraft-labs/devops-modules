@@ -61,8 +61,23 @@ jobs:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
 
+      # setup-nix reads the Nix pin from this repository's flake.lock
+      # (read-locked-nix-pin.sh), which the fixture drops. Keep a copy outside
+      # the tree and point the reader at it, so both setup-nix calls below
+      # read the real pin. The pin directory is set too, so the assertion can
+      # tell that the first call got past reading the pin. Whether the runner
+      # already has Nix is recorded as setup-nix sees it, because only then is
+      # the pin optional to it.
       - name: Stage the devShell test fixture as the workspace flake
         run: |
+          cp flake.lock "$RUNNER_TEMP/devops-modules-flake.lock"
+          had_nix=false
+          if command -v nix >/dev/null; then had_nix=true; fi
+          {
+            echo "SETUP_NIX_FLAKE_LOCK=$RUNNER_TEMP/devops-modules-flake.lock"
+            echo "SETUP_NIX_PIN_DIR=$RUNNER_TEMP/devshell-nix-pin"
+            echo "DEVSHELL_RUNNER_HAD_NIX=$had_nix"
+          } >>"$GITHUB_ENV"
           cp .github/setup-nix/tests/devshell-fixture/flake.nix ./flake.nix
           rm -f flake.lock
 
@@ -85,10 +100,35 @@ jobs:
           nix-github-token: ${{ github.token }}
           devshell: failing
 
+      # 'failure' alone does not say why. On 2026-12-08 (run 48133528097) the
+      # first call failed because it could not read flake.lock, and this step
+      # passed. So also require that the call got past reading and installing
+      # the pinned Nix, and that the fixture's devShell fails with the
+      # fixture's own message. Everything else up to the devShell build is the
+      # same in the second call, which must succeed. On a runner that already
+      # has Nix, setup-nix keeps that Nix and a failed pin read is only a
+      # warning that leaves no nix.json, so the pin is required only on a
+      # runner setup-nix installed Nix on.
       - name: Assert the failing devShell was detected
         run: |
           if [ "${{ steps.setup-failing.outcome }}" != "failure" ]; then
             echo "::error::Setup Nix reported '${{ steps.setup-failing.outcome }}' for a devShell that fails to build; expected 'failure'."
+            exit 1
+          fi
+          if [ "$DEVSHELL_RUNNER_HAD_NIX" != true ] && [ ! -s "$SETUP_NIX_PIN_DIR/nix.json" ]; then
+            echo "::error::Setup Nix failed before it read the Nix pin ($SETUP_NIX_PIN_DIR/nix.json is missing), not at the devShell build."
+            exit 1
+          fi
+          if ! command -v nix >/dev/null; then
+            echo "::error::Setup Nix failed before Nix was on PATH, not at the devShell build."
+            exit 1
+          fi
+          rc=0
+          nix --extra-experimental-features "nix-command flakes" \
+            print-dev-env .#failing >/dev/null 2>"$RUNNER_TEMP/failing-devshell.log" || rc=$?
+          if [ "$rc" -eq 0 ] || ! grep -q 'deliberately failing build for the setup-nix regression test' "$RUNNER_TEMP/failing-devshell.log"; then
+            cat "$RUNNER_TEMP/failing-devshell.log"
+            echo "::error::The fixture's failing devShell did not fail with its own message (exit $rc)."
             exit 1
           fi
           echo "OK: Setup Nix correctly failed when the devShell could not be built."
