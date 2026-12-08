@@ -23,7 +23,8 @@
 # script), SETUP_NIX_PIN_INPUT (default metacraft-github-actions),
 # SETUP_NIX_PIN_BASE_URL (default https://raw.githubusercontent.com),
 # SETUP_NIX_PIN_DIR (default RUNNER_TEMP/setup-nix-nix-pin),
-# SETUP_NIX_PIN_ATTEMPTS (default 3) and SETUP_NIX_PIN_DELAY (default 5).
+# SETUP_NIX_PIN_ATTEMPTS (default 3), SETUP_NIX_PIN_DELAY (default 5) and
+# SETUP_NIX_LOCK_PARSER (default: python3 if on PATH, else nix-instantiate).
 
 set -uo pipefail
 
@@ -45,11 +46,64 @@ give_up() {
   exit 1
 }
 
-command -v python3 >/dev/null 2>&1 || give_up "python3 is needed to read $lock"
 [ -r "$lock" ] || give_up "cannot read $lock"
+case "$lock" in /*) ;; *) lock="$PWD/$lock" ;; esac
 
-# `<owner> <repo> <rev>` of the root input, following a `follows` path.
-locked="$(python3 -I - "$lock" "$input" <<'PY'
+# `<owner> <repo> <rev>` of the root input, following a `follows` path. Two
+# readers that apply the same rules: python3, which every GitHub-hosted image
+# has (and the install path needs, since it has no Nix yet), and Nix's own
+# JSON parser for a runner that has Nix but no python3 on PATH (the
+# self-hosted macOS runners), so the pin is still compared there.
+# SETUP_NIX_LOCK_PARSER (python3 or nix) forces one, for the contract suite.
+parser="${SETUP_NIX_LOCK_PARSER:-}"
+if [ -z "$parser" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    parser=python3
+  elif command -v nix-instantiate >/dev/null 2>&1; then
+    parser=nix
+  else
+    give_up "reading $lock needs python3 or nix-instantiate, and neither is on PATH"
+  fi
+fi
+
+read_with_nix() {
+  local expr out
+  # `read -d ''` reads to the end and returns 1 there; that is not an error.
+  IFS= read -r -d '' expr <<'NIX' || :
+{ lockFile, input }:
+let
+  lock = builtins.fromJSON (builtins.readFile lockFile);
+  nodes = lock.nodes or { };
+  inputsOf = node: if builtins.isString node then (nodes.${node} or { }).inputs or { } else { };
+  resolve =
+    depth: ref:
+    if depth > 32 then
+      null
+    else if builtins.isString ref then
+      ref
+    else if builtins.isList ref then
+      builtins.foldl' (
+        node: step: if node == null then null else resolve (depth + 1) ((inputsOf node).${step} or null)
+      ) (lock.root or null) ref
+    else
+      null;
+  key = resolve 0 ((inputsOf (lock.root or null)).${input} or null);
+  locked = if key == null then { } else (nodes.${key} or { }).locked or { };
+  field = k: if builtins.isString (locked.${k} or null) && locked.${k} != "" then locked.${k} else null;
+  fields = map field [ "owner" "repo" "rev" ];
+in
+if (locked.type or null) == "github" && !(builtins.elem null fields) && builtins.match "[0-9a-f]{40}" (field "rev") != null then
+  builtins.concatStringsSep " " fields
+else
+  throw "the root input ${builtins.toJSON input} is not a locked github input: ${builtins.toJSON locked}"
+NIX
+  out="$(nix-instantiate --eval --strict --json --argstr lockFile "$lock" --argstr input "$input" --expr "$expr")" || return 1
+  out="${out#\"}"
+  printf '%s\n' "${out%\"}"
+}
+
+read_with_python() {
+  python3 -I - "$lock" "$input" <<'PY'
 import json, re, sys
 lock = json.load(open(sys.argv[1]))
 nodes, root = lock.get("nodes", {}), lock.get("root")
@@ -76,7 +130,13 @@ if locked.get("type") != "github" or not all(isinstance(v, str) and v for v in f
     sys.exit(f"the root input {sys.argv[2]!r} is not a locked github input: {locked!r}")
 print(" ".join(fields))
 PY
-)" || give_up "cannot read the locked $input input from $lock (see above)"
+}
+
+case "$parser" in
+  python3) locked="$(read_with_python)" ;;
+  nix) locked="$(read_with_nix)" ;;
+  *) give_up "SETUP_NIX_LOCK_PARSER is $parser, not python3 or nix" ;;
+esac || give_up "cannot read the locked $input input from $lock with $parser (see above)"
 read -r owner repo rev <<<"$locked"
 
 # The pin's tarball hashes decide which Nix the installer runs as root, so the
@@ -104,7 +164,7 @@ for ((attempt = 1; ; attempt++)); do
   sleep "$delay"
   delay=$((delay * 2))
 done
-echo "setup-nix: the Nix pin is $owner/$repo pins/nix.json at $rev (this repository's flake.lock)"
+echo "setup-nix: the Nix pin is $owner/$repo pins/nix.json at $rev (this repository's flake.lock, read with $parser)"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'file=%s\nrev=%s\n' "$file" "$rev" >>"$GITHUB_OUTPUT"
 fi

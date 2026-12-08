@@ -126,7 +126,9 @@
 
       # Contract suite for read-locked-nix-pin.sh: the Nix pin is read at the
       # metacraft-github-actions revision flake.lock locks, including this
-      # repository's own flake.lock.
+      # repository's own flake.lock, by both of its readers (python3, and
+      # nix-instantiate for a runner without python3). The sandbox has no Nix
+      # store to talk to; evaluating JSON needs none, so Nix gets a dummy one.
       checks.setup-nix-read-locked-nix-pin =
         pkgs.runCommand "setup-nix-read-locked-nix-pin"
           {
@@ -137,10 +139,12 @@
               pkgs.diffutils
               pkgs.gnugrep
               pkgs.gnused
+              pkgs.nix
               pkgs.python3
             ];
           }
           ''
+            export HOME="$TMPDIR" NIX_REMOTE=dummy://
             mkdir -p repo/.github
             cp -r ${../.github/setup-nix} repo/.github/setup-nix
             cp ${../flake.lock} repo/flake.lock

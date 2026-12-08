@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Contract test for ../read-locked-nix-pin.sh.
 #
-# Real: the script, python3 reading real flake.lock files (scratch ones, and
-# this repository's own), and curl over file:// from a scratch mirror laid
-# out as raw.githubusercontent.com is. Stubbed: `sleep`, which records the
-# backoff. Each failure case is paired with one that must succeed.
+# Real: the script, both of its lock readers (python3, and nix-instantiate for
+# a runner that has Nix but no python3) reading real flake.lock files (scratch
+# ones, and this repository's own), and curl over file:// from a scratch
+# mirror laid out as raw.githubusercontent.com is. Stubbed: `sleep`, which
+# records the backoff. Each failure case is paired with one that must succeed.
+# A reader whose tool is not on PATH is reported as skipped, never as passed.
 
 # `A && check .. ok || check .. bad` is intended: check always returns 0, so
 # the `bad` branch runs exactly when A fails.
@@ -54,68 +56,124 @@ lock "$tmp/case.lock" '"mga"' github Metacraft-Labs
 lock "$tmp/upper-rev.lock" '"mga"' github metacraft-labs metacraft-github-actions "$(tr a-f A-F <<<"$rev")"
 lock "$tmp/short-rev.lock" '"mga"' github metacraft-labs metacraft-github-actions "${rev:0:12}"
 # Each lock above that names another repository has a pin waiting in the
-# mirror, so only the owner and repo check can make it fail.
+# mirror, so only the owner and repo check can make it fail. On a
+# case-insensitive file system (macOS) Metacraft-Labs is the same directory as
+# metacraft-labs, which already holds the pin.
 for other in someone-else/metacraft-github-actions metacraft-labs/metacraft-github-actions-fork Metacraft-Labs/metacraft-github-actions; do
   mkdir -p "$tmp/mirror/$other/$rev/pins"
-  cp "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/mirror/$other/$rev/pins/"
+  [ -e "$tmp/mirror/$other/$rev/pins/nix.json" ] ||
+    cp "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/mirror/$other/$rev/pins/"
 done
 
-# run <lock> [optional]: exit status in $rc, output in $tmp/out.
+# run <lock> [optional]: exit status in $rc, output in $tmp/out. The reader
+# is $parser (python3 or nix); RUN_PATH replaces the stub directory's PATH.
+parser=""
 run() {
   rm -rf "$tmp/runner"
   mkdir -p "$tmp/runner"
   : >"$tmp/runner/output"
   : >"$tmp/sleeps"
   rc=0
-  env PATH="$tmp/bin:$PATH" STUB_DIR="$tmp" RUNNER_TEMP="$tmp/runner" \
+  env PATH="$tmp/bin:${RUN_PATH:-$PATH}" STUB_DIR="$tmp" RUNNER_TEMP="$tmp/runner" \
     GITHUB_OUTPUT="$tmp/runner/output" SETUP_NIX_FLAKE_LOCK="$1" \
     SETUP_NIX_PIN_BASE_URL="file://$tmp/mirror" SETUP_NIX_PIN_OPTIONAL="${2:-false}" \
-    SETUP_NIX_PIN_ATTEMPTS=2 SETUP_NIX_PIN_DELAY=1 \
-    bash "$script" >"$tmp/out" 2>&1 || rc=$?
+    SETUP_NIX_PIN_ATTEMPTS=2 SETUP_NIX_PIN_DELAY=1 SETUP_NIX_LOCK_PARSER="$parser" \
+    "$BASH" "$script" >"$tmp/out" 2>&1 || rc=$?
 }
 output() { sed -n "s/^$1=//p" "$tmp/runner/output"; }
 
-# 1. The pin at the locked revision is downloaded and handed on.
-run "$tmp/direct.lock"
-[ "$rc" -eq 0 ] && [ "$(output rev)" = "$rev" ] && check "the locked revision is read" ok || { check "the locked revision is read" bad; cat "$tmp/out"; }
-cmp -s "$(output file)" "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" && check "the pin at that revision is downloaded" ok || check "the pin at that revision is downloaded" bad
+# The lock cases, once per reader.
+lock_cases() {
+  # 1. The pin at the locked revision is downloaded and handed on.
+  run "$tmp/direct.lock"
+  [ "$rc" -eq 0 ] && [ "$(output rev)" = "$rev" ] && check "$parser: the locked revision is read" ok || { check "$parser: the locked revision is read" bad; cat "$tmp/out"; }
+  cmp -s "$(output file)" "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" && check "$parser: the pin at that revision is downloaded" ok || check "$parser: the pin at that revision is downloaded" bad
 
-# 2. A `follows` input resolves to the node it follows.
-run "$tmp/follows.lock"
-[ "$rc" -eq 0 ] && [ "$(output rev)" = "$rev" ] && check "a follows input is resolved" ok || check "a follows input is resolved" bad
+  # 2. A `follows` input resolves to the node it follows.
+  run "$tmp/follows.lock"
+  [ "$rc" -eq 0 ] && [ "$(output rev)" = "$rev" ] && check "$parser: a follows input is resolved" ok || check "$parser: a follows input is resolved" bad
 
-# 3. Negative controls: no locked github input, or no pin at that revision.
-run "$tmp/path.lock"
-[ "$rc" -ne 0 ] && grep -q 'is not a locked github input' "$tmp/out" && [ -z "$(output file)" ] && check "a non-github input fails" ok || check "a non-github input fails" bad
-run "$tmp/absent.lock"
-[ "$rc" -ne 0 ] && check "an input that resolves to nothing fails" ok || check "an input that resolves to nothing fails" bad
-# A lock naming another repository fails, even when that repository has a pin.
-for case in "owner:another owner" "repo:another repository" "case:an owner differing only in case"; do
-  run "$tmp/${case%%:*}.lock"
-  [ "$rc" -ne 0 ] && grep -q '::error::.*the Nix pin is read only from metacraft-labs/metacraft-github-actions' "$tmp/out" && [ -z "$(output file)" ] && check "${case#*:} fails" ok || { check "${case#*:} fails" bad; cat "$tmp/out"; }
+  # 3. Negative controls: no locked github input, or no pin at that revision.
+  run "$tmp/path.lock"
+  [ "$rc" -ne 0 ] && grep -q 'is not a locked github input' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: a non-github input fails" ok || check "$parser: a non-github input fails" bad
+  run "$tmp/absent.lock"
+  [ "$rc" -ne 0 ] && check "$parser: an input that resolves to nothing fails" ok || check "$parser: an input that resolves to nothing fails" bad
+  # A lock naming another repository fails, even when that repository has a pin.
+  for case in "owner:another owner" "repo:another repository" "case:an owner differing only in case"; do
+    run "$tmp/${case%%:*}.lock"
+    [ "$rc" -ne 0 ] && grep -q '::error::.*the Nix pin is read only from metacraft-labs/metacraft-github-actions' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: ${case#*:} fails" ok || { check "$parser: ${case#*:} fails" bad; cat "$tmp/out"; }
+  done
+  for case in "upper-rev:an upper-case revision" "short-rev:a short revision"; do
+    run "$tmp/${case%%:*}.lock"
+    [ "$rc" -ne 0 ] && grep -q 'is not a locked github input' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: ${case#*:} fails" ok || check "$parser: ${case#*:} fails" bad
+  done
+  mv "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/moved.json"
+  run "$tmp/direct.lock"
+  [ "$rc" -ne 0 ] && grep -q 'cannot download the Nix pin' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: a revision without the pin fails" ok || check "$parser: a revision without the pin fails" bad
+  [ "$(tr '\n' ' ' <"$tmp/sleeps")" = "1 " ] && check "$parser: the download is retried" ok || check "$parser: the download is retried" bad
+
+  # 4. When the runner already has Nix, a failure only warns.
+  run "$tmp/direct.lock" true
+  [ "$rc" -eq 0 ] && grep -q '::warning::' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: optional: a failure warns and succeeds" ok || check "$parser: optional: a failure warns and succeeds" bad
+  run "$tmp/owner.lock" true
+  [ "$rc" -eq 0 ] && grep -q '::warning::.*the Nix pin is read only from' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: optional: another owner warns and hands on no pin" ok || check "$parser: optional: another owner warns and hands on no pin" bad
+  mv "$tmp/moved.json" "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json"
+  run "$tmp/direct.lock" true
+  [ "$rc" -eq 0 ] && [ -n "$(output file)" ] && ! grep -q '::warning::' "$tmp/out" && check "$parser: optional: a success is the same as required" ok || check "$parser: optional: a success is the same as required" bad
+  run "$tmp/direct.lock"
+  grep -q "read with $parser" "$tmp/out" && check "$parser: that reader read the lock" ok || check "$parser: that reader read the lock" bad
+}
+
+have_python3=false have_nix=false
+command -v python3 >/dev/null 2>&1 && have_python3=true
+command -v nix-instantiate >/dev/null 2>&1 && have_nix=true
+for parser in python3 nix; do
+  tool=$parser
+  [ "$parser" = nix ] && tool=nix-instantiate
+  if command -v "$tool" >/dev/null 2>&1; then
+    lock_cases
+  else
+    echo "skip - $parser: $tool is not on PATH, so its reader was not tested"
+  fi
 done
-for case in "upper-rev:an upper-case revision" "short-rev:a short revision"; do
-  run "$tmp/${case%%:*}.lock"
-  [ "$rc" -ne 0 ] && grep -q 'is not a locked github input' "$tmp/out" && [ -z "$(output file)" ] && check "${case#*:} fails" ok || check "${case#*:} fails" bad
-done
-mv "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/moved.json"
-run "$tmp/direct.lock"
-[ "$rc" -ne 0 ] && grep -q 'cannot download the Nix pin' "$tmp/out" && [ -z "$(output file)" ] && check "a revision without the pin fails" ok || check "a revision without the pin fails" bad
-[ "$(tr '\n' ' ' <"$tmp/sleeps")" = "1 " ] && check "the download is retried" ok || check "the download is retried" bad
+parser=""
 
-# 4. When the runner already has Nix, a failure only warns.
-run "$tmp/direct.lock" true
-[ "$rc" -eq 0 ] && grep -q '::warning::' "$tmp/out" && [ -z "$(output file)" ] && check "optional: a failure warns and succeeds" ok || check "optional: a failure warns and succeeds" bad
-run "$tmp/owner.lock" true
-[ "$rc" -eq 0 ] && grep -q '::warning::.*the Nix pin is read only from' "$tmp/out" && [ -z "$(output file)" ] && check "optional: another owner warns and hands on no pin" ok || check "optional: another owner warns and hands on no pin" bad
-mv "$tmp/moved.json" "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json"
-run "$tmp/direct.lock" true
-[ "$rc" -eq 0 ] && [ -n "$(output file)" ] && ! grep -q '::warning::' "$tmp/out" && check "optional: a success is the same as required" ok || check "optional: a success is the same as required" bad
+# 4b. Without a forced reader: python3 when it is on PATH; Nix when only Nix
+# is; and a clear failure with neither. A PATH holding only the tools the
+# script needs, so python3 is absent whatever the host has.
+mkdir -p "$tmp/nopy" "$tmp/neither"
+for tool in curl dirname mkdir rm nix-instantiate; do
+  if found="$(command -v "$tool")"; then
+    ln -s "$found" "$tmp/nopy/$tool"
+    [ "$tool" = nix-instantiate ] || ln -s "$found" "$tmp/neither/$tool"
+  fi
+done
+if [ "$have_nix" = true ]; then
+  RUN_PATH="$tmp/nopy" run "$tmp/direct.lock"
+  [ "$rc" -eq 0 ] && [ "$(output rev)" = "$rev" ] && grep -q 'read with nix' "$tmp/out" && check "no python3 on PATH: Nix reads the lock" ok || { check "no python3 on PATH: Nix reads the lock" bad; cat "$tmp/out"; }
+  RUN_PATH="$tmp/nopy" run "$tmp/owner.lock"
+  [ "$rc" -ne 0 ] && grep -q 'the Nix pin is read only from' "$tmp/out" && check "no python3 on PATH: another owner still fails" ok || check "no python3 on PATH: another owner still fails" bad
+else
+  echo "skip - nix-instantiate is not on PATH, so the fallback reader was not tested"
+fi
+RUN_PATH="$tmp/neither" run "$tmp/direct.lock"
+[ "$rc" -ne 0 ] && grep -q 'needs python3 or nix-instantiate' "$tmp/out" && [ -z "$(output file)" ] && check "neither python3 nor Nix: fails and names both" ok || check "neither python3 nor Nix: fails and names both" bad
+RUN_PATH="$tmp/neither" run "$tmp/direct.lock" true
+[ "$rc" -eq 0 ] && grep -q '::warning::.*needs python3 or nix-instantiate' "$tmp/out" && check "neither python3 nor Nix, optional: warns" ok || check "neither python3 nor Nix, optional: warns" bad
+if [ "$have_python3" = true ]; then
+  run "$tmp/direct.lock"
+  [ "$rc" -eq 0 ] && grep -q 'read with python3' "$tmp/out" && check "python3 on PATH is used by default" ok || check "python3 on PATH is used by default" bad
+fi
 
 # 5. This repository's own flake.lock locks metacraft-github-actions so.
 repo_lock="$here/../../../flake.lock"
 if [ -r "$repo_lock" ]; then
-  want="$(python3 -I -c 'import json, sys; l = json.load(open(sys.argv[1])); print(l["nodes"][l["nodes"]["root"]["inputs"]["metacraft-github-actions"]]["locked"]["rev"])' "$repo_lock")"
+  if [ "$have_python3" = true ]; then
+    want="$(python3 -I -c 'import json, sys; l = json.load(open(sys.argv[1])); print(l["nodes"][l["nodes"]["root"]["inputs"]["metacraft-github-actions"]]["locked"]["rev"])' "$repo_lock")"
+  else
+    # shellcheck disable=SC2016 # Nix's ${...}, not the shell's.
+    want="$(nix-instantiate --eval --strict --json --argstr f "$repo_lock" --expr '{ f }: let l = builtins.fromJSON (builtins.readFile f); in l.nodes.${l.nodes.${l.root}.inputs.metacraft-github-actions}.locked.rev' | tr -d '"')"
+  fi
   mkdir -p "$tmp/mirror/metacraft-labs/metacraft-github-actions/$want/pins"
   cp "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/mirror/metacraft-labs/metacraft-github-actions/$want/pins/"
   run "$repo_lock"
