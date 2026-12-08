@@ -12,7 +12,10 @@
 # metacraft-github-actions, and never on its own; nothing in this repository
 # states a Nix version. The input must lock exactly
 # metacraft-labs/metacraft-github-actions at a full commit (40 lowercase hex
-# digits); a lock naming any other repository is refused.
+# digits); a lock naming any other repository is refused. The owner, repo and
+# rev become the download URL, so each is checked twice: by the reader, which
+# refuses anything that is not a plain name or a full revision before it
+# prints them, and again by this script on the exact values the URL uses.
 #
 # Writes `file` (the downloaded pin) and `rev` (the revision read) to
 # GITHUB_OUTPUT. When SETUP_NIX_PIN_OPTIONAL is `true` (the runner already has
@@ -49,7 +52,10 @@ give_up() {
 [ -r "$lock" ] || give_up "cannot read $lock"
 case "$lock" in /*) ;; *) lock="$PWD/$lock" ;; esac
 
-# `<owner> <repo> <rev>` of the root input, following a `follows` path. Two
+# `<owner> <repo> <rev>` of the root input, following a `follows` path, on
+# one line. Each reader refuses an owner or repo outside [A-Za-z0-9._-]+ and a
+# rev that is not 40 lowercase hex digits, so none of the three can hold a
+# space or a newline and the line splits back into exactly those values. Two
 # readers that apply the same rules: python3, which every GitHub-hosted image
 # has (and the install path needs, since it has no Nix yet), and Nix's own
 # JSON parser for a runner that has Nix but no python3 on PATH (the
@@ -91,8 +97,15 @@ let
   locked = if key == null then { } else (nodes.${key} or { }).locked or { };
   field = k: if builtins.isString (locked.${k} or null) && locked.${k} != "" then locked.${k} else null;
   fields = map field [ "owner" "repo" "rev" ];
+  name = k: builtins.match "[A-Za-z0-9._-]+" (field k) != null;
 in
-if (locked.type or null) == "github" && !(builtins.elem null fields) && builtins.match "[0-9a-f]{40}" (field "rev") != null then
+if
+  (locked.type or null) == "github"
+  && !(builtins.elem null fields)
+  && name "owner"
+  && name "repo"
+  && builtins.match "[0-9a-f]{40}" (field "rev") != null
+then
   builtins.concatStringsSep " " fields
 else
   throw "the root input ${builtins.toJSON input} is not a locked github input: ${builtins.toJSON locked}"
@@ -125,7 +138,8 @@ def resolve(ref, depth=0):
 key = resolve(nodes.get(root, {}).get("inputs", {}).get(sys.argv[2]))
 locked = nodes.get(key, {}).get("locked", {}) if key else {}
 fields = [locked.get(k) for k in ("owner", "repo", "rev")]
-if locked.get("type") != "github" or not all(isinstance(v, str) and v for v in fields) \
+if locked.get("type") != "github" or not all(isinstance(v, str) for v in fields) \
+        or not all(re.fullmatch(r"[A-Za-z0-9._-]+", v) for v in fields[:2]) \
         or not re.fullmatch(r"[0-9a-f]{40}", fields[2]):
     sys.exit(f"the root input {sys.argv[2]!r} is not a locked github input: {locked!r}")
 print(" ".join(fields))
@@ -137,7 +151,18 @@ case "$parser" in
   nix) locked="$(read_with_nix)" ;;
   *) give_up "SETUP_NIX_LOCK_PARSER is $parser, not python3 or nix" ;;
 esac || give_up "cannot read the locked $input input from $lock with $parser (see above)"
-read -r owner repo rev <<<"$locked"
+# Check the values the URL is built from, not the ones the reader checked:
+# splitting the reader's output again must give back exactly three fields
+# from one line. A newline or a space inside a field would otherwise shift
+# text from the owner or the repo into the rev (`../..` segments included).
+case "$locked" in
+  *$'\n'* | *$'\r'*) give_up "the locked $input input in $lock is more than one line once read: refused" ;;
+esac
+read -r -a fields <<<"$locked"
+if [ "${#fields[@]}" -ne 3 ]; then
+  give_up "the locked $input input in $lock reads as ${#fields[@]} fields, not owner, repo and rev: refused"
+fi
+owner="${fields[0]}" repo="${fields[1]}" rev="${fields[2]}"
 
 # The pin's tarball hashes decide which Nix the installer runs as root, so the
 # pin is read from the organisation's repository and nowhere else. A relock to
@@ -146,6 +171,9 @@ pin_owner=metacraft-labs
 pin_repo=metacraft-github-actions
 if [ "$owner" != "$pin_owner" ] || [ "$repo" != "$pin_repo" ]; then
   give_up "the locked $input input is $owner/$repo, not $pin_owner/$pin_repo; the Nix pin is read only from $pin_owner/$pin_repo"
+fi
+if ! [[ $rev =~ ^[0-9a-f]{40}$ ]]; then
+  give_up "the locked $input input's rev is not 40 lowercase hex digits: refused"
 fi
 
 url="${base_url%/}/$owner/$repo/$rev/pins/nix.json"

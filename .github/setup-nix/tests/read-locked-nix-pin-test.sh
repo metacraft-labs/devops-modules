@@ -5,7 +5,9 @@
 # a runner that has Nix but no python3) reading real flake.lock files (scratch
 # ones, and this repository's own), and curl over file:// from a scratch
 # mirror laid out as raw.githubusercontent.com is. Stubbed: `sleep`, which
-# records the backoff. Each failure case is paired with one that must succeed.
+# records the backoff. Wrapped: `curl`, which records each URL and then runs
+# the real curl, so a refusal can be shown to come before any download. Each
+# failure case is paired with one that must succeed.
 # A reader whose tool is not on PATH is reported as skipped, never as passed.
 
 # `A && check .. ok || check .. bad` is intended: check always returns 0, so
@@ -23,6 +25,9 @@ check() { if [ "$2" = ok ]; then echo "ok   - $1"; else echo "FAIL - $1"; fail=1
 mkdir -p "$tmp/bin"
 { printf '#!%s\n' "$BASH"; echo 'echo "$1" >>"$STUB_DIR/sleeps"'; } >"$tmp/bin/sleep"
 chmod +x "$tmp/bin/sleep"
+real_curl="$(command -v curl)"
+{ printf '#!%s\n' "$BASH"; printf '%s\n' 'printf "%s\n" "$*" >>"$STUB_DIR/curls"'; printf 'exec %q "$@"\n' "$real_curl"; } >"$tmp/bin/curl"
+chmod +x "$tmp/bin/curl"
 
 rev=0123456789abcdef0123456789abcdef01234567
 mkdir -p "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins"
@@ -55,6 +60,15 @@ lock "$tmp/repo.lock" '"mga"' github metacraft-labs metacraft-github-actions-for
 lock "$tmp/case.lock" '"mga"' github Metacraft-Labs
 lock "$tmp/upper-rev.lock" '"mga"' github metacraft-labs metacraft-github-actions "$(tr a-f A-F <<<"$rev")"
 lock "$tmp/short-rev.lock" '"mga"' github metacraft-labs metacraft-github-actions "${rev:0:12}"
+# Values that a reader could print as more or fewer than three fields, each
+# built to move `../..` segments into the rev the URL is made from. The `?`
+# turns the rest of the URL into a query, which a file:// URL ignores. JSON
+# escapes, so `\n` below is a newline in the parsed value.
+evil='../../evil/fork/main/pins/nix.json?'
+lock "$tmp/repo-space-newline.lock" '"mga"' github metacraft-labs "metacraft-github-actions $evil\\n"
+lock "$tmp/repo-space.lock" '"mga"' github metacraft-labs "metacraft-github-actions $evil"
+lock "$tmp/owner-newline.lock" '"mga"' github "metacraft-labs metacraft-github-actions $evil\\nx"
+lock "$tmp/rev-junk.lock" '"mga"' github metacraft-labs metacraft-github-actions "$rev/../../../evil/fork/main/pins/nix.json?"
 # Each lock above that names another repository has a pin waiting in the
 # mirror, so only the owner and repo check can make it fail. On a
 # case-insensitive file system (macOS) Metacraft-Labs is the same directory as
@@ -64,6 +78,13 @@ for other in someone-else/metacraft-github-actions metacraft-labs/metacraft-gith
   [ -e "$tmp/mirror/$other/$rev/pins/nix.json" ] ||
     cp "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/mirror/$other/$rev/pins/"
 done
+# And a valid pin where those crafted values would lead the download, so a
+# missing file cannot explain their refusal. Control: the mirror serves it at
+# the URL the rev-junk lock would build.
+mkdir -p "$tmp/mirror/evil/fork/main/pins"
+cp "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/mirror/evil/fork/main/pins/"
+"$real_curl" -fsS -o "$tmp/evil.json" "file://$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/../../../evil/fork/main/pins/nix.json?/pins/nix.json" &&
+  cmp -s "$tmp/evil.json" "$tmp/mirror/evil/fork/main/pins/nix.json" && check "control: the mirror serves a pin at the crafted path" ok || check "control: the mirror serves a pin at the crafted path" bad
 
 # run <lock> [optional]: exit status in $rc, output in $tmp/out. The reader
 # is $parser (python3 or nix); RUN_PATH replaces the stub directory's PATH.
@@ -73,6 +94,7 @@ run() {
   mkdir -p "$tmp/runner"
   : >"$tmp/runner/output"
   : >"$tmp/sleeps"
+  : >"$tmp/curls"
   rc=0
   env PATH="$tmp/bin:${RUN_PATH:-$PATH}" STUB_DIR="$tmp" RUNNER_TEMP="$tmp/runner" \
     GITHUB_OUTPUT="$tmp/runner/output" SETUP_NIX_FLAKE_LOCK="$1" \
@@ -107,6 +129,17 @@ lock_cases() {
     run "$tmp/${case%%:*}.lock"
     [ "$rc" -ne 0 ] && grep -q 'is not a locked github input' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: ${case#*:} fails" ok || check "$parser: ${case#*:} fails" bad
   done
+  # Values that would split into other fields are refused before any download,
+  # by the reader or by the script's checks on what it splits back.
+  for case in "repo-space-newline:a repo holding a space and a newline" "repo-space:a repo holding a space" \
+    "owner-newline:an owner holding a newline" "rev-junk:a rev with trailing text"; do
+    run "$tmp/${case%%:*}.lock"
+    [ "$rc" -ne 0 ] && grep -q '^::error::' "$tmp/out" &&
+      grep -Eq 'is not a locked github input|more than one line|fields, not owner, repo and rev|the Nix pin is read only from|is not 40 lowercase hex digits' "$tmp/out" &&
+      [ ! -s "$tmp/curls" ] && [ -z "$(output file)" ] && check "$parser: ${case#*:} is refused before any download" ok ||
+      { check "$parser: ${case#*:} is refused before any download" bad; cat "$tmp/out"; }
+  done
+
   mv "$tmp/mirror/metacraft-labs/metacraft-github-actions/$rev/pins/nix.json" "$tmp/moved.json"
   run "$tmp/direct.lock"
   [ "$rc" -ne 0 ] && grep -q 'cannot download the Nix pin' "$tmp/out" && [ -z "$(output file)" ] && check "$parser: a revision without the pin fails" ok || check "$parser: a revision without the pin fails" bad
