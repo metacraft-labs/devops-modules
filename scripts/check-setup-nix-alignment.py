@@ -27,6 +27,14 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
      installer, run it with continue-on-error, revert a failed attempt with
      install-nix-resilience.sh recover and install once more, with the same
      installer-action version; the script and its suite are byte-identical.
+  4. The pinned Nix (metacraft-github-actions pins/nix.json): both download
+     and verify the pinned tarball with pinned-nix.sh fetch before the
+     install, hand it to the install and its retry as `nix-package-url`,
+     check the installed version with pinned-nix.sh check after them, and
+     report a preinstalled Nix with pinned-nix.sh report; all of them read
+     one pin, from the source each side must use (PIN_SOURCES). The installer
+     steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES.
+     pinned-nix.sh and its suite are byte-identical.
 
 Usage:
   check-setup-nix-alignment.py --devops-root DIR --mga-root DIR
@@ -48,6 +56,8 @@ DEVOPS_FILES = {
     "probe-test": ".github/setup-nix/tests/probe-substituters-test.sh",
     "install": ".github/setup-nix/install-nix-resilience.sh",
     "install-test": ".github/setup-nix/tests/install-nix-resilience-test.sh",
+    "pinned": ".github/setup-nix/pinned-nix.sh",
+    "pinned-test": ".github/setup-nix/tests/pinned-nix-test.sh",
 }
 MGA_FILES = {
     "action": "setup-nix/action.yml",
@@ -55,6 +65,28 @@ MGA_FILES = {
     "probe-test": "setup-nix/tests/probe-substituters-test.sh",
     "install": "setup-nix/install-nix-resilience.sh",
     "install-test": "setup-nix/tests/install-nix-resilience-test.sh",
+    "pinned": "setup-nix/pinned-nix.sh",
+    "pinned-test": "setup-nix/tests/pinned-nix-test.sh",
+}
+SHARED = ("probe", "probe-test", "install", "install-test", "pinned", "pinned-test")
+
+# Where each side reads the Nix pin. There is one pin, in
+# metacraft-github-actions: that action reads it from its own checkout, and
+# this one reads it at the metacraft-github-actions revision this
+# repository's flake.lock locks (read-locked-nix-pin.sh), so neither states a
+# Nix version of its own.
+PIN_SOURCES = {
+    "metacraft-github-actions": re.compile(r"^\$\{\{ github\.action_path \}\}/\.\./pins/nix\.json$"),
+    "devops-modules": re.compile(r"^\$\{\{ steps\.([A-Za-z0-9_-]+)\.outputs\.file \}\}$"),
+}
+PIN_SOURCE_SCRIPT = {"devops-modules": "read-locked-nix-pin.sh"}
+
+# Installer `with:` inputs the two actions set differently on purpose.
+INTENTIONAL_WITH_DIFFERENCES = {
+    "extra-conf": (
+        "devops-modules adds allow-symlinked-store when the runner's /nix is a "
+        "symlink; metacraft-github-actions has no such case"
+    ),
 }
 
 # Keys the two actions set differently on purpose. Each needs a reason; adding
@@ -204,6 +236,63 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
     return min(refs)
 
 
+def step_block(step: str, name: str) -> dict[str, str]:
+    """The `name:` mapping (`with:` or `env:`) of a step, as key to raw value."""
+    block = re.search(rf"^      {name}:\n((?:        .*(?:\n|$))+)", step, re.M)
+    if not block:
+        return {}
+    return dict(re.findall(r"^        ([A-Za-z0-9_-]+):[ \t]*(.*?)[ \t]*$", block.group(1), re.M))
+
+
+def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, str]]:
+    """Check the pinned-Nix wiring; return the installer steps' `with:` inputs."""
+    all_steps = steps(action)
+    installs = [i for i, s in enumerate(all_steps) if INSTALLER_USES.search(s)]
+    withs = [step_block(all_steps[i], "with") for i in installs]
+
+    def running(mode: str) -> list[int]:
+        return [i for i, s in enumerate(all_steps) if f'pinned-nix.sh" {mode}' in s]
+
+    fetch, check, report = running("fetch"), running("check"), running("report")
+    if len(fetch) != 1:
+        problems.append(f"{label}: expected exactly one pinned-nix.sh fetch step, found {len(fetch)}")
+    else:
+        if installs and fetch[0] > installs[0]:
+            problems.append(f"{label}: the pinned Nix is downloaded after the install")
+        fetch_id = re.search(r"^      id: (\S+)$", all_steps[fetch[0]], re.M)
+        if not fetch_id:
+            problems.append(f"{label}: the pinned-nix.sh fetch step has no id for the install to read")
+        else:
+            want = "${{ steps.%s.outputs.path }}" % fetch_id.group(1)
+            for name, inputs in zip(("install", "retry"), withs):
+                if inputs.get("nix-package-url") != want:
+                    problems.append(f"{label}: the {name} step does not install the pinned tarball"
+                                    f" (nix-package-url: {want})")
+    if len(check) != 1 or (installs and check[0] < installs[-1]):
+        problems.append(f"{label}: no single pinned-nix.sh check step after the install and its retry")
+    if len(report) != 1:
+        problems.append(f"{label}: no single pinned-nix.sh report step for a runner that already has Nix")
+
+    sources = {step_block(all_steps[i], "env").get("SETUP_NIX_NIX_PIN") for i in fetch + check + report}
+    if len(sources) > 1:
+        problems.append(f"{label}: the pinned-nix.sh steps read different pins: {sorted(map(str, sources))}")
+    source = next(iter(sources)) if len(sources) == 1 else None
+    if sources and len(sources) == 1:
+        match = PIN_SOURCES[label].match(source or "")
+        if not match:
+            problems.append(f"{label}: the pinned-nix.sh steps read the pin from {source!r}, not from"
+                            f" {PIN_SOURCES[label].pattern}")
+        elif label in PIN_SOURCE_SCRIPT:
+            reader = [i for i, s in enumerate(all_steps)
+                      if re.search(rf"^      id: {re.escape(match.group(1))}$", s, re.M)]
+            if not reader or PIN_SOURCE_SCRIPT[label] not in all_steps[reader[0]]:
+                problems.append(f"{label}: the pin comes from step {match.group(1)!r}, which does not"
+                                f" run {PIN_SOURCE_SCRIPT[label]}")
+            elif fetch and reader[0] > fetch[0]:
+                problems.append(f"{label}: the pin is read after the pinned Nix is downloaded")
+    return withs
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -249,7 +338,17 @@ def compare(devops_root: Path, mga_root: Path) -> list[str]:
     if devops_installer and mga_installer and devops_installer != mga_installer:
         problems.append(f"installer action differs: devops-modules {devops_installer}, metacraft-github-actions {mga_installer}")
 
-    for kind in ("probe", "probe-test", "install", "install-test"):
+    devops_with = pinned_nix(devops_action, "devops-modules", problems)
+    mga_with = pinned_nix(mga_action, "metacraft-github-actions", problems)
+    for name, left, right in zip(("install", "retry"), devops_with, mga_with):
+        for key in sorted(set(left) | set(right)):
+            if key in INTENTIONAL_WITH_DIFFERENCES:
+                continue
+            if left.get(key) != right.get(key):
+                problems.append(f"installer {name} step: {key} differs: devops-modules {left.get(key)!r},"
+                                f" metacraft-github-actions {right.get(key)!r}")
+
+    for kind in SHARED:
         left, right = paths[("devops-modules", kind)], paths[("metacraft-github-actions", kind)]
         if not (left.is_file() and right.is_file()):
             continue

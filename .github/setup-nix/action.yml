@@ -1,5 +1,5 @@
 name: Setup Nix
-description: Installs Nix, configures binary caches, and optionally builds/activates a development environment using direnv or a specific Nix devShell.
+description: Installs the pinned Nix (metacraft-github-actions pins/nix.json), configures binary caches, and optionally builds/activates a development environment using direnv or a specific Nix devShell.
 
 inputs:
   push-to-cache:
@@ -38,10 +38,6 @@ inputs:
   nix-gitlab-domain:
     description: GitLab domain to add as access-token in nix.conf
     default: 'gitlab.com'
-    required: false
-  nix-version:
-    description: Deprecated compatibility input; ignored by the Determinate Nix installer.
-    default: ''
     required: false
   experimental-features:
     description: >-
@@ -333,6 +329,29 @@ runs:
           echo "Nix is not installed, will install it"
         fi
 
+    # The Nix this action installs is metacraft-github-actions' pins/nix.json,
+    # the fleet's version, not whichever Nix the newest nix-installer release
+    # bundles (2.36.0 from v3.24.5 when this was written). It is read at the
+    # metacraft-github-actions revision this repository's flake.lock locks,
+    # so it moves with that lock (read-locked-nix-pin.sh). A runner that
+    # already has Nix keeps it: that Nix belongs to the host's configuration,
+    # so a different version is a warning, not a failure (pinned-nix.sh).
+    # Same steps as metacraft-github-actions `setup-nix`, which reads the pin
+    # from its own checkout.
+    - name: Read the pinned Nix
+      id: nix-pin
+      shell: bash
+      env:
+        SETUP_NIX_PIN_OPTIONAL: ${{ steps.check-nix.outputs.has_nix }}
+      run: bash "${{ github.action_path }}/read-locked-nix-pin.sh"
+
+    - name: Compare the runner's Nix with the pinned Nix
+      if: steps.check-nix.outputs.has_nix == 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+      run: bash "${{ github.action_path }}/pinned-nix.sh" report
+
     # A transient DNS failure used to fail the whole job here: infra #2480's
     # eval shard 05 (2026-11-25, runner garm-s6s02y3sz2ix) could not resolve
     # releases.nixos.org ("dns error ... Try again") seconds after other names
@@ -346,6 +365,14 @@ runs:
       shell: bash
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" wait
 
+    - name: Download the pinned Nix
+      id: pinned-nix
+      if: steps.check-nix.outputs.has_nix != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
+
     - name: Install Nix
       id: install-nix
       uses: DeterminateSystems/nix-installer-action@v22
@@ -354,6 +381,7 @@ runs:
       continue-on-error: true
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: Revert the failed Nix install before retrying
@@ -366,7 +394,15 @@ runs:
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
+
+    - name: The installed Nix is the pinned Nix
+      if: steps.check-nix.outputs.has_nix != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+      run: bash "${{ github.action_path }}/pinned-nix.sh" check
 
     # The installer action writes `build-provenance-tags` (a Determinate Nix
     # setting) even for upstream Nix, which then warns on stderr from every

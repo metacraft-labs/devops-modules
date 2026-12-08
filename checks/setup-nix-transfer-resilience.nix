@@ -1,4 +1,4 @@
-{ ... }:
+{ inputs, ... }:
 {
   perSystem =
     { pkgs, ... }:
@@ -100,6 +100,73 @@
             bash setup-nix/tests/install-nix-resilience-test.sh
             touch "$out"
           '';
+
+      # Contract suite for pinned-nix.sh, shared byte-for-byte with
+      # metacraft-github-actions: the pinned Nix tarball is downloaded (real
+      # curl over file://), refused unless it hashes as pinned, and the
+      # installed Nix must report the pinned version (stubbed nix).
+      checks.setup-nix-pinned-nix =
+        pkgs.runCommand "setup-nix-pinned-nix"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.curl
+              pkgs.diffutils
+              pkgs.gnugrep
+              pkgs.gnused
+            ];
+          }
+          ''
+            cp -r ${../.github/setup-nix} setup-nix
+            chmod -R u+w setup-nix
+            bash setup-nix/tests/pinned-nix-test.sh
+            touch "$out"
+          '';
+
+      # Contract suite for read-locked-nix-pin.sh: the Nix pin is read at the
+      # metacraft-github-actions revision flake.lock locks, including this
+      # repository's own flake.lock.
+      checks.setup-nix-read-locked-nix-pin =
+        pkgs.runCommand "setup-nix-read-locked-nix-pin"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.curl
+              pkgs.diffutils
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.python3
+            ];
+          }
+          ''
+            mkdir -p repo/.github
+            cp -r ${../.github/setup-nix} repo/.github/setup-nix
+            cp ${../flake.lock} repo/flake.lock
+            chmod -R u+w repo
+            bash repo/.github/setup-nix/tests/read-locked-nix-pin-test.sh
+            touch "$out"
+          '';
+
+      # setup-nix installs metacraft-github-actions' pins/nix.json at the
+      # revision flake.lock locks. A lock on a revision without that file
+      # would fail every job that installs Nix, so fail here instead.
+      checks.setup-nix-locked-nix-pin =
+        let
+          pins = inputs.metacraft-github-actions.pins;
+        in
+        pkgs.runCommand "setup-nix-locked-nix-pin" { } (
+          if pins ? nix then
+            ''
+              echo "metacraft-github-actions pins/nix.json: Nix ${pins.nix.version}" > "$out"
+            ''
+          else
+            ''
+              echo "the locked metacraft-github-actions has no pins/nix.json, which setup-nix installs Nix from; relock it to a revision that has one" >&2
+              exit 1
+            ''
+        );
 
       # The two setup-nix actions (this repo's and metacraft-github-actions')
       # must write the same transfer settings and run the same preflight.

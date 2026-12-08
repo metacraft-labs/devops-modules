@@ -27,19 +27,7 @@ jobs:
     # Without a bound, a hung test (see mcl.utils.process) held a self-hosted
     # runner for the 6-hour default on every PR, starving other repos' jobs.
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      # Test setup-nix's support for specifying which Nix version to install
-      # on github-hosted runners
-      matrix:
-        include:
-          - runner: [self-hosted, linux, x64]
-            nix-version: ''
-          - runner: [self-hosted, linux, x64]
-            nix-version: 2.28.5
-          - runner: [self-hosted, linux, x64]
-            nix-version: 2.33.0
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
@@ -47,7 +35,6 @@ jobs:
       - name: Setup Nix
         uses: ./.github/setup-nix
         with:
-          nix-version: ${{ matrix.nix-version }}
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -197,6 +184,16 @@ jobs:
         shell: bash
         run: bash .github/setup-nix/tests/install-nix-resilience-test.sh
 
+      # The pinned Nix (metacraft-github-actions pins/nix.json) and the reader
+      # of the locked pin, under this runner's bash and userland, which the
+      # Nix sandbox checks cannot reach. On this runner Nix is preinstalled,
+      # so the action above only reported its version against the pin.
+      - name: Run the pinned-Nix contract tests
+        shell: bash
+        run: |
+          bash .github/setup-nix/tests/pinned-nix-test.sh
+          bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
+
       # The credential path that makes a `type = "git"` private flake input
       # fetchable. `access-tokens` does not cover it — Nix shells out to git,
       # which reads ~/.netrc and not Nix's own netrc. See write-netrc.sh.
@@ -206,6 +203,52 @@ jobs:
         # minimal-PATH self-hosted runners (m3, high-mem-server) do not have.
         # The test refuses to run if any harness tool is still missing.
         run: nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils nixpkgs#findutils --command bash .github/setup-nix/tests/write-netrc-test.sh
+
+  # The install path itself, which no self-hosted runner reaches (each has
+  # Nix, so the action keeps it): on a GitHub-hosted runner without Nix,
+  # setup-nix must install metacraft-github-actions' pins/nix.json at the
+  # revision flake.lock locks, not the Nix the installer release bundles.
+  # metacraft-github-actions' `pins` workflow runs the same install of its own
+  # action on Linux and macOS.
+  test-setup-nix-pinned-install:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout first to use locally defined actions
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The runner has no Nix, so setup-nix installs one
+        shell: bash
+        run: |
+          if command -v nix >/dev/null 2>&1; then
+            echo "::error::$(command -v nix) is already on PATH; this job would test nothing"
+            exit 1
+          fi
+
+      - name: Setup Nix
+        id: setup-nix
+        uses: ./.github/setup-nix
+        with:
+          push-to-cache: false
+
+      - name: The installed Nix is the locked pin's
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETUP_NIX_PIN_DIR="$RUNNER_TEMP/pin-again" GITHUB_OUTPUT="$RUNNER_TEMP/pin-again.out" \
+            bash .github/setup-nix/read-locked-nix-pin.sh
+          pin="$(sed -n 's/^file=//p' "$RUNNER_TEMP/pin-again.out")"
+          read -r version system _ url < <(SETUP_NIX_NIX_PIN="$pin" bash .github/setup-nix/pinned-nix.sh describe)
+          have="$(nix --version)"
+          echo "pinned: $version ($system, $url); installed: $have"
+          [ "${have##* }" = "$version" ]
+          # setup-nix read the pin over TLS by commit; the flake's copy is the
+          # one flake.lock's narHash verifies. The two must be the same pin.
+          nix eval --json .#pins.nix | jq -S 'del(.flakeRef)' >"$RUNNER_TEMP/pin-flake.json"
+          jq -S . "$pin" >"$RUNNER_TEMP/pin-raw.json"
+          diff -u "$RUNNER_TEMP/pin-flake.json" "$RUNNER_TEMP/pin-raw.json"
 
   # The RunQuota bridge test (RQE-M6b): the `image` recipe's `nix build` must
   # take a RunQuota lease. A recipe that loses `{{rq}}` still builds, only
