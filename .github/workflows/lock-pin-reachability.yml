@@ -1,17 +1,20 @@
 # =============================================================================
 # Every flake.lock here locks metacraft-labs/metacraft-github-actions, and
-# through its pins/reprobuild.json, Reprobuild. GitHub serves a commit that
+# through its pins/reprobuild.json, Reprobuild and the RunQuota source
+# Reprobuild locks. GitHub serves a commit that
 # exists only on a fork, or on an unmerged branch, under the parent's name, so
 # a lock can name such a commit and still read as metacraft-labs'. Lock review
 # covers that; scripts/ci/check_locked_pin_reachability.py makes it mechanical:
 # the locked metacraft-github-actions rev must be reachable from that
-# repository's dev or agents, and the reprobuild rev its pins/reprobuild.json
-# names from reprobuild's dev or agents (REST compare API: `behind` or
-# `identical`). Its offline contract suite is checks.locked-pin-reachability.
+# repository's dev or agents, the reprobuild rev its pins/reprobuild.json
+# names from reprobuild's dev or agents, and the runquota rev that file's
+# derived.runquota-src names from runquota's dev or agents (REST compare API:
+# `behind` or `identical`). Its offline contract suite is
+# checks.locked-pin-reachability.
 #
 # ci.yml does not run on pull requests into agents, so this runs on its own,
 # on every pull request and push that changes a lock or the check, and on
-# dispatch. Both repositories are public and the job reads them through the
+# dispatch. All three repositories are public and the job reads them through the
 # API with this workflow's read-only token: no Nix, cache or secret, hence a
 # hosted runner (same reasoning as setup-nix-alignment.yml).
 # =============================================================================
@@ -59,7 +62,7 @@ jobs:
 
       # The root lock must lock metacraft-github-actions; every other tracked
       # lock (test fixtures) is checked for whatever such nodes it carries.
-      - name: Check the locked metacraft-github-actions and reprobuild revisions
+      - name: Check the locked metacraft-github-actions, reprobuild and runquota revisions
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
