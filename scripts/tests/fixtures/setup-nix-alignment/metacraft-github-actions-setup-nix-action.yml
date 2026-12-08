@@ -1,8 +1,8 @@
 name: Setup Nix Environment
 description: >
-  Install Nix, configure nix.conf with access-tokens and netrc for private
-  GitHub repos, set up Git URL rewrites for authenticated submodule cloning,
-  and configure the caller-provided binary caches.
+  Install the pinned Nix (pins/nix.json), configure nix.conf with access-tokens
+  and netrc for private GitHub repos, set up Git URL rewrites for authenticated
+  submodule cloning, and configure the caller-provided binary caches.
 
 inputs:
   gh-token:
@@ -11,10 +11,14 @@ inputs:
   token-owner:
     description: >
       Whitespace-separated GitHub owner(s) whose repositories `gh-token` is
-      allowed to authenticate. The Git CLI credential is installed as an
-      `http.https://github.com/<owner>/.extraHeader`, so it covers those owners'
-      repositories and nothing else — not nixpkgs, not `nim-lang/*`, not any
-      other third party a build happens to fetch from github.com.
+      allowed to authenticate. The Git CLI credential is installed as a
+      `credential.https://github.com/<owner>/.helper` that reads the job's
+      current token from `$MCL_JOB_CREDENTIALS_DIR/git-token` when GitHub
+      challenges a request, so it covers those owners' repositories and nothing
+      else — not nixpkgs, not `nim-lang/*`, not any other third party a build
+      happens to fetch from github.com. While setup-dev-env's credential broker
+      owns that file (a job that did not declare `git-access: write`), the
+      broker's token is kept rather than `gh-token`.
     required: false
     default: "metacraft-labs"
   extra-token-url-prefixes:
@@ -69,9 +73,27 @@ inputs:
       usable; any other unusable cache produces a warning annotation and is
       removed from this job's nix.conf so no nix command waits on it. `off`: no
       probe. Same input, default and script as devops-modules
-      `.github/setup-nix`; see setup-nix/probe-substituters.sh.
+      `.github/setup-nix`; see setup-nix/probe-substituters.sh. On a
+      GitHub-hosted runner (`runner.environment`) every cache other than
+      cache.nixos.org is probed once, without retries; self-hosted runners
+      retry every cache.
     required: false
     default: "warn"
+
+outputs:
+  removed-substituters:
+    description: >
+      The binary caches the substituter preflight found unusable and removed
+      from this job's nix.conf, space-separated. Empty when it removed none,
+      and when the preflight is `off`.
+    value: ${{ steps.probe.outputs.removed-substituters }}
+  remaining-substituters:
+    description: >
+      Nix's `substituters` setting after the preflight (every configuration
+      layer, the runner host's own caches included), space-separated. Empty
+      when the preflight is `off` or Nix could not report it; read that as
+      unknown, not as "no cache".
+    value: ${{ steps.probe.outputs.remaining-substituters }}
 
 runs:
   using: "composite"
@@ -90,6 +112,20 @@ runs:
           echo "preinstalled=false" >> "$GITHUB_OUTPUT"
         fi
 
+    # The Nix this action installs is pins/nix.json's, the fleet's version,
+    # not whichever Nix the newest nix-installer release bundles (2.36.0 from
+    # v3.24.5 when this was written). A runner that already has Nix keeps it:
+    # that Nix belongs to the host's configuration, which may differ on
+    # purpose, so a different version is a warning here, not a failure. See
+    # pinned-nix.sh. Same steps as devops-modules `.github/setup-nix`, which
+    # reads the same pin through its locked metacraft-github-actions input.
+    - name: Compare the runner's Nix with the pinned Nix
+      if: steps.nix_check.outputs.preinstalled == 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" report
+
     # A transient DNS failure used to fail the whole job here: infra #2480's
     # eval shard 05 (2026-11-25, runner garm-s6s02y3sz2ix) could not resolve
     # releases.nixos.org ("dns error ... Try again") seconds after other names
@@ -103,6 +139,14 @@ runs:
       shell: bash
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" wait
 
+    - name: Download the pinned Nix
+      id: pinned-nix
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
+
     - name: Install Nix
       id: install-nix
       if: steps.nix_check.outputs.preinstalled != 'true'
@@ -111,6 +155,7 @@ runs:
       continue-on-error: true
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
 
     - name: Revert the failed Nix install before retrying
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
@@ -122,6 +167,23 @@ runs:
       uses: DeterminateSystems/nix-installer-action@v22
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+
+    - name: The installed Nix is the pinned Nix
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" check
+
+    # The installer action leaves its binary in RUNNER_TEMP with mode 0110,
+    # which a later step copying RUNNER_TEMP as the runner user cannot read
+    # (cross-platform-actions' rsync into a BSD VM: `Permission denied`, rsync
+    # code 23). See remove-installer-download.sh.
+    - name: Remove the installer download
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      run: bash "${{ github.action_path }}/remove-installer-download.sh"
 
     # The installer action writes `build-provenance-tags` (a Determinate Nix
     # setting) even for upstream Nix, which then warns on stderr from every
@@ -147,6 +209,18 @@ runs:
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
       run: |
         set -euo pipefail
+        # No silent failure. Every deliberate exit below prints its reason
+        # first; this names the command for any exit that does not. Bash
+        # 5.2 let one such exit go with no output at all:
+        # codetracer-circom-recorder job 133375431446, exit 1 in 16 ms on
+        # the second setup-nix of the job. BASH_COMMAND is the unexpanded
+        # command text, so it cannot carry a secret.
+        report_exit() { # <status> <command>
+          if [ "$1" -ne 0 ]; then
+            echo "::error::setup-nix: Configure Nix authentication exited with status $1; the last command was: $2"
+          fi
+        }
+        trap 'report_exit "$?" "$BASH_COMMAND"' EXIT
         echo "::add-mask::$GH_TOKEN"
         # `if`, not `[ … ] && echo`: under `set -e` the latter exits the step
         # with status 1 on the empty-token path, which is every caller today.
@@ -185,6 +259,53 @@ runs:
           exit 1
           ;;
         esac
+        # A credential broker running in this directory owns its GitHub token
+        # (refresh-build-auth/job-credentials.cjs, brokerGithubToken; keep the
+        # two tests in step). Its token is never older than gh-token, and
+        # writing gh-token over it left a job on a token that expired 18
+        # minutes before the broker's next mint (2026-11-12, 401 at minute 60).
+        # No `broker.stop`, and `broker.pid` a positive decimal naming a
+        # process we can signal whose argv (where /proc shows it) ends in
+        # `job-credentials.cjs daemon`, so a reused pid is no owner. An empty
+        # gh-token is unchanged.
+        tokens_file="$cred_dir/nix-access-tokens.conf"
+        broker_owns_token() {
+          local pid pid_text="" argv=()
+          [ -n "$GH_TOKEN" ] && [ ! -e "$cred_dir/broker.stop" ] && [ -f "$tokens_file" ] || return 1
+          # `read`, never the command-substitution file-read shortcut (the
+          # regression test forbids the form): when broker.pid is missing --
+          # every job with no broker that runs setup-nix twice, e.g. the
+          # workflow's and setup-reprobuild's source-build fallback -- bash
+          # 5.2 under `set -e` exits the whole step on the failed redirection,
+          # even in a condition, and the `2>/dev/null` that line carried hid
+          # the message too. A `read` whose input cannot be opened just
+          # fails. It reads the whole file (`-d ''` stops at EOF only).
+          [ -f "$cred_dir/broker.pid" ] || return 1
+          IFS= read -r -d '' pid_text 2>/dev/null <"$cred_dir/broker.pid" || :
+          [[ $pid_text =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]] || return 1
+          pid="${BASH_REMATCH[1]}"
+          kill -0 "$pid" 2>/dev/null || return 1
+          [ -e /proc/self ] || return 0
+          mapfile -d '' -t argv 2>/dev/null <"/proc/$pid/cmdline" || return 1
+          [ "${#argv[@]}" -ge 2 ] && [ "${argv[-1]}" = daemon ] && [ "${argv[-2]##*/}" = job-credentials.cjs ]
+        }
+        # Bash builtins only, here and in broker_owns_token: a runner's PATH
+        # need not carry sed, tr or even cat (macOS mcl-bench-001 had no sed,
+        # codetracer-ruby-recorder job 131126540101, "sed: command not found").
+        if broker_owns_token; then
+          broker_entries=" "
+          while IFS= read -r tokens_line || [ -n "$tokens_line" ]; do
+            if [[ $tokens_line =~ ^[[:space:]]*access-tokens[[:space:]]*=(.*)$ ]]; then
+              broker_entries+="${BASH_REMATCH[1]} "
+            fi
+          done <"$tokens_file"
+          broker_entries="${broker_entries//[[:space:]]/ }"
+          if [[ $broker_entries =~ \ github\.com=([^[:space:]]+)\  ]]; then
+            GH_TOKEN="${BASH_REMATCH[1]}"
+            echo "::add-mask::$GH_TOKEN"
+            echo "setup-nix: the job credential broker owns this job's GitHub token; keeping it rather than gh-token"
+          fi
+        fi
 
         # NOTE (scoping): unlike the Git CLI credential installed below, these
         # two mechanisms are HOST-granular and stay that way here, deliberately:
@@ -318,11 +439,14 @@ runs:
     # otherwise one warning line followed by a source build of the closure.
     # Contract suite: setup-nix/tests/probe-substituters-test.sh.
     - name: Probe binary caches
+      id: probe
       if: ${{ inputs.substituter-preflight != 'off' }}
       shell: bash
       env:
         SETUP_NIX_PROBE_SUBSTITUTERS: https://cache.nixos.org ${{ inputs.substituters }}
         SETUP_NIX_PROBE_MODE: ${{ inputs.substituter-preflight }}
+        # `github-hosted` probes the private caches once (no retries).
+        SETUP_NIX_PROBE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
         netrc="$MCL_JOB_CREDENTIALS_DIR/netrc"
         if [ ! -e "$netrc" ]; then
@@ -350,7 +474,11 @@ runs:
       # Scoped to the org's own repositories and to this job. See the long
       # rationale in configure-git-auth.sh; in short, the credential this used
       # to install was a global, URL-embedded, catch-all rewrite, and each of
-      # those three words was a separate problem. Contract suite:
+      # those three words was a separate problem. It is now a credential
+      # helper reading the job's Git token file, which this step writes
+      # (unless the broker owns it) in the credential directory the Nix step
+      # above created or reused, so the broker and refresh-build-auth can
+      # rotate it for later steps. Contract suite:
       # setup-nix/configure-git-auth-test.sh.
       shell: bash
       env:
@@ -372,6 +500,20 @@ runs:
 
         attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+
+        # Not on macOS. attic-client's watcher is notify's kqueue backend
+        # (client/Cargo.toml: features = ["macos_kqueue"]), and kqueue holds an
+        # open descriptor for every entry of the watched directory: watching
+        # /nix/store NonRecursive opens one per store path. On m3 that was
+        # ~160k descriptors per watcher, and each one filled the kernel's whole
+        # file table (kern.maxfiles 524288), so every job on the host failed
+        # with ENFILE while it ran. Linux uses inotify, one watch for the
+        # directory. The login above stays, so a macOS job can still push what
+        # it built with `attic push "$ATTIC_CACHE" <paths>`.
+        if [ "${RUNNER_OS:-}" = macOS ]; then
+          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
+          exit 0
+        fi
 
         log="${RUNNER_TEMP:-/tmp}/attic-watch-store.log"
         nohup "${attic[@]}" watch-store \

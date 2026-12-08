@@ -6,7 +6,9 @@ is metacraft-labs/metacraft-github-actions `setup-nix/action.yml` at a515a0a,
 refreshed after both actions moved the job credentials out of HOME and began
 appending to the host's caches (this repository's 0c51dda, its aaea729), with
 its Nix install steps then replaced by the DNS wait and the revert-then-retry
-that both actions gained together (2026-11-25).
+that both actions gained together (2026-11-25). It was last refreshed, as a
+whole copy, when both actions began installing the pinned Nix
+(metacraft-github-actions pins/nix.json, 2026-12-08).
 
 It is compared against THIS repository's real action, so the first test also
 works as an offline drift guard from this side: change a nix.conf setting or
@@ -41,6 +43,8 @@ def make_mga(root: Path) -> Path:
     shutil.copyfile(DEVOPS_SETUP_NIX / "tests/probe-substituters-test.sh", setup_nix / "tests/probe-substituters-test.sh")
     shutil.copyfile(DEVOPS_SETUP_NIX / "install-nix-resilience.sh", setup_nix / "install-nix-resilience.sh")
     shutil.copyfile(DEVOPS_SETUP_NIX / "tests/install-nix-resilience-test.sh", setup_nix / "tests/install-nix-resilience-test.sh")
+    shutil.copyfile(DEVOPS_SETUP_NIX / "pinned-nix.sh", setup_nix / "pinned-nix.sh")
+    shutil.copyfile(DEVOPS_SETUP_NIX / "tests/pinned-nix-test.sh", setup_nix / "tests/pinned-nix-test.sh")
     return setup_nix
 
 
@@ -137,6 +141,58 @@ def main() -> int:
         "install-nix-resilience.sh differs",
     )
     expect_drift("install suite missing", lambda d: (d / "tests/install-nix-resilience-test.sh").unlink(), "missing setup-nix/tests/install-nix-resilience-test.sh")
+
+    # The pinned Nix.
+    package = "        nix-package-url: ${{ steps.pinned-nix.outputs.path }}\n"
+    retry_with = retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n      with:\n        determinate: false\n"
+    expect_drift(
+        "the retry installs the bundled Nix",
+        lambda d: edit(d / "action.yml", retry_with + package, retry_with),
+        "the retry step does not install the pinned tarball",
+    )
+    expect_drift(
+        "the pinned tarball is not downloaded",
+        lambda d: edit(d / "action.yml", 'pinned-nix.sh" fetch', 'true" fetch'),
+        "expected exactly one pinned-nix.sh fetch step, found 0",
+    )
+    expect_drift(
+        "the installed version is not checked",
+        lambda d: edit(d / "action.yml", 'pinned-nix.sh" check', 'true" check'),
+        "no single pinned-nix.sh check step after the install and its retry",
+    )
+    expect_drift(
+        "a preinstalled Nix is not reported",
+        lambda d: edit(d / "action.yml", 'pinned-nix.sh" report', 'true" report'),
+        "no single pinned-nix.sh report step",
+    )
+    expect_drift(
+        "metacraft-github-actions reads another pin",
+        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("/../pins/nix.json", "/nix.json")),
+        "the pinned-nix.sh steps read the pin from",
+    )
+    expect_drift(
+        "an installer input differs",
+        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("        determinate: false\n", "        determinate: true\n")),
+        "determinate differs",
+    )
+    expect_drift(
+        "pinned-nix.sh diverged",
+        lambda d: (d / "pinned-nix.sh").write_text((d / "pinned-nix.sh").read_text() + "# local tweak\n"),
+        "pinned-nix.sh differs",
+    )
+    expect_drift("pinned-nix suite missing", lambda d: (d / "tests/pinned-nix-test.sh").unlink(), "missing setup-nix/tests/pinned-nix-test.sh")
+
+    # This side must read the pin through its locked metacraft-github-actions
+    # input, never from a copy of its own.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        make_mga(root)
+        devops = root / "devops"
+        shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
+        edit(devops / ".github/setup-nix/action.yml", 'read-locked-nix-pin.sh"', 'true"')
+        result = run(root, devops)
+        assert result.returncode == 1 and "which does not run read-locked-nix-pin.sh" in result.stdout, result.stdout
+        print("ok   devops-modules reads the pin through read-locked-nix-pin.sh")
 
     # Caller-supplied extras are interpolated differently on each side
     # (`${{ inputs.substituters }}` vs `$EXTRA_SUBSTITUTERS`); that alone is
