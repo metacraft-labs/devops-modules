@@ -16,7 +16,18 @@ mechanical. For every lock it is given it asserts:
   (b) the `pins/reprobuild.json` at that revision names exactly
       metacraft-labs/reprobuild at a full revision reachable from
       reprobuild's `dev` or `agents`;
-  (c) any node locking reprobuild directly obeys the same rules as (b).
+  (c) that file's `derived.runquota-src`, the RunQuota source setup-dev-env
+      builds the pinned client from, is exactly
+      `github:metacraft-labs/runquota/<rev>?narHash=sha256-<hash>` (the shape
+      pins/pin.schema.json gives a derived value), and rev is reachable from
+      runquota's `dev` or `agents`. The entry is required: the schema leaves
+      `derived` optional, but metacraft-github-actions' tools/check-pins.py
+      requires exactly this key in the reprobuild pin, so a pin without it
+      cannot be one that repository accepts. Any other key under `derived`
+      is refused too: that check refuses keys it does not list, so a new one
+      means a new derived pin, which this check must be extended to verify
+      rather than pass unread;
+  (d) any node locking reprobuild directly obeys the same rules as (b).
 
 Reachability is asked of the REST compare API:
 `GET /repos/{owner}/{repo}/compare/{branch}...{rev}` answers `behind` or
@@ -51,11 +62,19 @@ import urllib.request
 OWNER = "metacraft-labs"
 MGA = "metacraft-github-actions"
 REPROBUILD = "reprobuild"
+RUNQUOTA = "runquota"
+RUNQUOTA_KEY = "runquota-src"
+RUNQUOTA_FIELD = f"derived.{RUNQUOTA_KEY}"
+# The derived keys this check verifies; any other is refused, not skipped.
+DERIVED_KEYS = (RUNQUOTA_KEY,)
 BRANCHES = ("dev", "agents")
 REACHABLE = ("behind", "identical")
 PIN_FILE = "pins/reprobuild.json"
 
 REV_RE = re.compile(r"[0-9a-f]{40}")
+# The one shape accepted for derived.runquota-src: pin.schema.json's derived
+# value pattern with the owner and repo fixed. No other query, path or ref.
+RUNQUOTA_REF_RE = re.compile(rf"github:{OWNER}/{RUNQUOTA}/([0-9a-f]{{40}})\?narHash=sha256-[A-Za-z0-9+/]{{43}}=")
 # A node name gets `_<n>` appended when a lock holds several nodes of one name.
 NODE_SUFFIX_RE = re.compile(r"_[0-9]+$")
 # A url naming either repository as a path segment: a git url, or a tarball
@@ -192,11 +211,40 @@ def check_mga_pin(api: Api, where: str, mga_rev: str) -> list[str]:
         return [f"{pin_where}: not JSON: {err}"]
     if not isinstance(pin, dict):
         return [f"{pin_where}: not a JSON object"]
+    problems = []
     rev, problem = pinned_rev(pin_where, pin, REPROBUILD)
+    if not problem:
+        problem = check_reachable(api, pin_where, REPROBUILD, rev)
     if problem:
-        return [problem]
-    problem = check_reachable(api, pin_where, REPROBUILD, rev)
-    return [problem] if problem else []
+        problems.append(problem)
+    problems += check_derived(api, pin_where, pin)
+    return problems
+
+
+def check_derived(api: Api, pin_where: str, pin: dict) -> list[str]:
+    derived = pin.get("derived")
+    if not isinstance(derived, dict):
+        return [f"{pin_where}: {RUNQUOTA_FIELD} is missing (derived is {derived!r}); the reprobuild pin must carry it: refused"]
+    problems = [
+        f"{pin_where}: derived key {key!r} is not one this check verifies ({', '.join(DERIVED_KEYS)}): refused; "
+        f"extend {os.path.basename(__file__)} to check it"
+        for key in sorted(set(derived) - set(DERIVED_KEYS))
+    ]
+    problem = check_runquota_src(api, pin_where, derived)
+    if problem:
+        problems.append(problem)
+    return problems
+
+
+def check_runquota_src(api: Api, pin_where: str, derived: dict) -> str | None:
+    where = f"{pin_where}: {RUNQUOTA_FIELD}"
+    if RUNQUOTA_KEY not in derived:
+        return f"{where} is missing (derived is {derived!r}); the reprobuild pin must carry it: refused"
+    ref = derived[RUNQUOTA_KEY]
+    match = RUNQUOTA_REF_RE.fullmatch(ref) if isinstance(ref, str) else None
+    if not match:
+        return f"{where} is {ref!r}, not github:{OWNER}/{RUNQUOTA}/<40 lowercase hex>?narHash=sha256-<hash>: refused"
+    return check_reachable(api, where, RUNQUOTA, match.group(1))
 
 
 def check_lock(api: Api, path: str, required: bool) -> list[str]:

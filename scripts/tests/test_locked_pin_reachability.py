@@ -32,6 +32,9 @@ REPO_LOCKS = [REPO_ROOT / "flake.lock", REPO_ROOT / "packages/mcl-devops/src/mcl
 MGA_REV = "1a" * 20
 RB_REV = "2b" * 20
 OTHER_REV = "3c" * 20
+RQ_REV = "4d" * 20
+NAR = "sha256-" + "A" * 43 + "="
+RQ_REF = f"github:metacraft-labs/runquota/{RQ_REV}?narHash={NAR}"
 
 
 class Stub:
@@ -83,8 +86,8 @@ class Stub:
         self.server.server_close()
 
 
-def pin(rev: str = RB_REV, owner: str = "metacraft-labs", repo: str = "reprobuild") -> dict:
-    return {"schema": 1, "tool": "reprobuild", "owner": owner, "repo": repo, "rev": rev, "version": "0.0.0"}
+def pin(rev: str = RB_REV, owner: str = "metacraft-labs", repo: str = "reprobuild", runquota_src: object = RQ_REF) -> dict:
+    return {"schema": 1, "tool": "reprobuild", "owner": owner, "repo": repo, "rev": rev, "version": "0.0.0", "derived": {"runquota-src": runquota_src}}
 
 
 def lock(nodes: dict) -> dict:
@@ -100,6 +103,7 @@ def good_stub() -> Stub:
     stub = Stub()
     stub.compare[("metacraft-github-actions", "dev", MGA_REV)] = "behind"
     stub.compare[("reprobuild", "dev", RB_REV)] = "identical"
+    stub.compare[("runquota", "dev", RQ_REV)] = "behind"
     stub.contents[MGA_REV] = pin()
     return stub
 
@@ -151,6 +155,7 @@ def main() -> int:
                 run_lock(stub, mga_lock), 0,
                 f"metacraft-labs/metacraft-github-actions {MGA_REV} is reachable from dev",
                 f"metacraft-labs/reprobuild {RB_REV} is reachable from dev",
+                f"derived.runquota-src: metacraft-labs/runquota {RQ_REV} is reachable from dev",
             )
         finally:
             stub.close()
@@ -323,6 +328,126 @@ def main() -> int:
         finally:
             stub.close()
 
+    rq_where = f"pins/reprobuild.json at metacraft-github-actions {MGA_REV}: derived.runquota-src"
+
+    @case("runquota-src reachable from agents only passes, after asking dev")
+    def _():
+        stub = good_stub()
+        stub.compare[("runquota", "dev", RQ_REV)] = "ahead"
+        stub.compare[("runquota", "agents", RQ_REV)] = "identical"
+        try:
+            expect(run_lock(stub, mga_lock), 0, f"{rq_where}: metacraft-labs/runquota {RQ_REV} is reachable from agents")
+            assert any(f"/repos/metacraft-labs/runquota/compare/dev...{RQ_REV}" in r for r in stub.requests), "dev was not asked"
+        finally:
+            stub.close()
+
+    @case("a runquota-src on an unmerged branch (diverged) is refused, naming lock, mga rev, field, rev and answers")
+    def _():
+        stub = good_stub()
+        stub.compare[("runquota", "dev", RQ_REV)] = "diverged"
+        stub.compare[("runquota", "agents", RQ_REV)] = "ahead"
+        try:
+            expect(
+                run_lock(stub, mga_lock), 1,
+                f"flake.lock: node 'metacraft-github-actions': {rq_where}: metacraft-labs/runquota {RQ_REV} is not reachable from dev or agents",
+                "tried dev: diverged; agents: ahead",
+            )
+        finally:
+            stub.close()
+
+    @case("a runquota-src commit the network does not have (404) is refused")
+    def _():
+        stub = good_stub()
+        del stub.compare[("runquota", "dev", RQ_REV)]
+        try:
+            expect(run_lock(stub, mga_lock), 1, f"{rq_where}: metacraft-labs/runquota {RQ_REV} is not reachable", "tried dev: not found (404); agents: not found (404)")
+        finally:
+            stub.close()
+
+    @case("a runquota-src API error fails closed after retrying")
+    def _():
+        stub = good_stub()
+        stub.compare[("runquota", "dev", RQ_REV)] = 502
+        stub.compare[("runquota", "agents", RQ_REV)] = 502
+        try:
+            expect(run_lock(stub, mga_lock), 1, f"{rq_where}: metacraft-labs/runquota {RQ_REV} is not reachable", "dev: API error", "HTTP 502")
+            tries = [r for r in stub.requests if f"/runquota/compare/dev...{RQ_REV}" in r]
+            assert len(tries) == 2, f"expected 2 attempts on dev, saw {len(tries)}"
+        finally:
+            stub.close()
+
+    @case("a malformed runquota-src is refused, naming the field and value, before any runquota API call")
+    def _():
+        stub = good_stub()
+        stub.default_compare = "identical"
+        try:
+            for bad in (
+                f"github:someone/runquota/{RQ_REV}?narHash={NAR}",
+                f"github:metacraft-labs/runquota-fork/{RQ_REV}?narHash={NAR}",
+                f"github:metacraft-labs/reprobuild/{RQ_REV}?narHash={NAR}",
+                f"github:Metacraft-Labs/runquota/{RQ_REV}?narHash={NAR}",
+                f"github:metacraft-labs/runquota/{RQ_REV[:39]}?narHash={NAR}",
+                f"github:metacraft-labs/runquota/{RQ_REV.upper()}?narHash={NAR}",
+                f"github:metacraft-labs/runquota/dev?narHash={NAR}",
+                f"github:metacraft-labs/runquota/x/{RQ_REV}?narHash={NAR}",
+                f"github:metacraft-labs/runquota/{RQ_REV}/x?narHash={NAR}",
+                f"github:metacraft-labs/runquota/{RQ_REV}?narHash={NAR}&ref=dev",
+                f"github:metacraft-labs/runquota/{RQ_REV}?ref=dev",
+                f"github:metacraft-labs/runquota/{RQ_REV}",
+                f"git+https://github.com/metacraft-labs/runquota?rev={RQ_REV}&narHash={NAR}",
+                f" github:metacraft-labs/runquota/{RQ_REV}?narHash={NAR}",
+                f"github:metacraft-labs/runquota/{RQ_REV}?narHash={NAR}\n",
+                {"owner": "metacraft-labs", "repo": "runquota", "rev": RQ_REV},
+                None,
+            ):
+                stub.requests.clear()
+                stub.contents[MGA_REV] = pin(runquota_src=bad)
+                expect(run_lock(stub, mga_lock), 1, f"{rq_where} is {bad!r}, not github:metacraft-labs/runquota/")
+                assert not any("/runquota/" in r for r in stub.requests), f"runquota API called for {bad!r}: {stub.requests}"
+        finally:
+            stub.close()
+
+    @case("a reprobuild pin without derived.runquota-src is refused")
+    def _():
+        stub = good_stub()
+        try:
+            for derived in ({}, None, "x"):
+                content = pin()
+                if derived is None:
+                    del content["derived"]
+                else:
+                    content["derived"] = derived
+                stub.contents[MGA_REV] = content
+                expect(run_lock(stub, mga_lock), 1, f"{rq_where} is missing", "must carry it")
+        finally:
+            stub.close()
+
+    @case("an unknown key under derived is refused, naming it, and runquota-src is still checked")
+    def _():
+        stub = good_stub()
+        content = pin()
+        content["derived"]["nix-src"] = f"github:metacraft-labs/nix/{OTHER_REV}?narHash={NAR}"
+        stub.contents[MGA_REV] = content
+        try:
+            expect(
+                run_lock(stub, mga_lock), 1,
+                f"pins/reprobuild.json at metacraft-github-actions {MGA_REV}: derived key 'nix-src' is not one this check verifies (runquota-src): refused",
+                f"{rq_where}: metacraft-labs/runquota {RQ_REV} is reachable from dev",
+            )
+            content["derived"] = {"nix-src": content["derived"]["nix-src"]}
+            expect(run_lock(stub, mga_lock), 1, "derived key 'nix-src' is not one this check verifies", f"{rq_where} is missing")
+        finally:
+            stub.close()
+
+    @case("a runquota-src problem is reported alongside a reprobuild one")
+    def _():
+        stub = good_stub()
+        stub.contents[MGA_REV] = pin(owner="someone", runquota_src="github:someone/runquota/x")
+        try:
+            expect(run_lock(stub, mga_lock), 1, "is someone/reprobuild, not metacraft-labs/reprobuild", f"{rq_where} is 'github:someone/runquota/x'")
+        finally:
+            stub.close()
+
     @case("a direct reprobuild node is checked against reprobuild's branches")
     def _():
         stub = good_stub()
@@ -357,6 +482,7 @@ def main() -> int:
             result = run(stub, *map(str, REPO_LOCKS))
             expect(result, 0, *(f"{path}: node 'metacraft-github-actions': metacraft-labs/metacraft-github-actions" for path in REPO_LOCKS))
             expect(result, 0, "pins/reprobuild.json at metacraft-github-actions")
+            expect(result, 0, "derived.runquota-src: metacraft-labs/runquota")
         finally:
             stub.close()
 
