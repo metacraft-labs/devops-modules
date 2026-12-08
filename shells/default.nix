@@ -49,6 +49,12 @@
               # gcloud + the Workspace admin helpers (packages/default.nix); consumer
               # infra repos add the same bundle to their own dev shells.
               config.packages.workspace-admin-tools
+              # `just test-runquota-bridge` (tests/test_runquota_bridge.sh) runs
+              # a private `runquotad` and the real `runquota run`, and samples
+              # /proc with python3; CI's `test-runquota-bridge` job runs it in
+              # this shell.
+              config.packages.runquota
+              python3
               figlet
               just
               jq
