@@ -107,5 +107,18 @@
             echo "[flake-lock-sources][PASS]"
             touch $out
           '';
+
+      # Offline half of .github/workflows/lock-pin-reachability.yml: the
+      # locked metacraft-github-actions rev, and the reprobuild rev its
+      # pins/reprobuild.json names, must be on their repository's dev or
+      # agents. The suite runs the checker against a stub of the GitHub API on
+      # 127.0.0.1; the live check needs the network and runs in the workflow.
+      checks.locked-pin-reachability =
+        pkgs.runCommand "locked-pin-reachability" { nativeBuildInputs = [ pkgs.python3 ]; }
+          ''
+            cd ${../.}
+            python3 scripts/tests/test_locked_pin_reachability.py
+            touch "$out"
+          '';
     };
 }
