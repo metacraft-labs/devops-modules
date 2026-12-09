@@ -1,0 +1,75 @@
+# =============================================================================
+# Every flake.lock here locks metacraft-labs/metacraft-github-actions, and
+# through its pins/reprobuild.json, Reprobuild and the RunQuota source
+# Reprobuild locks. GitHub serves a commit that
+# exists only on a fork, or on an unmerged branch, under the parent's name, so
+# a lock can name such a commit and still read as metacraft-labs'. Lock review
+# covers that; scripts/ci/check_locked_pin_reachability.py makes it mechanical:
+# the locked metacraft-github-actions rev must be reachable from that
+# repository's dev or agents, the reprobuild rev its pins/reprobuild.json
+# names from reprobuild's dev or agents, and the runquota rev that file's
+# derived.runquota-src names from runquota's dev or agents (REST compare API:
+# `behind` or `identical`). Its offline contract suite is
+# checks.locked-pin-reachability.
+#
+# ci.yml does not run on pull requests into agents, so this runs on its own,
+# on every pull request and push that changes a lock or the check, and on
+# dispatch. All three repositories are public and the job reads them through the
+# API with this workflow's read-only token: no Nix, cache or secret, hence a
+# hosted runner (same reasoning as setup-nix-alignment.yml).
+# =============================================================================
+
+name: lock pin reachability
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - agents
+      - dev
+    paths:
+      - 'flake.lock'
+      - '**/flake.lock'
+      - '.github/workflows/lock-pin-reachability.yml'
+      - 'scripts/ci/check_locked_pin_reachability.py'
+  push:
+    branches:
+      - agents
+      - dev
+    paths:
+      - 'flake.lock'
+      - '**/flake.lock'
+      - '.github/workflows/lock-pin-reachability.yml'
+      - 'scripts/ci/check_locked_pin_reachability.py'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  reachability:
+    name: locked pins are on dev or agents
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The root lock must lock metacraft-github-actions; every other tracked
+      # lock (test fixtures) is checked for whatever such nodes it carries.
+      - name: Check the locked metacraft-github-actions, reprobuild and runquota revisions
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scan=()
+          while IFS= read -r -d '' lock; do
+            [ "$lock" = flake.lock ] || scan+=("--scan=$lock")
+          done < <(git ls-files -z -- ':(glob)**/flake.lock')
+          python3 scripts/ci/check_locked_pin_reachability.py flake.lock "${scan[@]}"
