@@ -112,7 +112,8 @@
       # locked metacraft-github-actions rev, and the reprobuild rev its
       # pins/reprobuild.json names, must be on their repository's dev or
       # agents. The suite runs the checker against a stub of the GitHub API on
-      # 127.0.0.1; the live check needs the network and runs in the workflow.
+      # 127.0.0.1; the live check needs the network. It runs in the workflow
+      # on dev, and as a local gate before a lock change is pushed to agents.
       checks.locked-pin-reachability =
         pkgs.runCommand "locked-pin-reachability" { nativeBuildInputs = [ pkgs.python3 ]; }
           ''
