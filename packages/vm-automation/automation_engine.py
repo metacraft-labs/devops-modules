@@ -112,6 +112,9 @@ class UnattendedSetup:
         # VNC client (initialized lazily)
         self.vnc = None
 
+        # End of the run under max_install_time (time.monotonic()), set by run()
+        self.deadline: Optional[float] = None
+
         # Timing configuration
         self.poll_interval = 1.0  # OCR polling interval in seconds
         self.inter_command_delay = 0.2  # Delay between commands in seconds
@@ -135,41 +138,54 @@ class UnattendedSetup:
             self.vnc = api.connect(f'{self.vnc_host}::{self.vnc_port}')
             print("VNC connection established")
 
+    def max_install_time(self) -> Optional[float]:
+        """The run's time budget in seconds, or None when the config sets none."""
+        value = self.config.get('max_install_time')
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError(
+                f"max_install_time must be a positive number of seconds: {value!r}"
+            )
+        return float(value)
+
+    def bounded_timeout(self, timeout: float) -> float:
+        """
+        Clamp a blocking call's timeout to the time left under max_install_time.
+
+        Await points are interrupted by run() when the budget runs out; a
+        blocking call is not, so it must not be allowed to outlast the budget.
+
+        Raises:
+            TimeoutError: If the budget is already spent
+        """
+        if self.deadline is None:
+            return timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(self.overrun_message())
+        return min(timeout, remaining)
+
+    def overrun_message(self) -> str:
+        return f"Run exceeded max_install_time of {self.max_install_time():g}s"
+
     async def run(self):
-        """Execute full unattended setup"""
+        """
+        Execute full unattended setup.
+
+        max_install_time, when set, bounds everything from the VNC connection
+        through the last health-check attempt; a run that exceeds it raises
+        TimeoutError, like a wait whose text never appears.
+        """
         try:
-            # Connect to VNC
-            self.connect_vnc()
-
-            # Wait for boot
-            boot_wait = self.config.get('boot_wait', 30)
-            print(f"Waiting {boot_wait} seconds for VM to boot...")
-            await asyncio.sleep(boot_wait)
-
-            # Execute commands
-            boot_commands = self.config.get('boot_commands', [])
-            print(f"Executing {len(boot_commands)} boot commands")
-
-            for i, cmd_input in enumerate(boot_commands):
-                self.command_index = i
-                # Show a summary for logging (native YAML or legacy string)
-                if isinstance(cmd_input, dict):
-                    cmd_summary = f"{list(cmd_input.keys())[0]}: ..."
-                else:
-                    cmd_summary = str(cmd_input)
-                print(f"[{i+1}/{len(boot_commands)}] {cmd_summary}")
-
-                cmd = self.parse_command(cmd_input)
-                await self.execute_command(cmd)
-
-                # Inter-command delay for stability
-                await asyncio.sleep(self.inter_command_delay)
-
-            print("All boot commands executed successfully")
-
-            # Health check
-            if 'health_check' in self.config:
-                await self.run_health_check(self.config['health_check'])
+            budget = self.max_install_time()
+            self.deadline = None if budget is None else time.monotonic() + budget
+            try:
+                await asyncio.wait_for(self._run_steps(), timeout=budget)
+            except (asyncio.TimeoutError, TimeoutError):
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    raise TimeoutError(self.overrun_message()) from None
+                raise
 
             print("Unattended setup completed successfully!")
 
@@ -180,6 +196,41 @@ class UnattendedSetup:
             # Clean up VNC connection
             if self.vnc is not None:
                 self.vnc.disconnect()
+
+    async def _run_steps(self):
+        """Connect, wait for boot, run the boot commands and the health check."""
+        # Connect to VNC
+        self.connect_vnc()
+
+        # Wait for boot
+        boot_wait = self.config.get('boot_wait', 30)
+        print(f"Waiting {boot_wait} seconds for VM to boot...")
+        await asyncio.sleep(boot_wait)
+
+        # Execute commands
+        boot_commands = self.config.get('boot_commands', [])
+        print(f"Executing {len(boot_commands)} boot commands")
+
+        for i, cmd_input in enumerate(boot_commands):
+            self.command_index = i
+            # Show a summary for logging (native YAML or legacy string)
+            if isinstance(cmd_input, dict):
+                cmd_summary = f"{list(cmd_input.keys())[0]}: ..."
+            else:
+                cmd_summary = str(cmd_input)
+            print(f"[{i+1}/{len(boot_commands)}] {cmd_summary}")
+
+            cmd = self.parse_command(cmd_input)
+            await self.execute_command(cmd)
+
+            # Inter-command delay for stability
+            await asyncio.sleep(self.inter_command_delay)
+
+        print("All boot commands executed successfully")
+
+        # Health check
+        if 'health_check' in self.config:
+            await self.run_health_check(self.config['health_check'])
 
     def parse_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -681,6 +732,8 @@ class UnattendedSetup:
 
         for attempt in range(1, retries + 1):
             print(f"  Health check attempt {attempt}/{retries}")
+            # Outside the try: a spent max_install_time ends the run, not the attempt
+            connect_timeout = self.bounded_timeout(timeout)
 
             try:
                 # Try SSH connection
@@ -690,7 +743,7 @@ class UnattendedSetup:
                     hostname=self.vm_ip,
                     username=config['user'],
                     password=config['password'],
-                    timeout=timeout
+                    timeout=connect_timeout
                 )
 
                 # Run test command
