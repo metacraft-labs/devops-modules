@@ -220,24 +220,57 @@ on:
           default: all,
         }
       confirm_apply: { type: string, required: false }
+# No `id-token` here: a pull-request run must not be able to mint one.
+permissions:
+  contents: read
 jobs:
-  import:
+  # Pull request: the offline validation and a notice. No credential.
+  check:
+    if: github.event_name == 'pull_request'
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-cloudflare-import.yml@dev
+    permissions:
+      contents: read
+    with:
+      root_config: cloudflare/<name>-prod
+      backend_config_file: backends/cloudflare-<name>-prod.hcl
+      runner: '["self-hosted", "Linux", "x86-64-v2"]'
+    secrets:
+      NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+  # Dispatch, after merge: plan, then apply, both in the `production`
+  # environment, which holds the age identity. A caller job cannot read
+  # environment secrets, so none is passed here.
+  import:
+    if: github.event_name == 'workflow_dispatch'
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-cloudflare-import.yml@dev
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC for the state backend, inside the environment
     with:
       root_config: cloudflare/<name>-prod
       backend_config_file: backends/cloudflare-<name>-prod.hcl
       agenix_plan_secret_path: machines/ci/secrets/cloudflare/api_token_plan.age
       agenix_apply_secret_path: machines/ci/secrets/cloudflare/api_token_apply.age
+      runner: '["self-hosted", "Linux", "x86-64-v2"]'
       mode: ${{ inputs.mode }}
       scope: ${{ inputs.scope }}
       confirm_apply: ${{ inputs.confirm_apply }}
+      environment_name: production
     secrets:
-      AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY }}
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
 ```
+
+Plan and apply run on dispatch only; a pull request gets the offline validation
+and a notice, because its run executes the PR's own flake and provider
+configuration.
 
 Prerequisites in the consumer repo: a Terranix root at
 `terraform/<name>-prod/default.nix` (hand-authored `for_each` over the reviewed
 inventory), `import-ids.json`, a committed `.terraform.lock.hcl`, a `just
-build-terranix <config>` target, the AWS OIDC `AWS_TERRAFORM_{PLAN,DRIFT,APPLY}_ROLE_ARN`
-vars, and the `AGENIX_CI_PRIVATE_KEY` secret.
+build-terranix <config>` target, the AWS OIDC `AWS_TERRAFORM_{DRIFT,APPLY}_ROLE_ARN`
+vars (the plan assumes the drift role, the apply the apply role; both must trust
+the environment's OIDC subject), and `AGENIX_CI_PRIVATE_KEY` as a secret of the
+`production` environment, not of the repository: a pull-request run from a
+branch receives every repository secret its workflow names. Restrict that
+environment to the deploying branch with a deployment-branch policy.

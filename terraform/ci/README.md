@@ -52,8 +52,9 @@ for `sensitive`, where `<config>` is the root path minus the leading
 
 ## Apply-time destroy guard
 
-The PR-time gates (`allow-destroy`, `sensitive-change`) judge the plan of the
-pull request's own change. An apply on push judges nothing: it applies whatever
+The PR-time gates (`allow-destroy`, `sensitive-change`) judged the plan of the
+pull request's own change; they no longer run on a pull request, which gets no
+credentialed plan. An apply on push judges nothing: it applies whatever
 the root's plan is at that moment, including changes that landed earlier and
 never applied because the pipeline was red or the root was skipped. That is how
 a CI-only push re-applied a days-old Cloudflare change on 2026-09-23 and took
@@ -66,7 +67,7 @@ destroy or replace unless one of these authorizes it:
 - `allow_destroy: true` — wire it to an explicit `workflow_dispatch` input;
 - a pull request that contains the pushed commit, targets the pushed branch,
   and carries `destroy_label` (default `allow-destroy`, the same label the
-  PR-time gate asks for).
+  PR-time gate asked for).
 
 A refusal applies nothing, fails the job, and writes the destructive changes to
 the step summary. Two shapes get a specific diagnosis, because each has a
@@ -131,19 +132,26 @@ and the `GH_APP_*` secrets.
 jobs. It refuses a root whose `metadata.json` says `credential_mode: github-app`
 when the caller passed no `github_app_owner`, and any root whose `github`
 provider has neither `token` nor `app_auth` while `GITHUB_TOKEN` is empty.
-Callers with a `github-app` root must pass:
+Callers with a `github-app` root must pass `github_app_owner` on their apply
+and drift calls, which run in the `environment_name` GitHub Environment (default
+`production`):
 
 ```yaml
 with:
   github_app_owner: ${{ matrix.github_app_owner }}
-secrets:
-  GH_APP_ID: ${{ secrets.GH_GOVERNANCE_APP_ID }}
-  GH_APP_PRIVATE_KEY: ${{ secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
+  environment_name: production
 ```
 
-The credentialed PR plan and the drift plan are also bounded by
-`plan_timeout_minutes` (default 60), and the PR plan streams its stdout to the
-job log, so any other stall fails visibly instead of holding a runner.
+Those jobs read `GH_GOVERNANCE_APP_ID` and `GH_GOVERNANCE_APP_PRIVATE_KEY` from
+the Environment themselves, so the caller passes no App secret: a caller job
+cannot read an Environment's secrets to pass them on. (`GH_APP_ID` /
+`GH_APP_PRIVATE_KEY`, if passed, take precedence.) A pull-request run that is
+handed any of the four fails.
+
+The credentialed plan (`mode: pr`, which never runs on a pull request) and the
+drift plan are also bounded by `plan_timeout_minutes` (default 60), and the
+credentialed plan streams its stdout to the job log, so any other stall fails
+visibly instead of holding a runner.
 
 ## Credential deadline
 
@@ -168,8 +176,8 @@ whatever is left of the first token.
 ## GitHub App API budget
 
 An App installation has ONE hourly REST bucket (12,500 requests for an org
-installation on a paid plan), shared by every job that mints from it. The plan
-and apply jobs read `GET /rate_limit` (free) with the App token before and after
-tofu (`github-app-rate-budget`) and print the requests consumed in between to
-the log and step summary: a direct measurement of what a root's refresh costs
+installation on a paid plan), shared by every job that mints from it. The apply
+job reads `GET /rate_limit` (free) with the App token before its plan and after
+its apply (`github-app-rate-budget`) and prints the requests consumed in between
+to the log and step summary: a direct measurement of what a root's refresh costs
 (an upper bound when other jobs drew on the bucket at the same time).

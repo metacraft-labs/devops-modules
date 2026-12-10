@@ -275,6 +275,13 @@ GOOGLE_WORKSPACE_PLAN_CHECK='<command: does the PR'\''s plan match the change?>'
 GOOGLE_WORKSPACE_APPLY_WORKFLOW='<workflow that applies on the base branch>'
 ```
 
+A consumer whose Terraform CI is the shared `reusable-terraform-ci.yml` gets no
+plan on a pull request: no pull-request run gets a credential, and the plan
+runs after merge, in the apply job. Such a consumer has no label that unlocks a
+PR plan and no PR plan for `GOOGLE_WORKSPACE_PLAN_CHECK` to read, so a gate
+configured to wait for one cannot pass. What replaces the pre-merge plan check
+is the consumer's decision.
+
 The gate waits until **each** required check is present AND passed — not
 until "nothing is pending": a job that `needs:` another registers its check
 only when that one finishes, so "nothing pending" comes before the check
@@ -388,7 +395,7 @@ domain in detail, with every address and its send-as state.
 | DKIM: the console offers no "Generate new record" for a domain                                                     | Gmail is not activated for it (or only just: up to 24-48 h)                                                           | Activate Gmail first; `dkim-collect` leaves such domains out until you confirm it                                                                                                             |
 | "Start authentication" refused                                                                                     | DNS does not serve the key yet                                                                                        | Wait for the follower's "Start authentication … DNS serves their DKIM keys now"                                                                                                               |
 | A DNS-record PR fails the import-adoption gate (`import / plan` or alike)                                          | That gate refuses creates by design; every record addition fails it                                                   | Expected: the merge gate ignores it when the consumer lists its required checks (`$GOOGLE_WORKSPACE_REQUIRED_CHECKS`)                                                                         |
-| The credentialed plan never runs / is skipped                                                                      | The PR lacks the label that unlocks it                                                                                | `$GOOGLE_WORKSPACE_PR_LABELS`: the tools open every PR with it                                                                                                                                |
+| The credentialed plan never runs / is skipped                                                                      | The shared `reusable-terraform-ci.yml` gives a pull request no credentialed plan; it runs after merge                 | Expected: a gate that waits for a PR plan cannot pass (see **The merge gate**)                                                                                                                |
 | The apply refuses a destroy                                                                                        | A batch removes records (a second legacy MX) without the destroy label                                                | `$GOOGLE_WORKSPACE_DESTROY_LABEL`: added automatically when the edit removes records; the PR body lists them                                                                                  |
 | CI jobs time out, are cancelled, run out of disk, or hit a cache 401                                               | Flaky runners                                                                                                         | The gate re-runs the failed jobs of a required check's run (three times), then stops and names the run                                                                                        |
 | The follower merged before a check had even run                                                                    | Gating on "nothing pending": a dependent job registers late                                                           | Configure the required checks: the gate waits until each is present AND passed                                                                                                                |

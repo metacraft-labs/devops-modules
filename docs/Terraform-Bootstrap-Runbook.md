@@ -16,7 +16,7 @@ consumer repo wraps them in thin `just` targets.
 
 Keep this layer **small**. Manual apply is the cost of being the root of trust,
 not a general-purpose escape hatch, and every root parked here is a root that
-never gets a plan comment, a drift check, or a reviewed diff. If a root would
+never gets a CI plan, a drift check, or a reviewed diff. If a root would
 not take the pipeline down when applied badly, it is Layer 1+ and belongs under
 `terraform/` — see
 [root layering](./Terraform-Root-Layering.md#which-layer-a-root-belongs-to).
@@ -92,8 +92,9 @@ prefix, and `sync-backend` regenerates its `backends/*.hcl`.
 Run **after** the AWS bootstrap (GitHub state lives in the shared S3 backend).
 
 1. **Plan and apply the CI-enabling repo settings** — the `production`
-   Environment (the apply credential boundary), deploy-branch protection, the
-   OIDC role-ARN Actions variables, CODEOWNERS, and safety labels:
+   Environment (the credential boundary for apply and drift), deploy-branch
+   protection, the OIDC role-ARN Actions variables, CODEOWNERS, and safety
+   labels:
 
    ```bash
    just github-bootstrap-plan github/<name>
@@ -112,10 +113,18 @@ Run **after** the AWS bootstrap (GitHub state lives in the shared S3 backend).
    just github-governance-app-secrets-apply   # prompts for explicit confirmation
    ```
 
+   The pipeline's apply and drift jobs read these secrets inside the
+   `production` Environment, and a caller job cannot pass Environment secrets
+   on, so they have to be secrets of that Environment, not of the repository
+   (a pull-request run from a branch receives every repository secret its
+   workflow names). The shared Actions-secrets engine writes repository and
+   organization secrets only, so this root alone does not put them there.
+
 Only after this is `<branch>` protected and the `production` Environment allowed
 to deploy from it. The AWS apply-role trust policy requires the `production`
-Environment OIDC subject; keep the general deploy step disabled until the rest
-of the pipeline is ready.
+Environment OIDC subject, and the drift role accepts it too, since a drift check
+that decrypts a stored credential runs there; keep the general deploy step
+disabled until the rest of the pipeline is ready.
 
 ## Break-glass
 

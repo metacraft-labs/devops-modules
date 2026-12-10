@@ -274,8 +274,8 @@ run "test" {
 
 Beyond general security scanning (Checkov/trivy), we enforce a **denylist**
 that specifically blocks HCL constructs which execute code at plan time.
-This is critical in the agentic workflow because PR plan jobs run with
-real (read-only) credentials.
+This is critical in the agentic workflow because the plan runs with real
+credentials (after merge, the apply job plans with the write token).
 
 ### Blocked constructs
 
@@ -320,8 +320,10 @@ pre-apply check. It contacts the Cloudflare API to validate the
 configuration against the actual state of the world and shows exactly what
 would change.
 
-In CI, run `tofu plan` on every PR and post the output as a PR comment so
-reviewers can see the proposed infrastructure diff.
+In CI, do not run it on a PR: a pull-request run executes the PR's own code,
+provider configuration included, so a credential handed to it is the PR
+author's. Run it after merge, in the apply job inside the target branch's
+GitHub Environment, right before `tofu apply`; reviewers review the code diff.
 
 ## 6. Apply — `tofu apply`
 
@@ -338,11 +340,11 @@ PR opened / updated
   +--> tofu validate
   +--> tflint
   +--> tofu test          (mock providers, fully offline)
-  +--> tofu plan           (real credentials, output posted to PR)
   |
 merge to main
   |
-  +--> tofu apply -auto-approve
+  +--> tofu plan           (real credentials, in the Environment)
+  +--> tofu apply          (the saved plan, after the destroy guard)
 ```
 
 ## Useful Links

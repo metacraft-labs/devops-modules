@@ -101,19 +101,20 @@ jobs:
 
 #### [`reusable-terraform-ci.yml`](.github/workflows/reusable-terraform-ci.yml)
 
-Terraform/OpenTofu CI for a single root, in one of three modes: `pr` (offline checks + plan), `apply` (apply on merge), `drift` (scheduled drift check). It has a large input surface (backends, credential modes, Checkov, smoke tests); see [`terraform/ci/README.md`](terraform/ci/README.md) for the root `metadata.json` contract and the `terraform-ci-matrix` generator that feeds it.
+Terraform/OpenTofu CI for a single root, in one of three modes: `pr` (offline checks; a pull request gets no credential), `apply` (plan and apply on merge, inside the `environment_name` GitHub Environment), `drift` (scheduled drift check, inside the same Environment). It has a large input surface (backends, credential modes, Checkov, smoke tests); see [`terraform/ci/README.md`](terraform/ci/README.md) for the root `metadata.json` contract and the `terraform-ci-matrix` generator that feeds it.
 
 ```yml
 jobs:
   terraform:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-terraform-ci.yml@dev
     secrets:
-      AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY }}
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
     with:
       mode: pr
       working_directory: cloudflare
 ```
+
+Pass no write credential on a pull request: a run handed `AGENIX_CI_PRIVATE_KEY`, a GitHub App key or `ATTIC_TOKEN` there fails. The `apply` and `drift` jobs read the age identity and the App key from the Environment's secrets.
 
 Large Nix closures can opt into `reclaim_hosted_runner_disk: true` when the
 selected runner is standard GitHub-hosted Linux. Before installing or invoking

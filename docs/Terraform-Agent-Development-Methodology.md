@@ -6,6 +6,19 @@ CI/CD pipeline. The approach ensures that agents can iterate rapidly on
 infrastructure code without ever holding cloud credentials, while humans
 retain full approval authority over what gets provisioned.
 
+> **Pull requests get no credentials.** A pull-request run executes the PR's
+> own flake, dev shell, Terranix code and provider configuration, so a
+> credential handed to it is effectively the PR author's, and a provider
+> endpoint or `domain` the PR changes would send it elsewhere during refresh.
+> The shared `reusable-terraform-ci.yml` therefore runs only the offline checks
+> on a pull request, from a fork or not: no provider token, no age identity, no
+> cloud OIDC role, no cache push token. The credentialed plan runs after merge,
+> in the apply job inside the target branch's GitHub Environment, right before
+> apply, and the destroy guard judges that saved plan. Reviewers review the
+> code diff. The workflow overview, the promotion diagram and the Phase 3 and
+> Phase 4 descriptions below still show a plan comment on the PR; read them as
+> the earlier design.
+
 > **Scope:** This is a general methodology shared across repositories via
 > `nixos-modules`. The examples below use Cloudflare as a concrete provider,
 > but the principles and workflow apply to any cloud provider. Each consuming
@@ -28,9 +41,10 @@ retain full approval authority over what gets provisioned.
 2. **Every change flows through a pull request.** There are no out-of-band
    applies. The PR is the single source of truth for what changed and why.
 
-3. **CI produces a human-readable plan.** On every PR, the pipeline runs
-   `tofu plan` with real credentials and posts the output as a PR comment.
-   Reviewers see the exact infrastructure diff before approving.
+3. **CI gives a pull request no credential.** On every PR, the pipeline runs
+   the offline checks only. The credentialed `tofu plan` runs after merge,
+   inside the target branch's GitHub Environment, right before `tofu apply`.
+   Reviewers review the code diff.
 
 4. **Apply happens only after human approval.** Merging the PR into the
    target environment branch triggers `tofu apply` for that environment.
@@ -191,29 +205,33 @@ To enforce these boundaries:
 When the agent (or any contributor) pushes a PR, CI runs the full
 validation pipeline. This is implemented using GitHub Actions.
 
-> **Security note:** The PR plan job uses a **read-only** API token (or
-> equivalent credentials) that cannot modify resources. The write token is
-> only available in the post-merge apply job for the target branch's GitHub
-> Environment. See the consuming repository's access token guide for
+> **Security note:** A PR job holds no credential: no API token, read-only or
+> not, no age identity, no cloud OIDC role. It runs the PR's own code,
+> provider configuration included. The plan and write tokens are available
+> only to the post-merge apply job and the drift job, in the target branch's
+> GitHub Environment. See the consuming repository's access token guide for
 > project-specific token configuration.
 
 ### Pipeline steps
 
-| Step        | Tool                 | Credentials         | Purpose                        |
-| ----------- | -------------------- | ------------------- | ------------------------------ |
-| Checkout    | `actions/checkout`   | None                | Get the code                   |
-| Init        | `tofu init`          | Backend creds       | Initialize providers + backend |
-| Format      | `tofu fmt --check`   | None                | Enforce consistent formatting  |
-| Validate    | `tofu validate`      | None                | Syntax and type checks         |
-| Lint        | `tflint`             | None                | Best-practice checks           |
-| Security    | `checkov` or `trivy` | None                | Policy / misconfiguration scan |
-| Denylist    | grep / conftest      | None                | Block dangerous HCL constructs |
-| Unit test   | `tofu test`          | None                | Mock-provider tests            |
-| Plan        | `tofu plan`          | **Read-only** creds | Real infrastructure diff       |
-| Plan safety | plan analysis        | None                | Block destroys/replacements    |
-| Comment     | PR comment action    | `GITHUB_TOKEN`      | Post plan to PR                |
+| Step      | Tool                       | Credentials | Purpose                        |
+| --------- | -------------------------- | ----------- | ------------------------------ |
+| Checkout  | `actions/checkout`         | None        | Get the code                   |
+| Init      | `tofu init -backend=false` | None        | Initialize providers (offline) |
+| Format    | `tofu fmt --check`         | None        | Enforce consistent formatting  |
+| Validate  | `tofu validate`            | None        | Syntax and type checks         |
+| Lint      | `tflint`                   | None        | Best-practice checks           |
+| Security  | `checkov` or `trivy`       | None        | Policy / misconfiguration scan |
+| Denylist  | grep / conftest            | None        | Block dangerous HCL constructs |
+| Unit test | `tofu test`                | None        | Mock-provider tests            |
+| Notice    | step summary               | None        | Say that no plan ran on the PR |
+
+The plan, the destroy guard on it and the apply run after merge (Phase 4).
 
 ### Plan-as-PR-comment
+
+> **Not on pull requests.** A pull request gets no plan, so there is nothing
+> to post on it; the plan is in the apply job's log after merge.
 
 We use the [`dflook/tofu-plan`](https://github.com/dflook/tofu-plan)
 GitHub Action to run `tofu plan` and automatically post the output as a
@@ -246,7 +264,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   # Offline checks run on all PRs (including forks).
@@ -283,47 +300,9 @@ jobs:
       - name: Unit tests
         run: cd cloudflare && tofu test
 
-  # Credentialed plan only runs on same-repo PRs (never forks).
-  # Job-level guard ensures no secrets are decrypted for untrusted code.
-  credentialed-plan:
-    needs: offline-checks
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ['self-hosted', 'Linux', 'x86-64-v2']
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      # Decrypt the READ-ONLY plan token (cannot modify resources)
-      - name: Decrypt provider credentials
-        run: |
-          install -m 600 /dev/null "$RUNNER_TEMP/ci-key"
-          echo "${{ secrets.AGENIX_CI_PRIVATE_KEY }}" > "$RUNNER_TEMP/ci-key"
-
-          CLOUDFLARE_API_TOKEN="$(age -d -i "$RUNNER_TEMP/ci-key" \
-            machines/<machine>/secrets/cloudflare/api_token_plan.age)"
-          echo "::add-mask::$CLOUDFLARE_API_TOKEN"
-          echo "CLOUDFLARE_API_TOKEN=$CLOUDFLARE_API_TOKEN" >> "$GITHUB_ENV"
-
-      - uses: dflook/tofu-plan@2b0b0a4074e31e43c19ca5a0e76d8f8956e6cc27 # v2
-        id: plan
-        with:
-          path: cloudflare
-          label: cloudflare
-          backend_config_file: ${{ vars.BACKEND_CONFIG_FILE }}
-
-      # Block plans that destroy or replace resources unless explicitly allowed
-      - name: Plan safety gate
-        if: steps.plan.outputs.to_destroy > 0 || steps.plan.outputs.to_replace > 0
-        run: |
-          if ! gh pr view "${{ github.event.pull_request.number }}" --json labels -q '.labels[].name' | grep -q 'allow-destroy'; then
-            echo "::error::Plan includes destroy/replace actions. Add the 'allow-destroy' label and get extra approval to proceed."
-            exit 1
-          fi
-
-      - name: Cleanup
-        if: always()
-        run: rm -f "$RUNNER_TEMP/ci-key"
+  # No credentialed plan here, for a fork or for a same-repository PR: it
+  # would run the PR's own code with the credential. The plan runs after
+  # merge, in the apply job, inside the target branch's GitHub Environment.
 ```
 
 > **Note on SHA pinning:** All third-party GitHub Actions should be pinned by
@@ -555,9 +534,15 @@ jobs:
 ```
 
 The default methodology treats the merge into the target branch as the
-deployment approval. If a repository configures required reviewers on the
-GitHub Environment, the job pauses for an additional approval in the GitHub UI;
-that should be a deliberate project-specific exception.
+deployment approval. The Environment is the credential boundary: store the
+apply credentials, or the age identity that decrypts them, as its secrets,
+not as repository secrets (a pull-request run from a branch receives every
+repository secret its workflow names), restrict it to the deploying branch
+with a deployment-branch policy, and run the drift job in it too when drift
+decrypts with the same identity. Required reviewers on the Environment would
+pause every apply and every scheduled drift check for an approval in the
+GitHub UI, and GitHub does not offer them for private repositories on the
+Team plan; add them only as a deliberate project-specific exception.
 
 ### Staging semantics
 
@@ -578,17 +563,22 @@ protections exist.
 
 ### PR trust boundary
 
-The credentialed plan step decrypts secrets and calls real APIs, so it must
-not run on untrusted code. Hardening measures:
+A pull-request run executes the PR's own code: its flake and dev shell, its
+Terranix code, its provider and backend configuration. Every PR is untrusted in
+that sense, a same-repository one included, so no credential reaches it.
+Hardening measures:
 
-- **Same-repo PRs only:** The PR workflow must skip the entire credentialed
-  plan **job** for PRs from forks — use a job-level `if` guard, not just a
-  step-level conditional. This ensures no secrets are decrypted for untrusted
-  code. Fork PRs still get the offline checks (validate, fmt, test, denylist)
-  in a separate job that requires no credentials:
+- **No credentialed job on a PR:** Skip every credentialed **job** on
+  pull-request and merge-queue events with a job-level `if` guard, not a
+  step-level conditional, so that no secret is decrypted and no OIDC token is
+  minted for unmerged code. Every PR, fork or not, gets the offline checks
+  (validate, fmt, test, denylist) in a job that needs no credentials, with
+  `permissions: contents: read` and no `id-token`:
   ```yaml
   credentialed-plan:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      !startsWith(github.event_name, 'pull_request')
+      && github.event_name != 'merge_group'
   ```
 - **Fork PRs must not run on self-hosted runners.** Even without secrets,
   untrusted fork code can compromise a persistent self-hosted runner,
@@ -634,8 +624,9 @@ branch-scoped credentials are release-control mechanisms, not a sandbox.
 ### IaC denylist policy
 
 Agent-written HCL can include constructs that execute code at plan time,
-which is dangerous because the plan job runs with real (read-only)
-credentials. The CI pipeline must block these constructs:
+which is dangerous because the plan runs with real credentials (after merge,
+the apply job plans with the write token). The CI pipeline must block these
+constructs:
 
 | Blocked construct           | Reason                                                                                                                                                            |
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -673,9 +664,13 @@ carry a `sensitive-change` label and require infra-owner approval, even if
 no resources are being destroyed. This is particularly important for ruleset
 changes, which can break live traffic if the rewrite expression is wrong.
 
-The PR workflow example above implements the destroy/replace gate using
-`steps.plan.outputs.to_destroy` and `steps.plan.outputs.to_replace` from
-`dflook/tofu-plan`.
+In the shared workflow the destroy/replace gate runs at apply time: with
+`destroy_guard: true` the apply job runs `terraform/ci/plan-destroy-guard` on
+the saved plan it is about to apply and refuses a destroy or replace unless
+the merged PR carries `allow-destroy` (or a dispatch sets `allow_destroy`).
+The `sensitive-change` gate and the plan JSON policy gate below judged the
+PR's plan, so they no longer run on a pull request; for a root whose plan
+needs the age identity or a GitHub App, they run nowhere.
 
 ### Plan JSON policy gate
 
@@ -729,6 +724,7 @@ on:
 jobs:
   drift-check:
     runs-on: ['self-hosted', 'Linux', 'x86-64-v2']
+    environment: production # the age identity is a secret of this Environment
     env:
       BACKEND_CONFIG_FILE: ${{ vars.BACKEND_CONFIG_FILE }}
     steps:
@@ -1017,14 +1013,11 @@ guidelines in the prompt or in a `CLAUDE.md` file:
   gh run view --json conclusion,jobs
 - If CI failed, read the logs and fix:
   gh run view --log-failed
-- After CI passes, read the plan comment:
-  gh pr view --comments
-- Verify the plan shows ONLY the expected changes. If there are
-  unexpected diffs (wrong attributes, unintended destroys, extra
-  resources), fix the .tf files, push, and wait for CI again.
-- Repeat until:
-  1. All CI checks are green.
-  2. The plan comment matches the intended infrastructure change.
+- CI posts no plan on a PR: a pull request gets no credential. Check
+  that the diff holds ONLY the intended change (no wrong attributes,
+  unintended destroys or extra resources). If not, fix the .tf files,
+  push, and wait for CI again.
+- Repeat until all CI checks are green.
 - Then mark the PR as ready for human review:
   gh pr ready
 - Do NOT approve or merge the PR yourself.
@@ -1037,36 +1030,43 @@ guidelines in the prompt or in a `CLAUDE.md` file:
 | Actor          | Provider credentials | Can plan            | Can apply | Can approve |
 | -------------- | -------------------- | ------------------- | --------- | ----------- |
 | AI agent       | None                 | Offline only (mock) | No        | No          |
-| CI (PR job)    | Read-only (`plan`)   | Yes                 | No        | No          |
+| CI (PR job)    | None                 | Offline only (mock) | No        | No          |
+| CI (drift job) | Read-only (`plan`)   | Yes                 | No        | No          |
 | CI (merge job) | Read-write (`apply`) | Yes                 | Yes       | No          |
-| Human reviewer | None (sees plan)     | No                  | No        | Yes         |
+| Human reviewer | None (sees the diff) | No                  | No        | Yes         |
 
 The key insight: **no single actor can both produce and approve an
-infrastructure change.** The agent writes code, CI produces the plan,
-and a human approves it. This separation of duties prevents accidental
-or malicious provisioning.
+infrastructure change.** The agent writes code, a human approves the
+diff, and CI plans and applies it in the deployment Environment. This
+separation of duties prevents accidental or malicious provisioning.
 
 Additional security boundaries:
 
-- **Token isolation:** The read-only plan token cannot modify resources
-  even if leaked. The write token is only accessible in the GitHub
-  Environment associated with the target deployment branch.
+- **Token isolation:** No pull-request run gets a token. The read-only
+  plan token, used by drift, cannot modify resources even if leaked. The
+  age identity that decrypts both tokens is a secret of the GitHub
+  Environment associated with the target deployment branch, not of the
+  repository; because it decrypts both, the split limits a leaked plan
+  token, not a leaked identity.
 - **Action SHA pinning:** All third-party GitHub Actions are pinned by
   commit SHA to prevent supply-chain compromises via tag mutation.
 - **Denylist policy:** CI blocks `data "external"`, `local-exec`,
   `remote-exec`, `null_resource`, and unpinned remote module sources
   that could execute arbitrary code during plan or introduce
   supply-chain risk.
-- **Plan safety gates:** Destructive plans (delete/replace) require an
-  explicit `allow-destroy` label. Sensitive resource changes (rulesets,
-  zone settings) require a `sensitive-change` label.
+- **Plan safety gates:** The apply refuses a destructive plan
+  (delete/replace) unless the merged PR carries `allow-destroy`. The
+  `sensitive-change` label gate judged the PR's plan and no longer runs on
+  a pull request.
 - **Plan JSON policy gate:** Structured plan analysis via `tofu show -json`
   enables fine-grained policy checks beyond simple resource counts.
-  Required for import milestones (M2–M5).
+  Required for import milestones (M2–M5). It too judged the PR's plan and
+  no longer runs on a pull request.
 - **Drift detection:** A scheduled plan on `main` alerts when
   infrastructure drifts from the committed configuration.
-- **PR trust boundary:** Credentialed plan runs in a separate job that is
-  skipped entirely for fork PRs (job-level guard). Fork PRs run offline
+- **PR trust boundary:** No PR, fork or same-repository, gets a
+  credential: every credentialed job is skipped on pull-request events by a
+  job-level guard, and the PR job has no `id-token`. Fork PRs run offline
   checks on GitHub-hosted runners only. CODEOWNERS requires a qualified
   reviewer for infra changes.
 - **Runner hardening:** Self-hosted runners must be ephemeral (destroyed
@@ -1110,14 +1110,14 @@ The typical development cycle when an agent is working on a task:
      │    gh run view --log-failed
      │    agent fixes the issue, pushes, go to step 9
      └─ CI PASSED ↓
-11.  Agent reads plan comment:
-       gh pr view --comments
-     ├─ Plan shows unexpected changes → agent fixes, pushes, go to step 9
-     └─ Plan is clean ↓
+11.  Agent re-reads its diff (CI posts no plan on a PR):
+       gh pr diff
+     ├─ Diff has unintended changes → agent fixes, pushes, go to step 9
+     └─ Diff is clean ↓
 12.  Agent marks PR as ready for review (if draft):
        gh pr ready
-13.  Human reviews plan comment + code diff, approves and merges
-14.  Merge → CI applies to the target branch's environment
+13.  Human reviews the code diff, approves and merges
+14.  Merge → CI plans, then applies, in the target branch's environment
 15.  If testing/staging exists: verify there, then promote by merging onward
      If no lower environment exists: merge to the production branch directly
 ```

@@ -141,7 +141,8 @@ Generating a record again in the console replaces the pending key, so a PR with
 an older value is refused: close it, delete its branch, and re-run.
 
 **3.6 Wait for DNS.** Once the value is on the base branch, CI applies the root
-(plan on PR, apply on merge). The wait has two phases, each polling every 30 s
+(offline checks on the PR, plan and apply on merge). The wait has two phases,
+each polling every 30 s
 for up to `--dns-timeout` seconds (default 1800) and printing what each server
 answers:
 

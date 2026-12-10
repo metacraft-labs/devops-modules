@@ -9,9 +9,10 @@
   inventory) and thin-calls the shared modules and drivers.
 
   The shared agentic workflow is the same for every consumer: agents develop
-  offline against mock providers, CI runs a credentialed plan and posts the
-  result as a PR comment, a human approves, and CI applies on merge. Scheduled
-  drift detection runs against the same backends.
+  offline against mock providers, CI runs the offline checks on the PR (a pull
+  request gets no credential), a human approves, and on merge CI plans and
+  applies inside the deployment GitHub Environment. Scheduled drift detection
+  runs against the same backends.
 
 * What is provided
 

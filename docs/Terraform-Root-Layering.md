@@ -26,10 +26,12 @@ happens to be important, org-wide, or hard to review. Use this test:
 > destroy the pipeline's ability to run and fix itself?
 
 If no, it is Layer 1+, it lives under `terraform/`, it carries a
-`metadata.json`, and it is plan-comment-applied like every other root. Blast
-radius alone is not a Layer-0 criterion — a root can be large, org-wide, and
-still belong on the PR path; that is what plan review, the sensitive-change
-label, and the destroy/replace gates are for.
+`metadata.json`, and it is planned and applied after merge like every other
+root. Blast radius alone is not a Layer-0 criterion — a root can be large,
+org-wide, and still belong on the PR path; that is what code review and the
+apply's destroy/replace guard are for. (A pull request gets no credentialed
+plan, so the plan review and the `sensitive-change` gate that used to run on
+one no longer do.)
 
 Two corollaries worth stating, because they are easy to get wrong:
 
@@ -122,7 +124,9 @@ Before any stateful resources are moved:
 5. Move state with reviewed `tofu state mv` or import into the new backend.
 6. Confirm the old root does not plan to destroy moved resources.
 7. Confirm the new root does not plan to recreate moved resources.
-8. Merge only after the PR plan comments match the intended no-destroy migration.
+8. Merge only the intended no-destroy migration. A pull request gets no plan
+   comment; after merge, the apply's destroy guard refuses any destroy or
+   replace the PR did not authorize.
 
 If the split introduces a new sensitive state prefix or a narrower apply role,
 the bootstrap IAM change must be reviewed and applied by a human before the

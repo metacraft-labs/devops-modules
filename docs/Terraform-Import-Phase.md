@@ -139,9 +139,10 @@ Run the protected apply path — a dispatchable `workflow_dispatch` job
 plan that is not import-only**: ≥1 import action, exactly 0 add/change/destroy/
 replace, and (for apply) a typed confirmation (`apply-reviewed-imports`). This is
 the safety property that makes the import phase a true no-op adoption: state
-changes, reality does not. The PR-mode job posts the import/add/change/destroy/
-replace count table as an idempotent PR comment; it never commits generated
-files.
+changes, reality does not. A pull request gets the offline validation only: a
+pull-request run gets no credential, so the plan runs on the dispatch, after
+merge, and reports the import/add/change/destroy/replace counts in its run.
+Neither commits generated files.
 
 The only permitted non-import creates are the GitHub governance-app org secrets
 (`GH_GOVERNANCE_APP_*`), bootstrapped separately via
@@ -153,12 +154,13 @@ _none_, so its allow-set is legitimately empty.
 adoption a provable no-op: state changes, reality does not. It has nothing to
 say about ordinary governance changes, and it must not be widened to let them
 through. A change that genuinely adds or updates resources is not part of the
-import — it is an M7 change and goes through the normal PR plan/apply path,
-with the reusable workflow's own destroy/replace/policy/sensitive gates. If the
-reviewed model carries entries that do not exist yet (no import id, so they
-plan as creates), do not relax the gate for them: land them as an ordinary PR
-after M6. Leaving them in the import run is what makes an import plan
-unappliable.
+import — it is an M7 change and goes through the normal path: offline checks on
+the PR, then plan and apply after merge, with the apply's destroy/replace guard
+(the reusable workflow's policy and sensitive-change gates judged a PR's plan,
+and a pull request no longer gets one). If the reviewed model carries entries
+that do not exist yet (no import id, so they plan as creates), do not relax the
+gate for them: land them as an ordinary PR after M6. Leaving them in the import
+run is what makes an import plan unappliable.
 
 ### M7 — Drift detection and steady state
 
@@ -167,9 +169,9 @@ so it **rejoins the steady-state CI matrix**. During M5/M6 the root carries that
 flag, which excludes it from the steady-state `terraform-ci-matrix` — otherwise a
 steady-state plan/apply on the still-empty state would try to (re)create the live
 resources the import is adopting. With the flag removed, the normal workflow
-takes over: changes land as PRs, plan on PR, apply on merge through the
-`production` Environment. The import blocks are not needed again unless you adopt
-a new resource class — regenerate on demand.
+takes over: changes land as PRs (offline checks), then plan and apply on merge
+through the `production` Environment. The import blocks are not needed again
+unless you adopt a new resource class — regenerate on demand.
 
 ## Why import blocks are never committed
 
