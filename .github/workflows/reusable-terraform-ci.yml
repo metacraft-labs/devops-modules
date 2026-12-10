@@ -114,7 +114,15 @@ on:
         default: 'allow-destroy'
 
       environment_name:
-        description: 'GitHub Environment used by apply jobs as the credential boundary for the target branch.'
+        description: >-
+          GitHub Environment the apply and drift jobs run in: the credential
+          boundary for AGENIX_CI_PRIVATE_KEY and the GitHub App key. Store
+          those as secrets of this environment, not of the repository (a
+          pull_request run from a branch of the repository receives every
+          repository secret its workflow names), and restrict the environment
+          to the deploying branch with a deployment-branch policy; add
+          required reviewers where the GitHub plan offers them. Pull-request
+          runs never enter it and never receive those secrets.
         type: string
         required: false
         default: 'production'
@@ -217,13 +225,36 @@ on:
 
     secrets:
       AGENIX_CI_PRIVATE_KEY:
-        description: 'SSH private key for agenix secret decryption'
+        description: >-
+          SSH private key for agenix secret decryption. Used only by the apply
+          and drift jobs, inside `environment_name`; a pull-request run that is
+          handed it fails (see "Refuse write credentials on pull-request events").
         required: false
       GH_APP_ID:
-        description: 'GitHub App id for the github-app credential mode (mints a short-lived installation token exported as GITHUB_TOKEN for the github provider).'
+        description: >-
+          GitHub App id for the github-app credential mode (mints a short-lived
+          installation token exported as GITHUB_TOKEN for the github provider).
+          Apply and drift only; a pull-request run that is handed it fails.
         required: false
       GH_APP_PRIVATE_KEY:
-        description: 'GitHub App private key (PEM) paired with GH_APP_ID.'
+        description: >-
+          GitHub App private key (PEM) paired with GH_APP_ID. Apply and drift
+          only; a pull-request run that is handed it fails.
+        required: false
+      GH_GOVERNANCE_APP_ID:
+        description: >-
+          The same App id under the organisation's secret name. Apply and
+          drift read it when GH_APP_ID is empty: a caller job cannot read an
+          environment's secrets, so it cannot pass them on as GH_APP_ID, but a
+          job that declares `environment_name` reads them itself, under the
+          names the environment stores them as. A pull-request run that is
+          handed it fails.
+        required: false
+      GH_GOVERNANCE_APP_PRIVATE_KEY:
+        description: >-
+          The private key paired with GH_GOVERNANCE_APP_ID, read the same way
+          when GH_APP_PRIVATE_KEY is empty. A pull-request run that is handed
+          it fails.
         required: false
       NIX_GITHUB_TOKEN:
         description: 'GitHub token for Nix flake fetches'
@@ -236,7 +267,11 @@ on:
           holds from source.
         required: false
       ATTIC_TOKEN:
-        description: 'Fallback Attic token when ATTIC_PULL_TOKEN is not provided (read access is all this workflow uses).'
+        description: >-
+          Fallback Attic token when ATTIC_PULL_TOKEN is not provided (read
+          access is all this workflow uses). It is a push token, so it is never
+          used on pull-request events, and a pull-request run that is handed it
+          fails: pass ATTIC_PULL_TOKEN there.
         required: false
 
 permissions:
@@ -252,6 +287,11 @@ jobs:
   # All modes run on the configured self-hosted runner labels.
   # ---------------------------------------------------------------------------
   offline-checks:
+    # No OIDC token. On a pull request this job runs the PR's own flake and
+    # dev shell, and an `id-token: write` grant would let that code mint a
+    # token for any cloud role that trusts pull requests.
+    permissions:
+      contents: read
     # TERRAFORM LANE override: the CALLER repository's `TERRAFORM_LANE_RUNNER`
     # variable (a JSON runs-on value), when set, replaces `inputs.runner`.
     # See the `runner` input.
@@ -351,10 +391,87 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
-          # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          # No attic-cache is set, so nothing is pushed. ATTIC_TOKEN is a push
+          # token: never a fallback on pull-request events.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || (!startsWith(github.event_name, 'pull_request') && github.event_name != 'merge_group' && secrets.ATTIC_TOKEN || '') }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
+
+      # PULL-REQUEST RUNS NEVER HOLD A WRITE CREDENTIAL. A pull_request (or
+      # pull_request_target / merge_group) run executes code the PR controls on
+      # this runner: its flake and dev shell, its Terranix config, its provider
+      # pins. Anything handed to such a run is therefore readable by whoever can
+      # push a branch, with no review and no workflow edit. Only the apply and
+      # drift jobs use AGENIX_CI_PRIVATE_KEY and GH_APP_*, inside
+      # `environment_name`, and no job needs ATTIC_TOKEN (reads use
+      # ATTIC_PULL_TOKEN). So a pull-request run that is handed any of them, or
+      # is asked for apply or drift, is a caller error: fail here, before any
+      # of the caller's code runs. Outside pull requests, those credentials are
+      # refused unless `environment_name` names the environment that holds them.
+      # Only booleans reach this step's environment. The runner itself still
+      # receives every secret the job names, which is why this step runs
+      # before any of the caller's code and fails the job there.
+      - name: Refuse write credentials on pull-request events
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          HAS_AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY != '' }}
+          HAS_GH_APP_ID: ${{ secrets.GH_APP_ID != '' }}
+          HAS_GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY != '' }}
+          HAS_GH_GOVERNANCE_APP_ID: ${{ secrets.GH_GOVERNANCE_APP_ID != '' }}
+          HAS_GH_GOVERNANCE_APP_PRIVATE_KEY: ${{ secrets.GH_GOVERNANCE_APP_PRIVATE_KEY != '' }}
+          HAS_ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request | pull_request_target | pull_request_review | pull_request_review_comment | merge_group)
+              untrusted=true ;;
+            *)
+              untrusted=false ;;
+          esac
+          refused=()
+          if [ "$untrusted" = true ]; then
+            [ "$MODE" = pr ] || refused+=("mode=$MODE: apply and drift never run on $EVENT_NAME")
+            [ "$HAS_AGENIX_CI_PRIVATE_KEY" != true ] || refused+=("secret AGENIX_CI_PRIVATE_KEY")
+            [ "$HAS_GH_APP_ID" != true ] || refused+=("secret GH_APP_ID")
+            [ "$HAS_GH_APP_PRIVATE_KEY" != true ] || refused+=("secret GH_APP_PRIVATE_KEY")
+            [ "$HAS_GH_GOVERNANCE_APP_ID" != true ] || refused+=("secret GH_GOVERNANCE_APP_ID")
+            [ "$HAS_GH_GOVERNANCE_APP_PRIVATE_KEY" != true ] || refused+=("secret GH_GOVERNANCE_APP_PRIVATE_KEY")
+            [ "$HAS_ATTIC_TOKEN" != true ] || refused+=("secret ATTIC_TOKEN (cache reads take ATTIC_PULL_TOKEN)")
+          elif [ -z "$ENVIRONMENT_NAME" ] \
+            && { [ "$HAS_AGENIX_CI_PRIVATE_KEY" = true ] || [ "$HAS_GH_APP_PRIVATE_KEY" = true ] \
+              || [ "$HAS_GH_GOVERNANCE_APP_PRIVATE_KEY" = true ]; }; then
+            refused+=("write credentials with an empty environment_name: apply and drift hold them only inside a GitHub environment")
+          fi
+          if ((${#refused[@]} == 0)); then
+            echo "event=$EVENT_NAME mode=$MODE: no write credential refused."
+            exit 0
+          fi
+          for reason in "${refused[@]}"; do
+            echo "::error title=Write credential refused::$EVENT_NAME run, $reason. The caller must not pass write credentials to pull-request runs; see the reusable workflow's secrets."
+          done
+          exit 1
+
+      # No root gets a credentialed plan on a pull request: the
+      # credentialed-plan job below never runs on one. Say so where the
+      # reviewer looks, so a missing plan comment is not mistaken for "no
+      # changes". The plan runs after merge, inside `environment_name`, in the
+      # apply job (with its destroy guard) right before it applies.
+      - name: Pull-request plan notice
+        if: >-
+          inputs.mode == 'pr'
+          && (startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group')
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+        run: |
+          {
+            echo "### No credentialed plan for \`$WORKING_DIRECTORY\` on this pull request"
+            echo
+            echo "A pull-request run executes the PR's own code and provider configuration, so no credential is handed to it. The offline checks are this PR's gate; the plan runs after merge in the \`$ENVIRONMENT_NAME\` environment, in the apply job, right before apply."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=No credentialed plan on pull requests::$WORKING_DIRECTORY: the plan runs after merge in the $ENVIRONMENT_NAME environment, before apply."
 
       # PROVIDER DOWNLOADS: A PERSISTENT CACHE AND A RETRY BUDGET IN MINUTES.
       # Every `tofu init` here used to download its providers from scratch, and
@@ -536,14 +653,28 @@ jobs:
           nix develop ${TF_DEVSHELL_FLAKE:+"$TF_DEVSHELL_FLAKE"} --accept-flake-config --command tofu test
 
   # ---------------------------------------------------------------------------
-  # Job 2: Credentialed plan (PR mode only, same-repo PRs only)
-  # Fork PRs are excluded entirely — this is the fork-PR guard.
+  # Job 2: Credentialed plan (mode pr, never on a pull request)
+  # It holds no stored credential: only an AWS OIDC role, for a root that
+  # needs nothing else (see the job's `if`).
   # ---------------------------------------------------------------------------
   credentialed-plan:
+    # Never on a pull request or a merge group, whatever the inputs. Such a
+    # run executes the PR's own flake, dev shell, Terranix and provider
+    # configuration, so any credential handed to it is the PR author's: the
+    # dev shell can read it, and a provider block pointed at another host
+    # (an endpoint, a `domain`) sends it there during refresh. Pull requests
+    # get the offline checks; the credentialed plan runs after merge, in the
+    # apply job, inside `environment_name` (see "Pull-request plan notice").
+    # What is left is a mode-pr run that is not a pull request (a manual
+    # dispatch), with an AWS OIDC role whose trust policy decides which refs
+    # may assume it. No stored credential is ever planned here.
     if: >-
       inputs.mode == 'pr'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && (inputs.credentials_env_name != '' || inputs.agenix_plan_secret_path != '' || inputs.aws_plan_role_arn != '')
+      && !startsWith(github.event_name, 'pull_request')
+      && github.event_name != 'merge_group'
+      && inputs.aws_plan_role_arn != ''
+      && inputs.agenix_plan_secret_path == ''
+      && inputs.github_app_owner == ''
     needs: offline-checks
     # TERRAFORM LANE override: the CALLER repository's `TERRAFORM_LANE_RUNNER`
     # variable (a JSON runs-on value), when set, replaces `inputs.runner`.
@@ -644,10 +775,67 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
-          # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          # No attic-cache is set, so nothing is pushed. This job runs only on
+          # pull requests, so it never falls back to the ATTIC_TOKEN push token.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
+
+      # PULL-REQUEST RUNS NEVER HOLD A WRITE CREDENTIAL. A pull_request (or
+      # pull_request_target / merge_group) run executes code the PR controls on
+      # this runner: its flake and dev shell, its Terranix config, its provider
+      # pins. Anything handed to such a run is therefore readable by whoever can
+      # push a branch, with no review and no workflow edit. Only the apply and
+      # drift jobs use AGENIX_CI_PRIVATE_KEY and GH_APP_*, inside
+      # `environment_name`, and no job needs ATTIC_TOKEN (reads use
+      # ATTIC_PULL_TOKEN). So a pull-request run that is handed any of them, or
+      # is asked for apply or drift, is a caller error: fail here, before any
+      # of the caller's code runs. Outside pull requests, those credentials are
+      # refused unless `environment_name` names the environment that holds them.
+      # Only booleans reach this step's environment. The runner itself still
+      # receives every secret the job names, which is why this step runs
+      # before any of the caller's code and fails the job there.
+      - name: Refuse write credentials on pull-request events
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          HAS_AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY != '' }}
+          HAS_GH_APP_ID: ${{ secrets.GH_APP_ID != '' }}
+          HAS_GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY != '' }}
+          HAS_GH_GOVERNANCE_APP_ID: ${{ secrets.GH_GOVERNANCE_APP_ID != '' }}
+          HAS_GH_GOVERNANCE_APP_PRIVATE_KEY: ${{ secrets.GH_GOVERNANCE_APP_PRIVATE_KEY != '' }}
+          HAS_ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request | pull_request_target | pull_request_review | pull_request_review_comment | merge_group)
+              untrusted=true ;;
+            *)
+              untrusted=false ;;
+          esac
+          refused=()
+          if [ "$untrusted" = true ]; then
+            [ "$MODE" = pr ] || refused+=("mode=$MODE: apply and drift never run on $EVENT_NAME")
+            [ "$HAS_AGENIX_CI_PRIVATE_KEY" != true ] || refused+=("secret AGENIX_CI_PRIVATE_KEY")
+            [ "$HAS_GH_APP_ID" != true ] || refused+=("secret GH_APP_ID")
+            [ "$HAS_GH_APP_PRIVATE_KEY" != true ] || refused+=("secret GH_APP_PRIVATE_KEY")
+            [ "$HAS_GH_GOVERNANCE_APP_ID" != true ] || refused+=("secret GH_GOVERNANCE_APP_ID")
+            [ "$HAS_GH_GOVERNANCE_APP_PRIVATE_KEY" != true ] || refused+=("secret GH_GOVERNANCE_APP_PRIVATE_KEY")
+            [ "$HAS_ATTIC_TOKEN" != true ] || refused+=("secret ATTIC_TOKEN (cache reads take ATTIC_PULL_TOKEN)")
+          elif [ -z "$ENVIRONMENT_NAME" ] \
+            && { [ "$HAS_AGENIX_CI_PRIVATE_KEY" = true ] || [ "$HAS_GH_APP_PRIVATE_KEY" = true ] \
+              || [ "$HAS_GH_GOVERNANCE_APP_PRIVATE_KEY" = true ]; }; then
+            refused+=("write credentials with an empty environment_name: apply and drift hold them only inside a GitHub environment")
+          fi
+          if ((${#refused[@]} == 0)); then
+            echo "event=$EVENT_NAME mode=$MODE: no write credential refused."
+            exit 0
+          fi
+          for reason in "${refused[@]}"; do
+            echo "::error title=Write credential refused::$EVENT_NAME run, $reason. The caller must not pass write credentials to pull-request runs; see the reusable workflow's secrets."
+          done
+          exit 1
 
       # Provider cache and download retries: see the offline-checks job.
       - name: OpenTofu provider cache and download retries
@@ -682,54 +870,6 @@ jobs:
             echo "::notice::TERRAFORM_DEVSHELL_FLAKE=$TF_DEVSHELL_FLAKE_REQUESTED is not in this checkout; using the repository flake"
           fi
 
-      - name: Decrypt provider credentials
-        if: inputs.agenix_plan_secret_path != ''
-        env:
-          AGENIX_SECRET_PATH: ${{ inputs.agenix_plan_secret_path }}
-          CREDENTIALS_ENV_NAME: ${{ inputs.credentials_env_name }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$CREDENTIALS_ENV_NAME" ]; then
-            echo "::error::credentials_env_name must be set when agenix_plan_secret_path is set."
-            exit 1
-          fi
-
-          token_file="$(mktemp "$RUNNER_TEMP/provider-token.XXXXXX")"
-          trap 'rm -f "$token_file"' EXIT
-
-          install -m 600 /dev/null "$RUNNER_TEMP/ci-key"
-          printf '%s\n' "${{ secrets.AGENIX_CI_PRIVATE_KEY }}" > "$RUNNER_TEMP/ci-key"
-          if [ ! -s "$RUNNER_TEMP/ci-key" ]; then
-            echo "::error::AGENIX_CI_PRIVATE_KEY is empty or unavailable."
-            exit 1
-          fi
-
-          nix develop ${TF_DEVSHELL_FLAKE:+"$TF_DEVSHELL_FLAKE"} --accept-flake-config --command bash -euo pipefail -c \
-            "age -d -i \"\$1\" \"\$2\" > \"\$3\"" \
-            bash "$RUNNER_TEMP/ci-key" "$AGENIX_SECRET_PATH" "$token_file" >/dev/null
-
-          TOKEN="$(<"$token_file")"
-          if [ -z "$TOKEN" ]; then
-            echo "::error::Decrypted provider credential is empty."
-            exit 1
-          fi
-          if [[ "$TOKEN" == *$'\n'* || "$TOKEN" == *$'\r'* ]]; then
-            echo "::error::Decrypted provider credential must be a single line."
-            exit 1
-          fi
-
-          echo "::add-mask::$TOKEN"
-          {
-            printf '%s<<__MCL_TERRAFORM_SECRET__\n' "$CREDENTIALS_ENV_NAME"
-            printf '%s\n' "$TOKEN"
-            printf '__MCL_TERRAFORM_SECRET__\n'
-          } >> "$GITHUB_ENV"
-
-      # github-app credential mode: mint a short-lived installation token from
-      # the App (e.g. the governance App) and export it as GITHUB_TOKEN for the
-      # github provider. Preferred over a long-lived PAT — nothing new is stored,
-      # the token expires in ~1h, and it is scoped to github_app_owner.
       # CREDENTIAL DEADLINE. Recorded BEFORE minting, so it errs early: the
       # moment the first short-lived credential this job mints (the 1 h App
       # installation token, the AWS OIDC session) stops working. Every tofu
@@ -746,47 +886,6 @@ jobs:
           set -euo pipefail
           not_after="$(bash "$DEADLINE_SCRIPT" not-after --github-app "$GITHUB_APP" --aws-duration "$AWS_DURATION")"
           echo "TF_CREDENTIALS_NOT_AFTER=$not_after" >> "$GITHUB_ENV"
-
-      - name: Mint GitHub App token
-        if: inputs.github_app_owner != ''
-        id: gh_app_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v2
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ inputs.github_app_owner }}
-
-      - name: Export GITHUB_TOKEN for the github provider
-        if: inputs.github_app_owner != ''
-        env:
-          APP_TOKEN: ${{ steps.gh_app_token.outputs.token }}
-          # github-app roots may ALSO want the token under a provider-specific
-          # name (e.g. TF_VAR_github_billing_token for the restful budgets
-          # engine). Never when the root decrypts an agenix token itself.
-          CREDENTIALS_ENV_NAME: ${{ inputs.agenix_plan_secret_path == '' && inputs.credentials_env_name || '' }}
-        run: |
-          set -euo pipefail
-          echo "::add-mask::$APP_TOKEN"
-          echo "GITHUB_TOKEN=$APP_TOKEN" >> "$GITHUB_ENV"
-          if [ -n "$CREDENTIALS_ENV_NAME" ] && [ "$CREDENTIALS_ENV_NAME" != GITHUB_TOKEN ]; then
-            if ! [[ "$CREDENTIALS_ENV_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-              echo "::error::credentials_env_name '$CREDENTIALS_ENV_NAME' is not a valid environment variable name."
-              exit 1
-            fi
-            echo "$CREDENTIALS_ENV_NAME=$APP_TOKEN" >> "$GITHUB_ENV"
-          fi
-
-      # The App installation's ONE hourly REST bucket is shared by every job
-      # minting from it; reading it before and after tofu measures what this
-      # plan/apply cost. See terraform/ci/github-app-rate-budget.
-      - name: GitHub App API budget (before)
-        if: inputs.github_app_owner != ''
-        continue-on-error: true
-        env:
-          BUDGET_SCRIPT: ${{ github.workspace }}/.mcl/reusable-terraform-ci/terraform/ci/github-app-rate-budget
-        run: |
-          nix shell --accept-flake-config --inputs-from "$GITHUB_WORKSPACE" nixpkgs#python3 --command \
-            python3 "$BUDGET_SCRIPT" --label before --save "$RUNNER_TEMP/gh-app-rate-budget.json"
 
       - name: Configure AWS credentials for plan
         if: inputs.aws_plan_role_arn != ''
@@ -946,15 +1045,6 @@ jobs:
               for key, value in counts.items():
                   print(f"{key}={value}", file=output)
           PY
-
-      - name: GitHub App API budget (after)
-        if: always() && inputs.github_app_owner != ''
-        continue-on-error: true
-        env:
-          BUDGET_SCRIPT: ${{ github.workspace }}/.mcl/reusable-terraform-ci/terraform/ci/github-app-rate-budget
-        run: |
-          nix shell --accept-flake-config --inputs-from "$GITHUB_WORKSPACE" nixpkgs#python3 --command \
-            python3 "$BUDGET_SCRIPT" --label after --since "$RUNNER_TEMP/gh-app-rate-budget.json"
 
       - name: Post plan comment
         if: steps.plan.outputs.text_plan_path != ''
@@ -1187,19 +1277,17 @@ jobs:
             exit 1
           fi
 
-      - name: Cleanup credentials
-        if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/ci-key"
-
   # ---------------------------------------------------------------------------
-  # Job 3: Apply (merge-to-target-branch mode only)
-  # Uses a GitHub Environment as the apply credential boundary. Consuming repos
+  # Job 3: Apply (merge-to-target-branch mode only; never on pull requests)
+  # Uses a GitHub Environment as the apply credential boundary: the age
+  # identity and the App key are that environment's secrets. Consuming repos
   # decide whether that environment also has reviewer protection rules.
   # ---------------------------------------------------------------------------
   apply:
     if: >-
       inputs.mode == 'apply'
+      && !startsWith(github.event_name, 'pull_request')
+      && github.event_name != 'merge_group'
       && (inputs.credentials_env_name != '' || inputs.agenix_apply_secret_path != '' || inputs.aws_apply_role_arn != '')
     needs: offline-checks
     # TERRAFORM LANE override: the CALLER repository's `TERRAFORM_LANE_RUNNER`
@@ -1352,6 +1440,8 @@ jobs:
         env:
           AGENIX_SECRET_PATH: ${{ inputs.agenix_apply_secret_path }}
           CREDENTIALS_ENV_NAME: ${{ inputs.credentials_env_name }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-terraform-ci
         run: |
           set -euo pipefail
 
@@ -1370,9 +1460,17 @@ jobs:
             exit 1
           fi
 
-          nix develop ${TF_DEVSHELL_FLAKE:+"$TF_DEVSHELL_FLAKE"} --accept-flake-config --command bash -euo pipefail -c \
-            "age -d -i \"\$1\" \"\$2\" > \"\$3\"" \
-            bash "$RUNNER_TEMP/ci-key" "$AGENIX_SECRET_PATH" "$token_file" >/dev/null
+          # `age` comes from the CALLED workflow's own flake.lock: the
+          # job.workflow_sha checkout verified above, re-checked here. Never
+          # from the caller's `nix develop`: that shell is whatever the caller's
+          # flake says, and it would run with the CI identity on disk.
+          if [ "$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')" != "$EXPECTED_WORKFLOW_SHA" ] \
+            || [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow source is not the clean $EXPECTED_WORKFLOW_SHA checkout; refusing to decrypt."
+            exit 1
+          fi
+          nix shell --inputs-from "$WORKFLOW_SOURCE" nixpkgs#age --command \
+            age -d -i "$RUNNER_TEMP/ci-key" -o "$token_file" "$AGENIX_SECRET_PATH" >/dev/null
 
           TOKEN="$(<"$token_file")"
           if [ -z "$TOKEN" ]; then
@@ -1413,8 +1511,8 @@ jobs:
         id: gh_app_token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v2
         with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID || secrets.GH_GOVERNANCE_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY || secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
           owner: ${{ inputs.github_app_owner }}
 
       - name: Export GITHUB_TOKEN for the github provider
@@ -1621,8 +1719,8 @@ jobs:
         id: gh_app_token_apply
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v2
         with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID || secrets.GH_GOVERNANCE_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY || secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
           owner: ${{ inputs.github_app_owner }}
 
       - name: Export the re-minted GITHUB_TOKEN
@@ -1714,12 +1812,15 @@ jobs:
           rm -f "$RUNNER_TEMP/ci-key"
 
   # ---------------------------------------------------------------------------
-  # Job 4: Drift detection (scheduled mode only)
+  # Job 4: Drift detection (scheduled mode only; never on pull requests)
   # Runs tofu plan with -detailed-exitcode and opens an issue if drift found.
+  # Same environment as apply: it holds the same credentials.
   # ---------------------------------------------------------------------------
   drift-check:
     if: >-
       inputs.mode == 'drift'
+      && !startsWith(github.event_name, 'pull_request')
+      && github.event_name != 'merge_group'
       && (inputs.credentials_env_name != '' || inputs.agenix_plan_secret_path != '' || inputs.aws_plan_role_arn != '' || inputs.aws_drift_role_arn != '')
     needs: offline-checks
     # TERRAFORM LANE override: the CALLER repository's `TERRAFORM_LANE_RUNNER`
@@ -1734,6 +1835,9 @@ jobs:
       # "Resolve the Terraform dev shell" step has found it in the checkout.
       # See the `runner` input for why these overrides are repository variables.
       TF_DEVSHELL_FLAKE_REQUESTED: ${{ vars.TERRAFORM_DEVSHELL_FLAKE }}
+    # Drift decrypts with the same CI identity and mints the same App token as
+    # apply, so it runs inside the same credential boundary.
+    environment: ${{ inputs.environment_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1864,6 +1968,8 @@ jobs:
         env:
           AGENIX_SECRET_PATH: ${{ inputs.agenix_plan_secret_path }}
           CREDENTIALS_ENV_NAME: ${{ inputs.credentials_env_name }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-terraform-ci
         run: |
           set -euo pipefail
 
@@ -1882,9 +1988,17 @@ jobs:
             exit 1
           fi
 
-          nix develop ${TF_DEVSHELL_FLAKE:+"$TF_DEVSHELL_FLAKE"} --accept-flake-config --command bash -euo pipefail -c \
-            "age -d -i \"\$1\" \"\$2\" > \"\$3\"" \
-            bash "$RUNNER_TEMP/ci-key" "$AGENIX_SECRET_PATH" "$token_file" >/dev/null
+          # `age` comes from the CALLED workflow's own flake.lock: the
+          # job.workflow_sha checkout verified above, re-checked here. Never
+          # from the caller's `nix develop`: that shell is whatever the caller's
+          # flake says, and it would run with the CI identity on disk.
+          if [ "$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')" != "$EXPECTED_WORKFLOW_SHA" ] \
+            || [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow source is not the clean $EXPECTED_WORKFLOW_SHA checkout; refusing to decrypt."
+            exit 1
+          fi
+          nix shell --inputs-from "$WORKFLOW_SOURCE" nixpkgs#age --command \
+            age -d -i "$RUNNER_TEMP/ci-key" -o "$token_file" "$AGENIX_SECRET_PATH" >/dev/null
 
           TOKEN="$(<"$token_file")"
           if [ -z "$TOKEN" ]; then
@@ -1925,8 +2039,8 @@ jobs:
         id: gh_app_token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v2
         with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID || secrets.GH_GOVERNANCE_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY || secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
           owner: ${{ inputs.github_app_owner }}
 
       - name: Export GITHUB_TOKEN for the github provider

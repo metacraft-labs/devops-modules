@@ -859,5 +859,30 @@
             python3 scripts/tests/test_reusable_terraform_provider_cache.py
             touch "$out"
           '';
+
+      # A pull-request run of the reusable Terraform workflow holds no write
+      # credential: the PR jobs refuse them before any caller code runs and get
+      # no OIDC token, the credentialed plan never runs on a pull request,
+      # apply and drift run only inside `environment_name`, and every decrypt
+      # uses the called workflow's own pinned `age`. The guard and the apply
+      # decrypt step are executed with a throwaway key; each clause has a
+      # hostile mutation that must be rejected.
+      checks.reusable-terraform-pr-credentials =
+        pkgs.runCommand "reusable-terraform-pr-credentials"
+          {
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+              pkgs.age
+              pkgs.bash
+              pkgs.gitMinimal
+              pkgs.openssh
+            ];
+          }
+          ''
+            export HOME="$TMPDIR"
+            cd ${../.}
+            python3 scripts/tests/test_reusable_terraform_pr_credentials.py
+            touch "$out"
+          '';
     };
 }

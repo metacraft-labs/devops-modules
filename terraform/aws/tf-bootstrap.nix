@@ -586,7 +586,14 @@ in
             {
               test = "StringLike";
               variable = "${githubTokenHost}:sub";
-              values = [ "repo:\${local.github_repository}:ref:refs/heads/${githubBranch}" ];
+              values = [
+                "repo:\${local.github_repository}:ref:refs/heads/${githubBranch}"
+                # A drift check that holds a stored credential (the agenix CI
+                # identity, the GitHub App key) runs inside the apply
+                # environment, whose deployment-branch policy admits only
+                # `githubBranch`; its OIDC subject is the environment's.
+                "repo:\${local.github_repository}:environment:${githubEnvironment}"
+              ];
             }
           ];
         }
