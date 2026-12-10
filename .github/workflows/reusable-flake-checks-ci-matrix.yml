@@ -1583,8 +1583,22 @@ jobs:
           EXTRA_CACHE_URLS: ${{ vars.SUBSTITUTERS }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          COMPUTE_MCL_REF_RESULT: ${{ needs.compute-mcl-ref.result }}
+          MCL_FLAKE_CMD: ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }}
         # Passed as a file, see "Generate CI matrix comment".
         run: |
+          # This job runs under !cancelled(), so also when compute-mcl-ref
+          # failed or never ran, and the mcl command is then empty. Report
+          # that instead of running a bare `print-table`. The verdict stays
+          # with the `exit 1` step below: a non-empty build matrix fails on
+          # the failed need, an empty one stays green.
+          if [[ "$COMPUTE_MCL_REF_RESULT" != success || -z "$MCL_FLAKE_CMD" ]]; then
+            reason="Compute MCL Reference (compute-mcl-ref) did not succeed (result: '${COMPUTE_MCL_REF_RESULT:-none}'), so there is no mcl command to print the CI matrix with."
+            echo "::warning title=Compute MCL Reference did not succeed::$reason"
+            printf '%s\n' "$reason" > comment.md
+            exit 0
+          fi
+          read -r -a mcl_cmd <<< "$MCL_FLAKE_CMD"
           matrix_file="$RUNNER_TEMP/precalc-matrix.json"
           cat > "$matrix_file" <<'MCL_PRECALC_MATRIX_EOF'
           ${{
@@ -1593,7 +1607,7 @@ jobs:
             needs.shard-matrix.outputs.full_matrix
           }}
           MCL_PRECALC_MATRIX_EOF
-          PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
+          PRECALC_MATRIX="@$matrix_file" "${mcl_cmd[@]}" print-table
 
       - name: Update GitHub Comment
         uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
