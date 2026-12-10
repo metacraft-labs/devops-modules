@@ -9,13 +9,10 @@ installer from Apple's catalog by the major version of its ProductVersion,
 so a release it maps to the wrong number is either fetched as another
 release or not fetched at all.
 
-STATUS: expected failure. The fetcher maps Tahoe to 16; Apple numbers
-Tahoe 26, and no macOS 16 exists. The defect case carries
-`unittest.expectedFailure`, which reports an unexpected success as a
-failure, so this check turns red once the fetcher is fixed: remove the
-decorator then. Reading the table and the fetcher, and the control (every
-release other than Tahoe agrees), are checked in `setUpClass`, where a
-failure is an error rather than an expected failure.
+Apple numbers Tahoe 26 (there is no macOS 16); the fetcher once mapped
+Tahoe to 16, so no Tahoe installer could be fetched. The Tahoe case guards
+against that regression. Reading the table and the fetcher, and the control
+(every release other than Tahoe agrees), are checked in `setUpClass`.
 
 Usage: VM_IMAGES_DOC=<vm-images.md> INSTALLASSISTANT_FETCHER=<fetch-installassistant.py>
 python3 test_macos_release_mapping.py
@@ -76,7 +73,6 @@ class FetcherFollowsTheReleaseTable(unittest.TestCase):
     def test_every_documented_release_is_fetchable(self) -> None:
         self.assertLessEqual(set(self.documented), set(self.fetched))
 
-    @unittest.expectedFailure
     def test_tahoe_is_fetched_by_its_major_version(self) -> None:
         self.assertEqual(self.fetched["Tahoe"], self.documented["Tahoe"])
 

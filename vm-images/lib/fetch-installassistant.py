@@ -36,14 +36,16 @@ except ImportError:
 # Apple's software update catalog URL
 CATALOG_URL = "https://swscan.apple.com/content/catalogs/others/index-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog"
 
-# macOS version names
+# macOS version names, following the "macOS Release Names" table of
+# docs/virtualisation/vm-images.md. Apple numbers the release after Sequoia
+# (15) as Tahoe 26; there is no macOS 16.
 VERSION_NAMES = {
     11: "Big Sur",
     12: "Monterey",
     13: "Ventura",
     14: "Sonoma",
     15: "Sequoia",
-    16: "Tahoe",
+    26: "Tahoe",
 }
 
 
@@ -225,7 +227,7 @@ Examples:
 
     parser.add_argument(
         '--version', type=int, metavar='VERSION',
-        help='macOS major version to download (11-16)')
+        help='macOS major version to download (11-15, 26)')
     parser.add_argument(
         '--list', action='store_true',
         help='List available macOS versions')
