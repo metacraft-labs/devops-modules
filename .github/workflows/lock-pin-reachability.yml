@@ -12,11 +12,16 @@
 # `behind` or `identical`). Its offline contract suite is
 # checks.locked-pin-reachability.
 #
-# ci.yml does not run on pull requests into agents, so this runs on its own,
-# on every pull request and push that changes a lock or the check, and on
-# dispatch. All three repositories are public and the job reads them through the
-# API with this workflow's read-only token: no Nix, cache or secret, hence a
-# hosted runner (same reasoning as setup-nix-alignment.yml).
+# No workflow runs on agents (metacraft-dev-guidelines, ci-workflow-standards:
+# No CI on agents). There the check is a local gate: before pushing a lock
+# change, run the job's step below from the repository root with GITHUB_TOKEN
+# set to a read-only token. It passes flake.lock and every other tracked lock
+# as --scan; the script refuses to run with no lock. In CI it gates the pull
+# requests and pushes that change a lock or the check on dev, so the promotion
+# pull request runs it, and it runs on dispatch. All three repositories are
+# public and the job reads them through the API with this workflow's read-only
+# token: no Nix, cache or secret, hence a hosted runner (same reasoning as
+# setup-nix-alignment.yml).
 # =============================================================================
 
 name: lock pin reachability
@@ -25,7 +30,6 @@ on:
   workflow_dispatch:
   pull_request:
     branches:
-      - agents
       - dev
     paths:
       - 'flake.lock'
@@ -34,7 +38,6 @@ on:
       - 'scripts/ci/check_locked_pin_reachability.py'
   push:
     branches:
-      - agents
       - dev
     paths:
       - 'flake.lock'
