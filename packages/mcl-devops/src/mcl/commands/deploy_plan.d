@@ -254,5 +254,6 @@ unittest
     auto manifest = manifestPath.readText.parseJSON;
     assert(manifest["deploymentId"].str == "gh-local-unknown-app-1");
     assert(manifest["manifestSignature"]["keyId"].str == "deploy-test");
-    assert(manifest.verifyManifestSignature((keyPath ~ ".pub").readText.strip, ""));
+    assert(manifest.verifyManifestSignature((keyPath ~ ".pub").readText.strip, "",
+        principal: "deploy-test"));
 }

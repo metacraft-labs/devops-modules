@@ -32,6 +32,7 @@
           --manifest - \
           --target ${escapeShellArg cfg.targetName} \
           --allowed-signers ${escapeShellArg allowedSigners} \
+          --manifest-principal ${escapeShellArg cfg.manifestPrincipal} \
           --state-dir ${escapeShellArg cfg.stateDir} \
           --event-log ${escapeShellArg cfg.eventLog} \
           --reject-ssh-original-command${lib.optionalString cfg.dryRun " \\\n          --dry-run"}${

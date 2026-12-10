@@ -33,7 +33,10 @@ The agent is intentionally strict:
 - Every manifest loaded from its configured sources must target the agent's
   configured `targetName`; a manifest for any other target is non-retryable.
 - Every manifest must verify against the configured OpenSSH allowed-signers
-  file or trusted public key before any state change or apply attempt.
+  file or trusted public key before any state change or apply attempt, signed
+  as the configured principal (`--manifest-principal`, default
+  `mcl-deployment`). A manifest whose signature `keyId` is any other value is
+  rejected; the `keyId` never selects a key or a principal.
 - A target's sequence is its monotonic high-water mark, independently of
   `deploymentId`. A lower sequence is a mutation-free superseded no-op. At an
   equal sequence, only the exact same trusted signed manifest bytes are

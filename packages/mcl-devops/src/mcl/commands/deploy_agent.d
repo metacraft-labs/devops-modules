@@ -17,11 +17,12 @@ import argparse : Command, Description, EnvFallback, NamedArgument, Placeholder;
 
 import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
-    currentGeneration, deployApplyDeferredExitCode,
+    ManifestPrincipalArg, currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
     validateDurableManifest;
-import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
-    manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
+import mcl.utils.deploy_manifest : defaultManifestPrincipal, isLiteralManifestPrincipal,
+    manifestDeploymentId, manifestDesiredSystemPath, manifestSequence, manifestSystem,
+    manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
     DurableManifestSnapshot, enforceDurableManifestSnapshotCurrent,
     ensureDeployStateDirs, loadDurableManifestSnapshot, loadIncompleteSwitchMarker,
@@ -63,6 +64,8 @@ struct DeployAgentArgs
         .Placeholder("PATH")
         .Description("OpenSSH allowed signers file trusted for manifest verification"))
     string allowedSigners;
+
+    mixin ManifestPrincipalArg;
 
     @(NamedArgument(["state-dir"])
         .Placeholder("DIR")
@@ -389,6 +392,9 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     enforce(args.target != "", "--target is required.");
     enforce(args.trustedManifestPublicKey != "" || args.allowedSigners != "",
         "--trusted-manifest-public-key or --allowed-signers is required.");
+    enforce(isLiteralManifestPrincipal(args.manifestPrincipal),
+        "--manifest-principal must be one literal allowed-signers name "
+        ~ "(letters, digits, '.', '_', '-', '@', '+').");
     enforce(args.maxAttempts > 0, "--max-attempts must be greater than zero.");
     enforce(args.manifests.length > 0 || args.manifestDirs.length > 0,
         "At least one --manifest or --manifest-dir source is required.");
@@ -435,7 +441,8 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
             return 1;
         }
 
-        if (!candidate.manifest.verifyManifestSignature(args.trustedManifestPublicKey, args.allowedSigners))
+        if (!candidate.manifest.verifyManifestSignature(
+                args.trustedManifestPublicKey, args.allowedSigners, args.manifestPrincipal))
         {
             auto status = writeAgentStatus(args.stateDir, args.target,
                 manifestDeploymentId(candidate.manifest), manifestSequence(candidate.manifest),
@@ -480,6 +487,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
                 args.target,
                 args.trustedManifestPublicKey,
                 args.allowedSigners,
+                args.manifestPrincipal,
             ),
         );
         if (deps.afterDurableValidation !is null)
@@ -594,6 +602,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     applyArgs.target = args.target;
     applyArgs.trustedManifestPublicKey = args.trustedManifestPublicKey;
     applyArgs.allowedSigners = args.allowedSigners;
+    applyArgs.manifestPrincipal = args.manifestPrincipal;
     applyArgs.stateDir = args.stateDir;
     applyArgs.activationMode = args.activationMode;
     applyArgs.systemProfile = args.systemProfile;

@@ -37,6 +37,8 @@
         cfg.targetName
         "--allowed-signers"
         allowedSigners
+        "--manifest-principal"
+        cfg.manifestPrincipal
         "--state-dir"
         cfg.stateDir
         "--event-log"

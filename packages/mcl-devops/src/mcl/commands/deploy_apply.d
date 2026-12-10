@@ -15,8 +15,9 @@ import argparse : AllowedValues, Command, Description, EnvFallback, NamedArgumen
     Placeholder;
 
 import mcl.utils.deploy_manifest : ManifestBuildRequest, buildManifest,
-    manifestDeploymentId, manifestDesiredSystemPath, manifestSequence, manifestSystem,
-    manifestTarget, verifyManifestSignature;
+    defaultManifestPrincipal, isLiteralManifestPrincipal, manifestDeploymentId,
+    manifestDesiredSystemPath, manifestSequence, manifestSystem, manifestTarget,
+    verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock, currentBootId,
     DeployTargetStateLock, DesiredManifestDecision, DurableManifestSnapshot,
     IncompleteSwitchMarker, incompleteSwitchMarkerPath, incompleteSwitchMatches,
@@ -125,6 +126,20 @@ mixin template LifecycleHookPolicyArgs()
     ulong incompleteSwitchBackoffSeconds = 300;
 }
 
+// The principal manifests must be signed as, shared by deploy-apply and the
+// deploy-agent wrapper. It comes from configuration only: the keyId a
+// manifest carries has to equal it.
+mixin template ManifestPrincipalArg()
+{
+    @(NamedArgument(["manifest-principal"])
+        .Placeholder("NAME")
+        .Description("Allowed-signers principal manifests must be signed as (default "
+            ~ defaultManifestPrincipal ~ "). A manifest whose signature keyId is any other value "
+            ~ "is rejected; the trusted key is looked up under this name only.")
+        .EnvFallback("MCL_DEPLOY_MANIFEST_PRINCIPAL"))
+    string manifestPrincipal = defaultManifestPrincipal;
+}
+
 enum deployApplyDeferredExitCode = 75;
 enum deployApplyManifestConflictExitCode = 76;
 // The desired generation could not be activated live, only from the next boot:
@@ -157,6 +172,8 @@ struct DeployApplyArgs
         .Placeholder("PATH")
         .Description("OpenSSH allowed signers file trusted for manifest verification"))
     string allowedSigners;
+
+    mixin ManifestPrincipalArg;
 
     @(NamedArgument(["state-dir"])
         .Placeholder("DIR")
@@ -701,6 +718,7 @@ void validateDurableManifest(
     string target,
     string trustedManifestPublicKey,
     string allowedSigners,
+    string manifestPrincipal = defaultManifestPrincipal,
 )
 {
     enforce(manifestTarget(manifest) == target,
@@ -708,7 +726,7 @@ void validateDurableManifest(
     manifestDeploymentId(manifest);
     manifestSequence(manifest);
     enforce(manifest.verifyManifestSignature(
-            trustedManifestPublicKey, allowedSigners),
+            trustedManifestPublicKey, allowedSigners, manifestPrincipal),
         "Durable latest-target state failed signature verification.");
 }
 
@@ -719,6 +737,9 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
     enforce(args.target != "", "--target is required.");
     enforce(args.trustedManifestPublicKey != "" || args.allowedSigners != "",
         "--trusted-manifest-public-key or --allowed-signers is required.");
+    enforce(isLiteralManifestPrincipal(args.manifestPrincipal),
+        "--manifest-principal must be one literal allowed-signers name "
+        ~ "(letters, digits, '.', '_', '-', '@', '+').");
     if (args.activationMode == DeploymentActivationMode.nixDarwin)
     {
         enforce(args.systemProfile != "", "--system-profile must not be empty for nix-darwin activation.");
@@ -745,7 +766,8 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
     auto manifest = manifestBytes.parseJSON;
     enforce(manifestTarget(manifest) == args.target,
         "Manifest target '" ~ manifestTarget(manifest) ~ "' does not match expected target '" ~ args.target ~ "'.");
-    enforce(manifest.verifyManifestSignature(args.trustedManifestPublicKey, args.allowedSigners),
+    enforce(manifest.verifyManifestSignature(
+            args.trustedManifestPublicKey, args.allowedSigners, args.manifestPrincipal),
         "Manifest signature verification failed.");
 
     auto stateLock = deps.stateLock;
@@ -768,6 +790,7 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
                 args.target,
                 args.trustedManifestPublicKey,
                 args.allowedSigners,
+                args.manifestPrincipal,
             ),
         );
         if (deps.afterDurableValidation !is null)
