@@ -230,9 +230,15 @@ jobs:
       # so the action above only reported its version against the pin.
       - name: Run the pinned-Nix contract tests
         shell: bash
+        # The HARNESSES (not pinned-nix.sh or read-locked-nix-pin.sh) use
+        # grep/sed/cmp, which a persistent self-hosted runner's PATH need not
+        # have (gpu-server-002 has no diffutils: `cmp: command not found`,
+        # run 48435845922; see the netrc step below for grep/sed). Only those
+        # come from nixpkgs, and the scripts under test use none of them:
+        # bash, curl and the hashing tool stay this runner's own.
         run: |
-          bash .github/setup-nix/tests/pinned-nix-test.sh
-          bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
+          nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/pinned-nix-test.sh
+          nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
 
       # The credential path that makes a `type = "git"` private flake input
       # fetchable. `access-tokens` does not cover it — Nix shells out to git,
