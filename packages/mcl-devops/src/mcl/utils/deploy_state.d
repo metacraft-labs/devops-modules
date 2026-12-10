@@ -668,6 +668,63 @@ string safePathComponent(string value)
 
 string safeTargetName(string target) => safePathComponent(target);
 
+// The state directory of deploy-apply and deploy-agent, and the separate one
+// a dry run records into when no --state-dir is given.
+enum defaultDeployStateDir = "/var/lib/mcl/deployments";
+enum defaultDryRunDeployStateDir = "/var/lib/mcl/deployments-dry-run";
+
+struct DeployStateDirDefaults
+{
+    string production = defaultDeployStateDir;
+    string dryRun = defaultDryRunDeployStateDir;
+}
+
+// The state directory a deploy-apply or deploy-agent run reads and writes:
+// `stateDir` when given, otherwise the production default, or the dry-run
+// default for a dry run.
+//
+// A dry run records the manifest, the agent status and a convergence marker
+// as a real run does, so it is refused the production directory, under any
+// name, and the paths written below it. The agent there would take the
+// records as its own durable state: one its trust roots cannot verify stops
+// it (invalid_durable_state), and a verified one marks a deployment converged
+// that was never switched.
+string resolveDeployStateDir(
+    string stateDir,
+    bool dryRun,
+    DeployStateDirDefaults defaults = DeployStateDirDefaults.init,
+)
+{
+    if (stateDir == "")
+        return dryRun ? defaults.dryRun : defaults.production;
+    enforce(!dryRun || !isWithinStateDir(stateDir, defaults.production),
+        "--dry-run does not record into the production deployment state directory "
+        ~ defaults.production ~ ": leave --state-dir unset to use " ~ defaults.dryRun
+        ~ ", or pass a separate directory.");
+    return stateDir;
+}
+
+// Whether `path`, as written, names `stateDir` or a path below it, or is the
+// existing `stateDir` directory under another name (a symlink or a bind mount).
+private bool isWithinStateDir(string path, string stateDir)
+{
+    import std.path : absolutePath, buildNormalizedPath;
+
+    string normalized(string value) => normalizeStatePathForDescriptorWalk(
+        buildNormalizedPath(absolutePath(value)));
+
+    auto candidate = normalized(path);
+    auto directory = normalized(stateDir);
+    if (candidate == directory || candidate.startsWith(directory ~ "/"))
+        return true;
+
+    stat_t candidateStat, directoryStat;
+    return stat(path.toStringz, &candidateStat) == 0
+        && stat(stateDir.toStringz, &directoryStat) == 0
+        && candidateStat.st_dev == directoryStat.st_dev
+        && candidateStat.st_ino == directoryStat.st_ino;
+}
+
 void ensureDeployStateDirs(string stateDir)
 {
     foreach (name; [
@@ -1777,4 +1834,49 @@ unittest
     assert(manifestSequence(loadLatestManifest(stateDir, "app-1").get) == 13);
     assert(manifestDeploymentId(loadLatestManifest(stateDir, "app-1").get)
         == "stable-deployment-id");
+}
+
+@("test_dry_run_state_dir_is_never_the_production_state_dir")
+unittest
+{
+    import std.exception : assertThrown;
+    import std.file : mkdir, rmdirRecurse, symlink;
+
+    // Unset: the production directory, or the separate dry-run directory.
+    assert(resolveDeployStateDir("", false) == defaultDeployStateDir);
+    assert(resolveDeployStateDir("", true) == defaultDryRunDeployStateDir);
+    assert(defaultDryRunDeployStateDir != defaultDeployStateDir);
+    assert(!defaultDryRunDeployStateDir.startsWith(defaultDeployStateDir ~ "/"));
+
+    // A given directory is used as it is, except the production one (or a
+    // path below it) for a dry run.
+    assert(resolveDeployStateDir("/srv/deployments", false) == "/srv/deployments");
+    assert(resolveDeployStateDir(defaultDeployStateDir, false) == defaultDeployStateDir);
+    assert(resolveDeployStateDir("/tmp/scratch/state", true) == "/tmp/scratch/state");
+    assert(resolveDeployStateDir(defaultDryRunDeployStateDir, true) == defaultDryRunDeployStateDir);
+    foreach (production; [
+        defaultDeployStateDir,
+        defaultDeployStateDir ~ "/",
+        "/var/lib/mcl//deployments",
+        "/var/lib/mcl/./deployments",
+        "/var/lib/mcl/other/../deployments",
+        defaultDeployStateDir ~ "/scratch",
+    ])
+        assertThrown!Exception(resolveDeployStateDir(production, true), production);
+
+    // Nor through another name for the existing production directory.
+    auto base = uniqueDeployStateTestPath("dry-run-state-dir-alias");
+    auto production = base ~ ".production";
+    auto aliasPath = base ~ ".alias";
+    scope(exit)
+    {
+        if (aliasPath.exists) aliasPath.remove;
+        if (production.exists) production.rmdirRecurse;
+    }
+    production.mkdir;
+    production.symlink(aliasPath);
+    auto defaults = DeployStateDirDefaults(production: production, dryRun: base ~ ".dry-run");
+    assert(resolveDeployStateDir("", true, defaults) == base ~ ".dry-run");
+    assert(resolveDeployStateDir(aliasPath, false, defaults) == aliasPath);
+    assertThrown!Exception(resolveDeployStateDir(aliasPath, true, defaults));
 }

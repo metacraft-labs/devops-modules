@@ -19,11 +19,13 @@ import mcl.utils.deploy_manifest : ManifestBuildRequest, buildManifest,
     manifestDesiredSystemPath, manifestSequence, manifestSystem, manifestTarget,
     verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock, currentBootId,
+    defaultDeployStateDir, defaultDryRunDeployStateDir, DeployStateDirDefaults,
     DeployTargetStateLock, DesiredManifestDecision, DurableManifestSnapshot,
     IncompleteSwitchMarker, incompleteSwitchMarkerPath, incompleteSwitchMatches,
     incompleteSwitchRetryDelaySeconds, loadDurableManifestSnapshot,
     loadIncompleteSwitchMarker, markDeploymentState, recordDesiredManifestBound,
-    removeIncompleteSwitchMarker, safeTargetName, writeIncompleteSwitchMarker;
+    removeIncompleteSwitchMarker, resolveDeployStateDir, safeTargetName,
+    writeIncompleteSwitchMarker;
 import mcl.utils.deployment_events : ClosureSummary, DeploymentEventContext,
     appendDeploymentEvent, deploymentEventJson, deploymentEventLogPathFromEnv,
     queryClosureSummary, stderrSummary;
@@ -140,6 +142,10 @@ mixin template ManifestPrincipalArg()
     string manifestPrincipal = defaultManifestPrincipal;
 }
 
+enum stateDirDescription = "Durable target-local deployment state directory (default "
+    ~ defaultDeployStateDir ~ "; with --dry-run, " ~ defaultDryRunDeployStateDir
+    ~ "). A --dry-run never records into " ~ defaultDeployStateDir ~ " or below it.";
+
 enum deployApplyDeferredExitCode = 75;
 enum deployApplyManifestConflictExitCode = 76;
 // The desired generation could not be activated live, only from the next boot:
@@ -177,8 +183,8 @@ struct DeployApplyArgs
 
     @(NamedArgument(["state-dir"])
         .Placeholder("DIR")
-        .Description("Durable target-local deployment state directory"))
-    string stateDir = "/var/lib/mcl/deployments";
+        .Description(stateDirDescription))
+    string stateDir;
 
     @(NamedArgument(["activation-mode"])
         .Placeholder("nixos|nix-darwin")
@@ -290,6 +296,8 @@ struct DeployApplyDependencies
     // Test seams; null uses the wall clock and the kernel boot id.
     long delegate() now;
     string delegate() bootId;
+    // Test seam for the default production and dry-run state directories.
+    DeployStateDirDefaults stateDirDefaults;
 }
 
 export int deploy_apply(DeployApplyArgs args)
@@ -740,6 +748,7 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
     enforce(isLiteralManifestPrincipal(args.manifestPrincipal),
         "--manifest-principal must be one literal allowed-signers name "
         ~ "(letters, digits, '.', '_', '-', '@', '+').");
+    args.stateDir = resolveDeployStateDir(args.stateDir, args.dryRun, deps.stateDirDefaults);
     if (args.activationMode == DeploymentActivationMode.nixDarwin)
     {
         enforce(args.systemProfile != "", "--system-profile must not be empty for nix-darwin activation.");
@@ -2643,5 +2652,81 @@ unittest
             ]));
             assert(!commands.canFind([previous ~ "/activate"]));
         }
+    }
+}
+
+@("test_deploy_apply_dry_run_records_outside_the_production_state_dir")
+unittest
+{
+    import std.exception : assertThrown;
+    import std.file : rmdirRecurse;
+    import std.json : JSONOptions;
+    import mcl.utils.deploy_manifest : ManifestSigningRequest, signManifest;
+    import mcl.utils.deploy_state : manifestStatePath, targetLatestPath;
+
+    auto base = uniqueDeployStateTestPath("deploy-apply-dry-run-state-dir");
+    auto keyPath = base ~ ".ed25519";
+    auto manifestPath = base ~ ".manifest.json";
+    auto eventLog = base ~ ".events.jsonl";
+    auto productionState = base ~ ".production";
+    auto dryRunState = base ~ ".dry-run";
+    scope(exit)
+    {
+        foreach (path; [keyPath, keyPath ~ ".pub", manifestPath, eventLog])
+            if (path.exists) path.remove;
+        foreach (dir; [productionState, dryRunState])
+            if (dir.exists) dir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto manifestBytes = signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-1",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: "/nix/store/11111111111111111111111111111111-system",
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes);
+    manifestPath.write(manifestBytes);
+
+    uint mutations;
+    ProcessResult fatalRun(string[] command)
+    {
+        mutations++;
+        return ProcessResult(99, "", "unexpected mutating command");
+    }
+    ProcessResult noMetadata(string[] command)
+    {
+        return ProcessResult(1, "", "closure metadata unavailable");
+    }
+    auto deps = DeployApplyDependencies(
+        runProcess: &fatalRun,
+        queryProcess: &noMetadata,
+        stateDirDefaults: DeployStateDirDefaults(production: productionState, dryRun: dryRunState),
+    );
+
+    DeployApplyArgs args;
+    args.manifest = manifestPath;
+    args.target = "target";
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.eventLog = eventLog;
+    args.dryRun = true;
+
+    // Without --state-dir a dry run records into the dry-run directory.
+    assert(deployApplyImpl(args, deps) == 0);
+    assert(targetLatestPath(dryRunState, "target").readText == manifestBytes);
+    assert(manifestStatePath(dryRunState, "converged", "deploy-1").exists);
+    assert(!productionState.exists);
+    assert(mutations == 0);
+
+    // Never into the production directory, however it is spelled.
+    foreach (stateDir; [productionState, productionState ~ "/", productionState ~ "/dry-run"])
+    {
+        args.stateDir = stateDir;
+        assertThrown!Exception(deployApplyImpl(args, deps), stateDir);
+        assert(!productionState.exists, stateDir);
     }
 }

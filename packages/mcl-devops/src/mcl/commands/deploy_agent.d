@@ -19,14 +19,14 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
     ManifestPrincipalArg, currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
-    validateDurableManifest;
+    stateDirDescription, validateDurableManifest;
 import mcl.utils.deploy_manifest : defaultManifestPrincipal, isLiteralManifestPrincipal,
     manifestDeploymentId, manifestDesiredSystemPath, manifestSequence, manifestSystem,
     manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
-    DurableManifestSnapshot, enforceDurableManifestSnapshotCurrent,
+    DeployStateDirDefaults, DurableManifestSnapshot, enforceDurableManifestSnapshotCurrent,
     ensureDeployStateDirs, loadDurableManifestSnapshot, loadIncompleteSwitchMarker,
-    manifestStatePath, safeTargetName;
+    manifestStatePath, resolveDeployStateDir, safeTargetName;
 import mcl.utils.deployment_events : deploymentEventLogPathFromEnv, utcTimestamp;
 import mcl.utils.process : ProcessResult, ProcessRunner, runProcessCapture;
 
@@ -69,8 +69,8 @@ struct DeployAgentArgs
 
     @(NamedArgument(["state-dir"])
         .Placeholder("DIR")
-        .Description("Durable target-local deployment state directory"))
-    string stateDir = "/var/lib/mcl/deployments";
+        .Description(stateDirDescription))
+    string stateDir;
 
     @(NamedArgument(["activation-mode"])
         .Placeholder("nixos|nix-darwin")
@@ -166,6 +166,8 @@ struct DeployAgentDependencies
     // kernel boot id.
     long delegate() now;
     string delegate() bootId;
+    // Test seam for the default production and dry-run state directories.
+    DeployStateDirDefaults stateDirDefaults;
 }
 
 struct AgentCandidate
@@ -398,6 +400,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     enforce(args.maxAttempts > 0, "--max-attempts must be greater than zero.");
     enforce(args.manifests.length > 0 || args.manifestDirs.length > 0,
         "At least one --manifest or --manifest-dir source is required.");
+    args.stateDir = resolveDeployStateDir(args.stateDir, args.dryRun, deps.stateDirDefaults);
 
     // This internal lock is the correctness boundary for every agent entry
     // point, including direct CLI invocation without a service-wrapper flock.
@@ -640,6 +643,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
         now: deps.now,
         bootId: deps.bootId,
+        stateDirDefaults: deps.stateDirDefaults,
     ));
 
     if (result == deployApplyDeferredExitCode && incompleteSwitchBackoff)
@@ -2566,4 +2570,132 @@ unittest
     assert(markerPath.exists);
     auto switchEvent = g.events.filter!(e => e["phase"].str == "switch").array[$ - 1];
     assert(switchEvent["command"]["exitCode"].integer == 3);
+}
+
+@("test_deploy_agent_dry_run_leaves_the_production_state_untouched")
+unittest
+{
+    import std.array : split;
+    import std.exception : assertThrown;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+    import mcl.utils.deploy_state : markDeploymentState, recordDesiredManifest,
+        targetLatestPath;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-dry-run-production-state");
+    auto ciKey = base ~ ".ci.ed25519";
+    auto otherKey = base ~ ".other.ed25519";
+    auto allowedSigners = base ~ ".allowed-signers";
+    auto productionState = base ~ ".production";
+    auto dryRunState = base ~ ".dry-run";
+    auto inbox = base ~ ".inbox";
+    auto eventLog = base ~ ".events.jsonl";
+    scope(exit)
+    {
+        foreach (path; [ciKey, ciKey ~ ".pub", otherKey, otherKey ~ ".pub", allowedSigners,
+                eventLog])
+            if (path.exists) path.remove;
+        foreach (dir; [productionState, dryRunState, inbox])
+            if (dir.exists) dir.rmdirRecurse;
+    }
+
+    string generateKey(string keyPath)
+    {
+        auto keygen = runProcessCapture([
+            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+        ]);
+        assert(keygen.succeeded, keygen.stderr);
+        return (keyPath ~ ".pub").readText.strip;
+    }
+    auto ciPublicKey = generateKey(ciKey);
+    auto otherKeyMaterial = generateKey(otherKey).split(" ")[0 .. 2].join(" ");
+    allowedSigners.write("mcl-deployment " ~ ciPublicKey ~ "\n");
+
+    JSONValue manifestFor(string id, ulong sequence, string storeHash, string keyPath,
+        string keyId)
+    {
+        return signManifest(buildManifest(ManifestBuildRequest(
+            deploymentId: id,
+            target: "target",
+            gitRevision: "0123456789abcdef0123456789abcdef01234567",
+            sequence: sequence,
+            desiredSystemPath: "/nix/store/" ~ storeHash ~ "-system",
+        )), ManifestSigningRequest(keyPath: keyPath, keyId: keyId));
+    }
+
+    // The production agent's own state: its latest deployment, converged.
+    auto deployed = manifestFor("deploy-11", 11, "11111111111111111111111111111111", ciKey,
+        "mcl-deployment");
+    assert(recordDesiredManifest(productionState, deployed));
+    markDeploymentState(productionState, deployed, "succeeded");
+
+    string[string] snapshot(string dir)
+    {
+        string[string] files;
+        foreach (entry; dirEntries(dir, SpanMode.depth))
+            files[entry.name] = entry.isFile ? entry.name.readText : "<dir>";
+        return files;
+    }
+    auto productionBefore = snapshot(productionState);
+
+    uint mutations;
+    ProcessResult fatalRun(string[] command)
+    {
+        mutations++;
+        return ProcessResult(99, "", "unexpected mutating command");
+    }
+    ProcessResult noMetadata(string[] command)
+    {
+        return ProcessResult(1, "", "closure metadata unavailable");
+    }
+    auto deps = DeployAgentDependencies(
+        runProcess: &fatalRun,
+        queryProcess: &noMetadata,
+        stateDirDefaults: DeployStateDirDefaults(production: productionState, dryRun: dryRunState),
+    );
+
+    // A verify-only run as an operator types it: a trusted key on the command
+    // line and no --state-dir.
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifestDirs = [inbox];
+    args.trustedManifestPublicKey = ciPublicKey;
+    args.eventLog = eventLog;
+    args.dryRun = true;
+
+    // Signed by another key, with a keyId naming that key.
+    inbox.mkdir;
+    inbox.buildPath("forged.json").write(manifestFor("deploy-12", 12,
+        "22222222222222222222222222222222", otherKey, "* " ~ otherKeyMaterial)
+        .toString(JSONOptions.doNotEscapeSlashes));
+    assert(deployAgentImpl(args, deps) == 1);
+    assert(agentStatusPath(dryRunState, "target").readText.parseJSON["errorCode"].str
+        == "invalid_signature");
+    assert(snapshot(productionState) == productionBefore);
+
+    // A newer authentic manifest is recorded and marked converged in the
+    // dry-run directory only.
+    inbox.buildPath("forged.json").remove;
+    auto newer = manifestFor("deploy-13", 13, "33333333333333333333333333333333", ciKey,
+        "mcl-deployment");
+    auto newerBytes = newer.toString(JSONOptions.doNotEscapeSlashes);
+    inbox.buildPath("newer.json").write(newerBytes);
+    assert(deployAgentImpl(args, deps) == 0);
+    assert(targetLatestPath(dryRunState, "target").readText == newerBytes);
+    assert(isConverged(dryRunState, newer));
+    assert(snapshot(productionState) == productionBefore);
+    assert(mutations == 0);
+
+    // A dry run pointed at the production directory is refused.
+    args.stateDir = productionState;
+    assertThrown!Exception(deployAgentImpl(args, deps));
+    assert(snapshot(productionState) == productionBefore);
+
+    // The production agent still trusts its own state, and nothing told it
+    // that the newer deployment converged.
+    auto durable = loadDurableManifestSnapshot(productionState, "target",
+        (JSONValue current) => validateDurableManifest(current, "target", "", allowedSigners));
+    assert(durable.present);
+    assert(manifestSequence(durable.manifest) == 11);
+    assert(!isConverged(productionState, newer));
 }

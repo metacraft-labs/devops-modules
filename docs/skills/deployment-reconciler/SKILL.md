@@ -12,6 +12,15 @@ description: Use when inspecting or repairing desired-state reconciliation, late
   direct SSH.
 - Do not edit desired-state JSON by hand unless a human explicitly approves the
   exact file and replacement state.
+- Check a pull-agent dry run against the target's own trust roots: the allowed
+  signers file and manifest principal that
+  `systemctl cat mcl-deploy-agent.service` shows (`mcl-deployment` unless the
+  unit passes `--manifest-principal`). A key or principal named inside a
+  manifest is never a trust root.
+- Give a dry run its own state directory. `deploy-agent --dry-run` records the
+  manifest, agent status and convergence as a real run does, so it refuses
+  `/var/lib/mcl/deployments` and defaults to `/var/lib/mcl/deployments-dry-run`;
+  a scratch `--state-dir` leaves nothing behind.
 
 ## Commands
 
@@ -21,7 +30,8 @@ mcl-devops deploy-reconcile --state-dir "$STATE_DIR" --target "$TARGET" \
   --target-host "$TARGET=$SSH_HOST" --ssh-user deploy \
   --identity-file "$MCL_DEPLOY_SSH_IDENTITY" --ssh-option BatchMode=yes
 mcl-devops deploy-agent --target "$TARGET" --manifest-dir "$MANIFEST_DIR" \
-  --trusted-manifest-public-key "$MCL_DEPLOY_MANIFEST_PUBLIC_KEY" --dry-run
+  --allowed-signers "$ALLOWED_SIGNERS" --manifest-principal mcl-deployment \
+  --state-dir "$(mktemp -d)/state" --dry-run
 systemctl status mcl-deployment-reconciler.service mcl-deployment-reconciler.timer
 systemctl status mcl-deploy-agent.service mcl-deploy-agent.timer
 journalctl -u mcl-deployment-reconciler.service -u mcl-deploy-agent.service -b --no-pager -n 200
