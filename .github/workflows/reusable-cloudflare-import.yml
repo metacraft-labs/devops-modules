@@ -7,6 +7,12 @@ name: 'Cloudflare Import (reusable)'
 # <config>` target that renders terraform/<config>/default.nix into
 # .result/terraform/<config>/config.tf.json, plus a committed
 # terraform/<config>/import-ids.json and .terraform.lock.hcl.
+#
+# CREDENTIALS. A pull_request run executes the PR's own flake, dev shell and
+# provider configuration, so it gets the offline job only: no age identity, no
+# provider token, no OIDC token. The import plan and apply run on a manual
+# dispatch only, inside the `environment_name` GitHub Environment, whose secret
+# AGENIX_CI_PRIVATE_KEY decrypts the provider token.
 
 on:
   workflow_call:
@@ -25,13 +31,21 @@ on:
         required: false
         default: 'CLOUDFLARE_API_TOKEN'
       agenix_plan_secret_path:
-        description: 'Repo-relative agenix plan (read) token'
+        description: >-
+          Repo-relative agenix plan (read) token. Only the dispatched plan job
+          reads it, and it fails when this is empty. Optional so that a
+          pull-request caller passes no credential-related input at all.
         type: string
-        required: true
+        required: false
+        default: ''
       agenix_apply_secret_path:
-        description: 'Repo-relative agenix apply (write) token'
+        description: >-
+          Repo-relative agenix apply (write) token. Only the dispatched apply
+          job reads it, and it fails when this is empty. Optional so that a
+          pull-request caller passes no credential-related input at all.
         type: string
-        required: true
+        required: false
+        default: ''
       nixos_modules_ref:
         description: 'nixos-modules ref providing the shared import tooling'
         type: string
@@ -61,29 +75,58 @@ on:
         type: string
         required: false
         default: ''
+      environment_name:
+        description: >-
+          GitHub Environment the plan and apply jobs run in: the credential
+          boundary for AGENIX_CI_PRIVATE_KEY. Store that key as a secret of
+          this environment, not of the repository (a pull_request run from a
+          branch of the repository receives every repository secret its
+          workflow names), and restrict the environment to the deploying
+          branch with a deployment-branch policy. Both jobs then get the
+          environment's OIDC subject, so the AWS_TERRAFORM_DRIFT_ROLE_ARN
+          (plan) and AWS_TERRAFORM_APPLY_ROLE_ARN (apply) roles must trust it.
+          Pull-request runs never enter it.
+        type: string
+        required: false
+        default: 'production'
     secrets:
       ATTIC_PULL_TOKEN:
         description: 'Read-only Attic token so the private substituter in vars.SUBSTITUTERS authenticates. Read access is all this workflow uses.'
         required: false
       ATTIC_TOKEN:
-        description: 'Fallback Attic token when ATTIC_PULL_TOKEN is not provided (read access only).'
+        description: >-
+          Not read by any job: every cache read takes ATTIC_PULL_TOKEN, and
+          nothing here pushes. ATTIC_TOKEN is a push token. It stays declared
+          only so that a caller which still passes it does not fail
+          validation; stop passing it.
         required: false
       AGENIX_CI_PRIVATE_KEY:
-        required: true
+        description: >-
+          SSH private key for agenix decryption. Only the dispatched plan and
+          apply jobs read it, inside `environment_name`. Store it as that
+          environment's secret: a caller job cannot read an environment's
+          secrets to pass them on, so the jobs read it there themselves,
+          under this name. No pull-request run is given it.
+        required: false
       NIX_GITHUB_TOKEN:
         required: false
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
-  id-token: write
+# No workflow-level `permissions:`. The offline job, the only one a pull
+# request runs, drops to `contents: read`. Plan and apply take the caller
+# job's grant (see the plan job). Nothing comments on a pull request.
 
 jobs:
   # ---------------------------------------------------------------------------
   # Offline: render, generate import blocks, validate. No credentials.
+  # The only job a pull request runs.
   # ---------------------------------------------------------------------------
   offline:
+    # No OIDC token. On a pull request this job runs the PR's own flake and
+    # dev shell, and an `id-token: write` grant would let that code mint a
+    # token for any cloud role that trusts pull requests (the Terraform plan
+    # role does). It names no stored credential either, so none reaches it.
+    permissions:
+      contents: read
     runs-on: ${{ fromJSON(inputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,10 +143,31 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          # The pull token only: ATTIC_TOKEN is a push token, and this job
+          # runs the PR's own code on a pull request.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+
+      # The plan and apply jobs never run on a pull request (see the plan
+      # job's `if`). Say so where the reviewer looks, so a missing plan
+      # comment is not read as "no changes". After merge, the plan runs on a
+      # manual dispatch from the branch the environment admits, in the
+      # environment that holds the age identity.
+      - name: Pull-request import plan notice
+        if: startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group'
+        env:
+          ROOT_CONFIG: ${{ inputs.root_config }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          DISPATCH_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
+        run: |
+          {
+            echo "### No Cloudflare import plan for \`$ROOT_CONFIG\` on this pull request"
+            echo
+            echo "A pull-request run executes the PR's own flake and provider configuration, so no credential is handed to it. The offline validation in this job is this PR's gate. After merge, run this workflow by workflow_dispatch from \`$DISPATCH_BRANCH\`, mode \`plan\` and then \`apply\`; both run in the \`$ENVIRONMENT_NAME\` environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=No import plan on pull requests::$ROOT_CONFIG: after merge, dispatch this workflow from $DISPATCH_BRANCH with mode plan, then apply (environment $ENVIRONMENT_NAME)."
 
       - name: Render and generate import blocks
         env:
@@ -135,15 +199,29 @@ jobs:
           nix develop --accept-flake-config --command tofu validate
 
   # ---------------------------------------------------------------------------
-  # Plan: speculative import-only plan (same-repo PR or dispatch mode=plan).
+  # Plan: speculative import-only plan (dispatch mode=plan only; never on a
+  # pull request). Runs in `environment_name`, which holds the age identity.
   # ---------------------------------------------------------------------------
   plan:
     needs: offline
-    if: >-
-      (github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository)
-      || (github.event_name == 'workflow_dispatch' && inputs.mode == 'plan')
+    # Never on a pull request or a merge group. The plan decrypts the provider
+    # token with the CI age identity, then runs the caller's flake, dev shell
+    # and provider configuration with it. On a pull request those are the
+    # PR's own, so its author could read both, or point the provider at
+    # another host during refresh. Pull requests get the offline job and a
+    # notice (see "Pull-request import plan notice"); the plan runs on a
+    # manual dispatch, from the branch `environment_name` admits.
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'plan'
     runs-on: ${{ fromJSON(inputs.runner) }}
+    # The age identity is a secret of this environment: a job reads an
+    # environment's secrets only when it runs in it, and the environment's
+    # deployment-branch policy keeps every other branch out.
+    environment: ${{ inputs.environment_name }}
+    # No `permissions:` here: the job takes the caller job's grant, which on
+    # dispatch must include `id-token: write` for the AWS role. GitHub checks
+    # a called job's request against that grant when it loads the workflow,
+    # whether or not the job then runs, so requesting id-token here would
+    # fail every run of a pull-request caller job that grants none.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,6 +230,17 @@ jobs:
           ref: ${{ inputs.nixos_modules_ref }}
           path: .ci/nixos-modules
 
+      # This workflow's own source, at the commit GitHub resolved the
+      # caller's `uses:` to. Its flake.lock pins the `age` the decrypt step
+      # runs. The import tooling above follows `nixos_modules_ref` instead.
+      - name: Checkout called workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .mcl/reusable-cloudflare-import
+          persist-credentials: false
+
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
@@ -159,38 +248,66 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          # The pull token only: ATTIC_TOKEN is a push token, and nothing
+          # here pushes.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - name: Validate plan role configuration
+      # Refuse a request that cannot work before the identity is touched. The
+      # agenix path is optional only so that a pull-request caller passes no
+      # credential-related input; a dispatched plan needs it.
+      # A dispatched plan reads state with the read-only drift role. The plan
+      # role trusts only pull-request OIDC subjects, and this job never runs
+      # on one. Inside `environment_name` the job's subject is the
+      # environment's, which the drift role also trusts
+      # (terraform/aws/tf-bootstrap.nix).
+      - name: Validate plan request
         env:
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          AGENIX_SECRET_PATH: ${{ inputs.agenix_plan_secret_path }}
           AWS_DRIFT_ROLE_ARN: ${{ vars.AWS_TERRAFORM_DRIFT_ROLE_ARN }}
-          AWS_PLAN_ROLE_ARN: ${{ vars.AWS_TERRAFORM_PLAN_ROLE_ARN }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            [ -n "$AWS_DRIFT_ROLE_ARN" ] || { echo "::error::AWS_TERRAFORM_DRIFT_ROLE_ARN is not configured."; exit 1; }
-          else
-            [ -n "$AWS_PLAN_ROLE_ARN" ] || { echo "::error::AWS_TERRAFORM_PLAN_ROLE_ARN is not configured."; exit 1; }
-          fi
+          [ -n "$AGENIX_SECRET_PATH" ] || { echo "::error::agenix_plan_secret_path is empty; the dispatched plan needs it."; exit 1; }
+          [ -n "$AWS_DRIFT_ROLE_ARN" ] || { echo "::error::AWS_TERRAFORM_DRIFT_ROLE_ARN is not configured."; exit 1; }
 
+      # `age` comes from the CALLED workflow's own flake.lock: the
+      # job.workflow_sha checkout above, verified here right before it runs.
+      # Never from the caller's `nix develop`: that shell is whatever the
+      # caller's flake says, and it would run with the CI identity on disk.
+      # The identity is deleted as soon as the token is out, so it is gone
+      # before the plan step runs the caller's dev shell.
       - name: Decrypt Cloudflare plan token
         id: token
         env:
           AGENIX_SECRET_PATH: ${{ inputs.agenix_plan_secret_path }}
+          AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
         run: |
           set -euo pipefail
-          install -m 600 /dev/null "$RUNNER_TEMP/ci-key"
-          printf '%s\n' "${{ secrets.AGENIX_CI_PRIVATE_KEY }}" > "$RUNNER_TEMP/ci-key"
-          [ -s "$RUNNER_TEMP/ci-key" ] || { echo "::error::AGENIX_CI_PRIVATE_KEY is empty."; exit 1; }
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || [ ! -d "$WORKFLOW_SOURCE/.git" ] \
+            || [ "$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')" != "$EXPECTED_WORKFLOW_SHA" ] \
+            || [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow source is not the clean $EXPECTED_WORKFLOW_SHA checkout; refusing to decrypt."
+            exit 1
+          fi
+          if [ -z "$AGENIX_CI_PRIVATE_KEY" ]; then
+            echo "::error::AGENIX_CI_PRIVATE_KEY is empty: store it as a secret of the '$ENVIRONMENT_NAME' environment."
+            exit 1
+          fi
+          key_file="$RUNNER_TEMP/ci-key"
+          trap 'rm -f "$key_file"' EXIT
+          install -m 600 /dev/null "$key_file"
+          printf '%s\n' "$AGENIX_CI_PRIVATE_KEY" > "$key_file"
+          unset AGENIX_CI_PRIVATE_KEY
           token_file="$RUNNER_TEMP/cloudflare-token"
           install -m 600 /dev/null "$token_file"
-          nix develop --accept-flake-config --command bash -euo pipefail -c \
-            "age -d -i \"\$1\" \"\$2\" > \"\$3\"" \
-            bash "$RUNNER_TEMP/ci-key" "$AGENIX_SECRET_PATH" "$token_file" >/dev/null
+          nix shell --inputs-from "$WORKFLOW_SOURCE" nixpkgs#age --command \
+            age -d -i "$key_file" -o "$token_file" "$AGENIX_SECRET_PATH" >/dev/null
           [ -s "$token_file" ] || { echo "::error::Decrypted Cloudflare token is empty."; exit 1; }
           echo "token_path=$token_file" >> "$GITHUB_OUTPUT"
 
@@ -198,7 +315,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           aws-region: ${{ inputs.aws_region }}
-          role-to-assume: ${{ github.event_name == 'workflow_dispatch' && vars.AWS_TERRAFORM_DRIFT_ROLE_ARN || vars.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_TERRAFORM_DRIFT_ROLE_ARN }}
           role-session-name: cloudflare-import-plan-${{ github.run_id }}
           role-duration-seconds: 3600
 
@@ -212,10 +329,13 @@ jobs:
           IMPORT_SCOPE: ${{ inputs.scope }}
         run: .ci/nixos-modules/terraform/cloudflare/cloudflare-import-ci plan
 
-      - name: Post plan comment
-        if: github.event_name == 'pull_request' && steps.plan.outputs.text_plan_path != ''
+      # The plan no longer runs on a pull request, so there is no PR to
+      # comment on: the summary that used to be the PR comment goes to this
+      # run's page, where the dispatcher reviews it before dispatching apply.
+      - name: Plan summary
+        if: steps.plan.outputs.text_plan_path != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          ROOT_CONFIG: ${{ inputs.root_config }}
           PLAN_CHANGED: ${{ steps.plan.outputs.changes }}
           PLAN_TEXT_PATH: ${{ steps.plan.outputs.text_plan_path }}
           PLAN_DIFFS_PATH: ${{ steps.plan.outputs.diffs_path }}
@@ -227,8 +347,6 @@ jobs:
           IMPORT_SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          marker="<!-- cloudflare-import-plan:${{ inputs.root_config }}:${IMPORT_SCOPE} -->"
-          comments_api="repos/${GITHUB_REPOSITORY}/issues/${{ github.event.pull_request.number }}/comments"
           diffs="$GITHUB_WORKSPACE/$PLAN_DIFFS_PATH"
           [ -s "$diffs" ] || { diffs="$(mktemp)"; echo "_(no differences summary produced)_" > "$diffs"; }
           plan_text="$GITHUB_WORKSPACE/$PLAN_TEXT_PATH"
@@ -241,10 +359,8 @@ jobs:
             cp "$plan_text" "$display_plan"
           fi
           if [ "$PLAN_CHANGED" = "true" ]; then result="Changes detected"; else result="No changes"; fi
-          comment_body="$(mktemp)"
           {
-            echo "$marker"
-            echo "### Cloudflare Import Plan — \`${{ inputs.root_config }}\`"
+            echo "### Cloudflare Import Plan — \`${ROOT_CONFIG}\`"
             echo
             echo "Speculative import-block plan (does not write state). Scope \`${IMPORT_SCOPE}\` · Result: ${result}"
             echo
@@ -261,22 +377,17 @@ jobs:
             echo '```'
             echo
             echo "</details>"
-          } >"$comment_body"
-          existing_comment_id="$(gh api "$comments_api" --paginate --jq ".[] | select(.body | contains(\"$marker\")) | .id" | tail -n 1)"
-          body="$(cat "$comment_body")"
-          if [ -n "$existing_comment_id" ]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_comment_id}" -f body="$body" >/dev/null
-          else
-            gh api -X POST "$comments_api" -f body="$body" >/dev/null
-          fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
+      # Updates are not refused here: they show in the plan summary, and
+      # apply refuses them (cloudflare-import-ci apply permits imports only).
+      # The `sensitive-change` label check that let a pull request's plan
+      # carry updates went with the pull-request plan.
       - name: Safety gate
         env:
           TO_ADD: ${{ steps.plan.outputs.to_add }}
-          TO_CHANGE: ${{ steps.plan.outputs.to_change }}
           TO_DESTROY: ${{ steps.plan.outputs.to_destroy }}
           TO_REPLACE: ${{ steps.plan.outputs.to_replace }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # A Cloudflare adoption has no allowed non-import creates (unlike the
@@ -289,25 +400,23 @@ jobs:
             echo "::error::Import plan contains destroy/replace actions. Refine the reviewed data model before applying."
             exit 1
           fi
-          if [ "${TO_CHANGE:-0}" -gt 0 ] && [ "${{ github.event_name }}" = "pull_request" ]; then
-            if ! gh pr view "${{ github.event.pull_request.number }}" --json labels -q '.labels[].name' | grep -q 'sensitive-change'; then
-              echo "::error::Import plan contains updates. Add the 'sensitive-change' label after reviewing the diff."
-              exit 1
-            fi
-          fi
 
       - name: Cleanup token
         if: always()
         run: rm -f "$RUNNER_TEMP/ci-key" "$RUNNER_TEMP/cloudflare-token"
 
   # ---------------------------------------------------------------------------
-  # Apply: import-only apply (dispatch mode=apply, production environment).
+  # Apply: import-only apply (dispatch mode=apply only; never on a pull
+  # request). Runs in `environment_name`, which holds the age identity.
   # ---------------------------------------------------------------------------
   apply:
     needs: offline
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'apply'
     runs-on: ${{ fromJSON(inputs.runner) }}
-    environment: production
+    # The same credential boundary as plan. The default, `production`, is
+    # the environment this job always used.
+    environment: ${{ inputs.environment_name }}
+    # The caller job's grant, as for plan: it must include `id-token: write`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -316,6 +425,15 @@ jobs:
           ref: ${{ inputs.nixos_modules_ref }}
           path: .ci/nixos-modules
 
+      # Pins the `age` the decrypt step runs; see the plan job.
+      - name: Checkout called workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .mcl/reusable-cloudflare-import
+          persist-credentials: false
+
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
@@ -323,34 +441,59 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          # The pull token only: ATTIC_TOKEN is a push token, and nothing
+          # here pushes.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
+      # Before the identity is touched; see the plan job's "Validate plan
+      # request".
       - name: Validate apply request
         env:
           APPLY_CONFIRM: ${{ inputs.confirm_apply }}
+          AGENIX_SECRET_PATH: ${{ inputs.agenix_apply_secret_path }}
           AWS_APPLY_ROLE_ARN: ${{ vars.AWS_TERRAFORM_APPLY_ROLE_ARN }}
         run: |
           set -euo pipefail
           [ "$APPLY_CONFIRM" = "apply-reviewed-imports" ] || { echo "::error::Set confirm_apply to apply-reviewed-imports."; exit 1; }
+          [ -n "$AGENIX_SECRET_PATH" ] || { echo "::error::agenix_apply_secret_path is empty; the dispatched apply needs it."; exit 1; }
           [ -n "$AWS_APPLY_ROLE_ARN" ] || { echo "::error::AWS_TERRAFORM_APPLY_ROLE_ARN is not configured."; exit 1; }
 
+      # `age` from the verified job.workflow_sha checkout, never the caller's
+      # dev shell, and the identity deleted once the token is out: see the
+      # plan job's decrypt step.
       - name: Decrypt Cloudflare apply token
         id: token
         env:
           AGENIX_SECRET_PATH: ${{ inputs.agenix_apply_secret_path }}
+          AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
         run: |
           set -euo pipefail
-          install -m 600 /dev/null "$RUNNER_TEMP/ci-key"
-          printf '%s\n' "${{ secrets.AGENIX_CI_PRIVATE_KEY }}" > "$RUNNER_TEMP/ci-key"
-          [ -s "$RUNNER_TEMP/ci-key" ] || { echo "::error::AGENIX_CI_PRIVATE_KEY is empty."; exit 1; }
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || [ ! -d "$WORKFLOW_SOURCE/.git" ] \
+            || [ "$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')" != "$EXPECTED_WORKFLOW_SHA" ] \
+            || [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow source is not the clean $EXPECTED_WORKFLOW_SHA checkout; refusing to decrypt."
+            exit 1
+          fi
+          if [ -z "$AGENIX_CI_PRIVATE_KEY" ]; then
+            echo "::error::AGENIX_CI_PRIVATE_KEY is empty: store it as a secret of the '$ENVIRONMENT_NAME' environment."
+            exit 1
+          fi
+          key_file="$RUNNER_TEMP/ci-key"
+          trap 'rm -f "$key_file"' EXIT
+          install -m 600 /dev/null "$key_file"
+          printf '%s\n' "$AGENIX_CI_PRIVATE_KEY" > "$key_file"
+          unset AGENIX_CI_PRIVATE_KEY
           token_file="$RUNNER_TEMP/cloudflare-token"
           install -m 600 /dev/null "$token_file"
-          nix develop --accept-flake-config --command bash -euo pipefail -c \
-            "age -d -i \"\$1\" \"\$2\" > \"\$3\"" \
-            bash "$RUNNER_TEMP/ci-key" "$AGENIX_SECRET_PATH" "$token_file" >/dev/null
+          nix shell --inputs-from "$WORKFLOW_SOURCE" nixpkgs#age --command \
+            age -d -i "$key_file" -o "$token_file" "$AGENIX_SECRET_PATH" >/dev/null
           [ -s "$token_file" ] || { echo "::error::Decrypted Cloudflare token is empty."; exit 1; }
           echo "token_path=$token_file" >> "$GITHUB_OUTPUT"
 

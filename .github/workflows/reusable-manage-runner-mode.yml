@@ -44,10 +44,15 @@
 #         # allow_github_hosted: true   # opt OUT of the self-hosted hold (default false)
 #         # runner: '["self-hosted","linux","x64"]'   # used when the ops repo is private
 #         # metrics_textfile: /var/lib/node_exporter/textfile/ci-runner-mode.prom
+#         # Preferred: the org's governance App, its id and key kept as the
+#         # secrets GH_GOVERNANCE_APP_ID / GH_GOVERNANCE_APP_PRIVATE_KEY of a
+#         # GitHub Environment restricted to the default branch. The job runs
+#         # in it, reads them there and mints its own token: pass no secrets.
+#         environment_name: production
 #       secrets:
-#         # Preferred: the org's governance App; the job mints its own token.
-#         app_id: ${{ secrets.GH_GOVERNANCE_APP_ID }}
-#         app_private_key: ${{ secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
+#         # Or pass the App from repository or org secrets:
+#         # app_id: ${{ secrets.GH_GOVERNANCE_APP_ID }}
+#         # app_private_key: ${{ secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
 #         # Or explicit tokens (each overrides the App token for its use):
 #         # billing_token: ${{ secrets.ORG_BILLING_READ_TOKEN }}
 #         # variables_token: ${{ secrets.ORG_VARIABLES_WRITE_TOKEN }}
@@ -189,6 +194,19 @@ on:
         description: 'Optional Prometheus Pushgateway base URL (alternative metrics sink).'
         type: string
         default: ''
+      environment_name:
+        description: >-
+          GitHub Environment the job runs in. Set it when the App id and key
+          are that environment's secrets GH_GOVERNANCE_APP_ID and
+          GH_GOVERNANCE_APP_PRIVATE_KEY: a caller job cannot read an
+          environment's secrets to pass them on as app_id / app_private_key,
+          so the job reads them itself. Keep the App key out of repository
+          secrets, which every pull_request run from a branch of the
+          repository receives when its workflow names them, and restrict the
+          environment to the default branch, where the schedule runs.
+          Empty (the default) = no environment, as before.
+        type: string
+        default: ''
     secrets:
       billing_token:
         description: 'Org billing-READ token (classic PAT or App token). Optional when app_id/app_private_key are given.'
@@ -201,10 +219,22 @@ on:
           GitHub App id (e.g. the org's governance App). With app_private_key,
           the job mints an installation token for `org` and uses it for each of
           billing_token / variables_token that is not given, so no personal
-          token is needed.
+          token is needed. When empty, the job reads GH_GOVERNANCE_APP_ID.
         required: false
       app_private_key:
-        description: 'PEM private key paired with app_id.'
+        description: 'PEM private key paired with app_id. When empty, the job reads GH_GOVERNANCE_APP_PRIVATE_KEY.'
+        required: false
+      GH_GOVERNANCE_APP_ID:
+        description: >-
+          The App id under the organisation's secret name, read when app_id is
+          empty. Keep it as a secret of `environment_name`: the job reads it
+          there itself, since a caller job cannot read an environment's
+          secrets to pass them on.
+        required: false
+      GH_GOVERNANCE_APP_PRIVATE_KEY:
+        description: >-
+          The private key paired with GH_GOVERNANCE_APP_ID, read the same way
+          when app_private_key is empty.
         required: false
     outputs:
       mode:
@@ -229,9 +259,16 @@ jobs:
       mode: ${{ steps.decide.outputs.mode }}
       failsafe: ${{ steps.decide.outputs.failsafe }}
       held: ${{ steps.decide.outputs.held }}
+    # The App id and key may be secrets of this environment (see the
+    # `environment_name` input): a job reads an environment's secrets only
+    # when it runs in that environment. Empty = none, as before.
+    environment: ${{ inputs.environment_name }}
     env:
       # `secrets` cannot appear in a step `if`, so expose only presence.
-      MINT_APP_TOKEN: ${{ secrets.app_id != '' && secrets.app_private_key != '' }}
+      # The caller's app_id / app_private_key win; else the GH_GOVERNANCE_APP_*
+      # secrets of `environment_name`. Neither = no token is minted, and the
+      # billing read fails safe to self-hosted, as before.
+      MINT_APP_TOKEN: ${{ (secrets.app_id || secrets.GH_GOVERNANCE_APP_ID) != '' && (secrets.app_private_key || secrets.GH_GOVERNANCE_APP_PRIVATE_KEY) != '' }}
     steps:
       # App path: one short-lived installation token for `org` (org
       # Administration read covers the org billing usage report; Organization
@@ -243,8 +280,8 @@ jobs:
         if: env.MINT_APP_TOKEN == 'true'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v2
         with:
-          app-id: ${{ secrets.app_id }}
-          private-key: ${{ secrets.app_private_key }}
+          app-id: ${{ secrets.app_id || secrets.GH_GOVERNANCE_APP_ID }}
+          private-key: ${{ secrets.app_private_key || secrets.GH_GOVERNANCE_APP_PRIVATE_KEY }}
           owner: ${{ inputs.org }}
 
       - id: decide

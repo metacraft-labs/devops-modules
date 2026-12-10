@@ -139,6 +139,30 @@ on:
         default: ''
         required: false
         type: string
+      deployment-environment:
+        # THE PUSH TOKEN BELONGS IN A GITHUB ENVIRONMENT. A pull_request run
+        # from a branch of the caller repository receives every repository
+        # secret its workflow names, and it runs that branch's own flake. So
+        # an Attic push token kept as a repository secret is readable by
+        # anyone who can push a branch. Keep it instead as the secret
+        # ATTIC_TOKEN of an environment whose deployment-branch policy admits
+        # only the publishing branch, name that environment here, and pass
+        # ATTIC_PULL_TOKEN for reads.
+        #
+        # The build job enters it only when `push-deployment-caches` is true,
+        # and reads ATTIC_TOKEN there itself: a caller job cannot read an
+        # environment's secrets to pass them on, and an environment secret
+        # wins over a passed one of the same name. A pull request never
+        # pushes, so it never enters it. Neither does a run that sets only
+        # `push-check-caches: 'true'`: its check push gets just a
+        # caller-passed ATTIC_TOKEN, and without one it is skipped with a
+        # warning.
+        #
+        # '' (the default) enters no environment, exactly as before.
+        description: "GitHub Environment the build job enters when push-deployment-caches is true; it holds the ATTIC_TOKEN push token ('' = none)"
+        default: ''
+        required: false
+        type: string
       deployment-cache-push-backends:
         description: 'Comma-separated cache push backends for deployment closures: attic, none'
         default: 'attic'
@@ -159,7 +183,12 @@ on:
         description: 'Read-only Attic token for cache substitution and status probes'
         required: false
       ATTIC_TOKEN:
-        description: 'Attic push token for optional deployment closure mirroring and pull-token fallback'
+        description: >-
+          Attic push token for the build job's check-output and deployment
+          closure pushes, and the read fallback when ATTIC_PULL_TOKEN is empty.
+          With `deployment-environment` set, keep it as that environment's
+          secret and do not pass it: the build job reads it there, and the
+          reads use the ATTIC_PULL_TOKEN the caller passes.
         required: false
       NIX_GITHUB_TOKEN:
         description: GitHub token to add as access-token in nix.conf
@@ -898,6 +927,12 @@ jobs:
     continue-on-error: ${{ matrix.allowedToFail }}
     # See the `build-timeout-minutes` input.
     timeout-minutes: ${{ inputs.build-timeout-minutes }}
+    # The Attic push token is a secret of `deployment-environment` (see that
+    # input), so a run that pushes deployment closures enters it, and no
+    # other run does: a pull request never holds the push token. No step in
+    # this job requests an OIDC token, so the environment-shaped OIDC subject
+    # the job gets there changes nothing.
+    environment: ${{ inputs.push-deployment-caches && inputs.deployment-environment || '' }}
     steps:
       - name: No builds required
         if: ${{ matrix.noop }}
