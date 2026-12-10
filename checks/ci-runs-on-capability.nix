@@ -109,6 +109,28 @@
             assert "matrix.system=='aarch64-darwin'" in build_route
             assert "fromJSON(inputs.foundry-darwin-bootstrap-runner)" in build_route
             assert "toJSON(fromJSON(inputs.runners).x86_64-linux)" in jobs["build"]["strategy"]["matrix"]
+
+            # The initial PR comment only runs the sticky-comment action, which
+            # calls the GitHub API from actions/github-script: no Nix, host
+            # store, kernel or topology need. A caller may restrict
+            # `non-nix-runner` for its reference-compute and planning jobs;
+            # that restriction must not reach the comment job, which stays on
+            # the general self-hosted Linux class.
+            comment = jobs["post-initial-comment"]
+            assert comment["runs-on"] == ["self-hosted", "linux", "x64"], (
+                "post-initial-comment must use the general [self-hosted, linux, x64] class",
+                comment["runs-on"],
+            )
+            comment_steps = [s for s in comment["steps"] if "sticky-comment" in s.get("uses", "")]
+            assert len(comment_steps) == 1, comment["steps"]
+            # Each split call keeps its own comment.
+            assert comment_steps[0]["with"]["key"] == "''${{ inputs.build-systems }}", comment_steps[0]
+            assert comment["if"] == "github.event_name == 'pull_request'", comment["if"]
+            assert comment["permissions"] == {
+                "contents": "read", "issues": "write", "pull-requests": "write"
+            }, comment["permissions"]
+            # The caller's helper input still places the compute job.
+            assert re.sub(r"\s+", "", jobs["compute-mcl-ref"]["runs-on"]) == "''${{" + helper_route + "}}"
             on = flake.get("on", flake.get(True))
             assert json.loads(on["workflow_call"]["inputs"]["non-nix-runner"]["default"]) == [
                 "self-hosted", "linux", "x64"
