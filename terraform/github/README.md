@@ -6,6 +6,14 @@ directory ships only the reusable logic. Pairs with the reusable Terraform CI
 workflow (`.github/workflows/reusable-terraform-ci.yml`) and the plan policy in
 `scripts/tofu-plan-policy.py`.
 
+The tests under `tests/` run in this repository's dev shell (`nix develop`).
+Its `terranix` renders with the flake's locked nixpkgs, the package set the
+workflow passes as `terranix --pkgs`, rather than whatever `<nixpkgs>` the
+host's `NIX_PATH` names; a `--pkgs` given on the command line still takes
+precedence.
+[`tests/test-terranix-package-selection.sh`](./tests/test-terranix-package-selection.sh)
+checks both.
+
 ## `branch-protection.nix` — branch-protection rulesets
 
 Renders `github_repository_ruleset` resources from a **branch-protection

@@ -39,6 +39,25 @@
           podman-as-docker = pkgs.writeShellScriptBin "docker" ''
             exec podman "$@"
           '';
+
+          # Upstream Terranix renders with `--pkgs <nixpkgs>` unless told
+          # otherwise, i.e. with whatever the host's NIX_PATH names. Select
+          # this flake's nixpkgs instead, the package set the reusable
+          # Terraform workflow passes (`terranix --pkgs` with `nixpkgs#path`
+          # resolved `--inputs-from` the dev-shell flake). Terranix reads its
+          # options in order, so a caller's own `--pkgs` still wins.
+          # terranix-doc-json and terranix-doc-man are kept as they are.
+          upstreamTerranix = inputs'.terranix.packages.terranix;
+          terranixLockedPkgs = pkgs.symlinkJoin {
+            name = "terranix-locked-pkgs-${upstreamTerranix.version or "unknown"}";
+            paths = [ upstreamTerranix ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              rm "$out/bin/terranix"
+              makeWrapper ${upstreamTerranix}/bin/terranix "$out/bin/terranix" \
+                --add-flags ${pkgs.lib.escapeShellArg "--pkgs ${pkgs.path}"}
+            '';
+          };
         in
         pkgs.mkShell {
           packages =
@@ -74,7 +93,7 @@
 
               # Terraform/OpenTofu tooling
               opentofu
-              inputs'.terranix.packages.terranix
+              terranixLockedPkgs
               cf-terraforming
               tflint
             ]
