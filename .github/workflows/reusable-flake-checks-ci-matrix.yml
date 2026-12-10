@@ -1086,6 +1086,7 @@ jobs:
           BATCH_FALLBACK_NAME: ${{ matrix.name }}
           BATCH_FALLBACK_ATTR: ${{ matrix.attrPath }}
           BATCH_FALLBACK_OUTPUT: ${{ matrix.output }}
+          BUILD_SYSTEM: ${{ matrix.system }}
         run: |
           # DELIBERATELY NOT `set -e`. A batch must attempt EVERY output even
           # after one fails; stopping at the first failure would report a
@@ -1105,6 +1106,14 @@ jobs:
           built_outputs="${RUNNER_TEMP:-/tmp}/ci-built-outputs.txt"
           : > "$built_outputs"
 
+          # One row per output for Final Results, which shows each output's
+          # own result in the matrix comment (BuildResult in mcl-devops
+          # ci_matrix.d): attempt, system, attribute, name, pass|fail.
+          results_dir="${RUNNER_TEMP:-/tmp}/flake-build-results"
+          mkdir -p "$results_dir"
+          build_results="$results_dir/results.tsv"
+          : > "$build_results"
+
           summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
           {
             printf '### %s\n\n' "$BATCH_FALLBACK_NAME"
@@ -1122,12 +1131,14 @@ jobs:
             echo "::group::Build $out_name (.#$out_attr)"
             if "${build_cmd[@]}" ".#$out_attr"; then
               result='✅ pass'
+              outcome=pass
               passed=$((passed + 1))
               if [[ "${out_path:-}" == /nix/store/* ]]; then
                 printf '%s\n' "$out_path" >> "$built_outputs"
               fi
             else
               result='❌ FAIL'
+              outcome=fail
               failed_names+=("$out_name")
             fi
             echo "::endgroup::"
@@ -1135,6 +1146,8 @@ jobs:
             # string, not command substitution.
             # shellcheck disable=SC2016
             printf '| `%s` | `%s` | %s |\n' "$out_name" "$out_attr" "$result" >> "$summary"
+            printf '%s\t%s\t%s\t%s\t%s\tbuilt\n' "${GITHUB_RUN_ATTEMPT:-1}" "${BUILD_SYSTEM:-}" \
+              "$out_attr" "$out_name" "$outcome" >> "$build_results"
           done <<< "$rows"
 
           # A job that resolved no outputs has proved nothing; never let an
@@ -1152,6 +1165,62 @@ jobs:
             done
             exit 1
           fi
+
+      # Final Results reads one row per output this job owns, so the matrix
+      # comment shows what the build did instead of guessing it from a cache
+      # probe. An output the Build step never reached (an earlier step failed,
+      # or the job was cancelled) gets a `not-built` row with the job status.
+      - name: Record per-output build results
+        id: build-results
+        if: ${{ always() && !matrix.noop }}
+        shell: bash
+        env:
+          BATCH_TSV: ${{ matrix.batchTsv }}
+          BATCH_FALLBACK_NAME: ${{ matrix.name }}
+          BATCH_FALLBACK_ATTR: ${{ matrix.attrPath }}
+          BUILD_SYSTEM: ${{ matrix.system }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -uo pipefail
+
+          results_dir="${RUNNER_TEMP:-/tmp}/flake-build-results"
+          mkdir -p "$results_dir"
+          build_results="$results_dir/results.tsv"
+          touch "$build_results"
+
+          rows="$BATCH_TSV"
+          if [[ -z "${rows//[[:space:]]/}" ]]; then
+            printf -v rows '%s\t%s' "$BATCH_FALLBACK_NAME" "$BATCH_FALLBACK_ATTR"
+          fi
+
+          while IFS=$'\t' read -r out_name out_attr _ || [[ -n "${out_name:-}" ]]; do
+            [[ -n "${out_attr:-}" ]] || continue
+            if ! cut -f3 "$build_results" | grep -qxF -- "$out_attr"; then
+              printf '%s\t%s\t%s\t%s\tnot-built\t%s\n' "${GITHUB_RUN_ATTEMPT:-1}" "$BUILD_SYSTEM" \
+                "$out_attr" "$out_name" "$JOB_STATUS" >> "$build_results"
+            fi
+          done <<< "$rows"
+
+          # Named after the system, the attempt and the outputs, so the jobs of
+          # two calls in one run, and re-run attempts, never share a name.
+          if command -v sha256sum >/dev/null 2>&1; then
+            digest=$(printf '%s\n%s' "$BUILD_SYSTEM" "$rows" | sha256sum)
+          else
+            digest=$(printf '%s\n%s' "$BUILD_SYSTEM" "$rows" | shasum -a 256)
+          fi
+          echo "artifact=flake-build-results-${BUILD_SYSTEM}-${GITHUB_RUN_ATTEMPT:-1}-${digest:0:16}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload per-output build results
+        if: ${{ always() && !matrix.noop && steps.build-results.outputs.artifact }}
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ steps.build-results.outputs.artifact }}
+          path: ${{ runner.temp }}/flake-build-results/results.tsv
+          if-no-files-found: warn
+          # A re-run of only the failed build jobs keeps the earlier attempt's
+          # passing jobs, and Final Results needs their rows too.
+          retention-days: 7
 
       # Check results: see the `push-check-caches` input. Deployment targets
       # are excluded here because their own push step below uploads them with
@@ -1574,12 +1643,25 @@ jobs:
           # `attic-cache`, which no job here passes, and push-to-cache is false.
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
 
+      # Every build job's per-output rows, from every attempt of this run. Rows
+      # of another call's systems match no output of this call's matrix.
+      - name: Download per-output build results
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: flake-build-results-*
+          path: ${{ runner.temp }}/flake-build-results
+
       - name: Print CI Matrix
         env:
           IS_INITIAL: 'false'
           # Server closures are uploaded only on a push to live/main. A miss
           # is unexpected only after that upload. Pull requests leave this false.
           EXPECT_DEPLOYMENT_PUBLISHED: ${{ inputs.push-deployment-caches && 'true' || 'false' }}
+          # Each output's own build result, so only an output whose build
+          # failed is labelled failed, and a cached one shows its provenance.
+          BUILD_RESULTS: ${{ runner.temp }}/flake-build-results
+          BUILD_JOB_RESULT: ${{ needs.build.result }}
           EXTRA_CACHE_URLS: ${{ vars.SUBSTITUTERS }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}

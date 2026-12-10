@@ -517,15 +517,6 @@ struct SummaryTableEntry
     SummaryTableEntry_aarch64 aarch64;
 }
 
-version (unittest)
-{
-    static immutable SummaryTableEntry[] testSummaryTableEntryArray = [
-        SummaryTableEntry("testPackage", SummaryTableEntry_x86_64("✅ cached", "✅ cached"), SummaryTableEntry_aarch64("🚫 not supported")),
-        SummaryTableEntry("testPackage2", SummaryTableEntry_x86_64("⏳ building...", "not in Attic yet"), SummaryTableEntry_aarch64(
-                "⏳ building..."))
-    ];
-}
-
 mixin template CiMatrixBaseArgs()
 {
     import std.conv : to;
@@ -568,6 +559,24 @@ mixin template CiMatrixBaseArgs()
         .EnvFallback("EXPECT_DEPLOYMENT_PUBLISHED")
     )
     bool expectPublished = false;
+
+    // Per-output results of this run's build jobs: a file, or a directory
+    // with one file per build job (see `BuildResult`). Final Results passes
+    // them so the comment shows what each build job did for each output.
+    @(NamedArgument(["build-results"])
+        .Placeholder("path")
+        .Description("File or directory of per-output build job results")
+        .EnvFallback("BUILD_RESULTS")
+    )
+    string buildResults;
+
+    // `needs.build.result` in Final Results. Empty before any build ran.
+    @(NamedArgument(["build-job-result"])
+        .Placeholder("result")
+        .Description("Overall result of the build jobs (success, failure, cancelled, skipped)")
+        .EnvFallback("BUILD_JOB_RESULT")
+    )
+    string buildJobResult;
 
     @(NamedArgument(["cachix-cache"])
         .Placeholder("cache-name")
@@ -739,7 +748,7 @@ unittest
 }
 
 @(Command("print-table", "print_table")
-    .Description("Print Attic status for deployment closures"))
+    .Description("Print the build result or cache provenance of every matrix output"))
 struct PrintTableArgs
 {
     mixin CiMatrixBaseArgs!();
@@ -1573,126 +1582,243 @@ unittest
     assert(testPackageArray[0].name == matrix["include"][0]["name"].str);
 }
 
-void saveGHCIComment(SummaryTableEntry[] tableSummaryJSON)
+/// How the build job that owned a flake output ended for that output.
+enum BuildOutcome
 {
-    import std.path : buildNormalizedPath;
-
-    string comment = "Deployment closures in Attic.\n\n";
-    if (tableSummaryJSON.empty)
-    {
-        comment ~= "This matrix has no deployment closures. "
-            ~ "Only those closures are published to Attic, and only on a push to live.";
-    }
-    else
-    {
-        comment ~= "Only host closures this workflow publishes are listed. "
-            ~ "A closure already in Attic is unchanged. "
-            ~ "One that is absent has a new output path, or was never published. "
-            ~ "A pull request does not upload it. "
-            ~ "After a live publish, a missing row is unexpected.";
-        comment ~= "\n\n| package | `x86_64-linux` | `x86_64-darwin` | `aarch64-darwin` |";
-        comment ~= "\n| ------- | -------------- | --------------- | ---------------- |";
-        comment ~= tableSummaryJSON.map!(
-            pkg => "\n| " ~ pkg.name ~ " | " ~ pkg.x86_64.linux ~ " | " ~ pkg.x86_64.darwin ~ " | " ~ pkg.aarch64.darwin ~ " |")
-            .join("");
-    }
-
-    auto outputPath = rootDir.buildNormalizedPath("comment.md");
-    write(outputPath, comment);
-    infof("Wrote GitHub comment file to '%s'", outputPath);
+    /// `nix build` of the output succeeded.
+    passed,
+    /// `nix build` of the output failed.
+    failed,
+    /// The job ended before its Build step reached the output.
+    notBuilt,
 }
 
-@("saveGHCIComment")
-unittest
+/// One flake output's result in a `build` job of
+/// `reusable-flake-checks-ci-matrix.yml`. Each build job writes one
+/// tab-separated row per output it owns:
+///
+///     <run attempt> <system> <attribute> <name> <pass|fail|not-built> <job status>
+///
+/// `Final Results` collects the rows of every build job and passes them to
+/// print-table (`BUILD_RESULTS`), so the comment reports what each build
+/// job actually did instead of guessing it from a cache probe.
+struct BuildResult
 {
-    import std.file : rmdirRecurse;
-
-    createResultDirs();
-    saveGHCIComment(cast(SummaryTableEntry[]) testSummaryTableEntryArray);
-    string comment = rootDir.buildPath("comment.md").readText;
-    assert(comment.indexOf("Deployment closures in Attic") != -1);
-    assert(comment.indexOf("cachix") == -1);
-    assert(comment.indexOf("Cachix") == -1);
-
-    saveGHCIComment([]);
-    comment = rootDir.buildPath("comment.md").readText;
-    assert(comment.indexOf("no deployment closures") != -1);
-    assert(comment.indexOf("| package |") == -1);
-
-    saveGHCIComment(cast(SummaryTableEntry[]) testSummaryTableEntryArray);
-    comment = rootDir.buildPath("comment.md").readText;
-    foreach (pkg; testSummaryTableEntryArray)
-    {
-        assert(comment.indexOf(pkg.name) != -1);
-        assert(comment.indexOf(pkg.x86_64.linux) != -1);
-        assert(comment.indexOf(pkg.x86_64.darwin) != -1);
-        assert(comment.indexOf(pkg.aarch64.darwin) != -1);
-    }
+    uint attempt;
+    string system;
+    string attrPath;
+    string name;
+    BuildOutcome outcome;
+    string jobStatus;
 }
 
-string getStatus(JSONValue pkg, string key, bool expectPublished)
+alias BuildResults = BuildResult[string];
+
+string buildResultKey(string system, string attrPath)
 {
-    if (key in pkg)
+    return system ~ "\t" ~ attrPath;
+}
+
+const(BuildResult)* buildResultFor(const BuildResults results, in Package pkg)
+{
+    return buildResultKey(pkg.system.enumToString, pkg.attrPath) in results;
+}
+
+BuildResults parseBuildResults(string text)
+{
+    import std.array : split;
+
+    BuildResults results;
+    foreach (line; text.splitLines.filter!(line => line.strip.length))
     {
-        if (auto pkgOnSys = "cachedAt" in pkg[key])
+        const fields = line.split("\t");
+        if (fields.length < 5)
         {
-            if (auto cachedAt = (*pkgOnSys).array)
-            {
-                if (!cachedAt.empty)
-                {
-                    return fmt!"✅ in Attic %-(%s%||%)"(
-                        cachedAt
-                            .enumerate()
-                            .map!(t => "[<%s>](%s)".fmt(t.index, t.value.str))
-                    );
-                }
-            }
+            warningf("Ignoring malformed build result row: %s", line);
+            continue;
         }
 
-        // A live publish has already uploaded this closure. Absence is the
-        // unexpected miss. A pull request does not upload, so absence means
-        // the output path is not the published one.
-        return expectPublished ? "❌ missing after publish" : "not in Attic yet";
+        BuildOutcome outcome;
+        switch (fields[4])
+        {
+            case "pass": outcome = BuildOutcome.passed; break;
+            case "fail": outcome = BuildOutcome.failed; break;
+            case "not-built": outcome = BuildOutcome.notBuilt; break;
+            default:
+                warningf("Ignoring build result row with unknown outcome: %s", line);
+                continue;
+        }
+
+        const row = BuildResult(
+            attempt: fields[0].to!uint.ifThrown(0u),
+            system: fields[1],
+            attrPath: fields[2],
+            name: fields[3],
+            outcome: outcome,
+            jobStatus: fields.length > 5 ? fields[5] : "",
+        );
+        const key = buildResultKey(row.system, row.attrPath);
+        // A re-run attempt supersedes an earlier one. Within one attempt, no
+        // other row for the same output hides a failure.
+        if (auto seen = key in results)
+            if (seen.attempt > row.attempt
+                || (seen.attempt == row.attempt && row.outcome != BuildOutcome.failed))
+                continue;
+        results[key] = row;
     }
-    else
+    return results;
+}
+
+/// Reads build result rows from a file, or from every file under a directory
+/// (one artifact per build job). An empty path means none were passed.
+BuildResults loadBuildResults(string path)
+{
+    import std.file : isDir;
+
+    if (path.empty)
+        return null;
+    if (!path.exists)
     {
-        return "🚫 not supported";
+        warningf("Build results '%s' do not exist; no output has a build result", path);
+        return null;
     }
+    return path.isDir
+        ? path.dirEntries(SpanMode.depth)
+            .filter!(entry => entry.isFile)
+            .map!(entry => entry.name.readText)
+            .join("\n")
+            .parseBuildResults
+        : path.readText.parseBuildResults;
+}
+
+@("parseBuildResults")
+unittest
+{
+    const results = parseBuildResults(
+        "1\tx86_64-linux\tchecks.x86_64-linux.a\ta\tfail\tfailure\n"
+        ~ "2\tx86_64-linux\tchecks.x86_64-linux.a\ta\tpass\tsuccess\n"
+        ~ "\n"
+        ~ "1\taarch64-darwin\tchecks.aarch64-darwin.a\ta\tpass\tfailure\n"
+        ~ "1\taarch64-darwin\tchecks.aarch64-darwin.a\ta\tfail\tfailure\n"
+        ~ "1\taarch64-darwin\tchecks.aarch64-darwin.a\ta\tpass\tfailure\n"
+        ~ "1\tx86_64-linux\tchecks.x86_64-linux.b\tb\tnot-built\tcancelled\n"
+        ~ "malformed row\n"
+        ~ "1\tx86_64-linux\tchecks.x86_64-linux.c\tc\tmaybe\tsuccess\n"
+    );
+    assert(results.length == 3);
+    // The re-run attempt replaces the first attempt's failure.
+    assert(results[buildResultKey("x86_64-linux", "checks.x86_64-linux.a")].outcome == BuildOutcome.passed);
+    // Within one attempt a pass never hides a failure.
+    assert(results[buildResultKey("aarch64-darwin", "checks.aarch64-darwin.a")].outcome == BuildOutcome.failed);
+    const notBuilt = results[buildResultKey("x86_64-linux", "checks.x86_64-linux.b")];
+    assert(notBuilt.outcome == BuildOutcome.notBuilt);
+    assert(notBuilt.jobStatus == "cancelled");
+    assert(buildResultKey("x86_64-linux", "checks.x86_64-linux.c") !in results);
+}
+
+/// Links to the narinfo of the evaluated output path in each cache that
+/// holds it. The output path is fixed by the evaluated derivation, so a hit is
+/// that derivation's own output, not an older build of the same attribute.
+string cacheProvenance(in Package pkg)
+{
+    return pkg.cachedAt
+        .map!(url => "[%s](%s)".fmt(url.cacheUrlHost, url))
+        .join(", ");
+}
+
+/// The result cell of one flake output on one system. A build result comes
+/// first: it is what the build job did. Without one, a cache hit is shown with
+/// its provenance. Only a build job's own failure is labelled failed.
+string outputStatus(in Package pkg, const(BuildResult)* result, string buildJobResult)
+{
+    const allowedToFail = pkg.allowedToFail ? " (allowed to fail)" : "";
+    const alsoCached = pkg.cachedAt.empty ? "" : "; in cache: " ~ pkg.cacheProvenance;
+
+    if (result !is null)
+    {
+        final switch (result.outcome)
+        {
+            case BuildOutcome.passed:
+                return "✅ built and passed" ~ alsoCached;
+            case BuildOutcome.failed:
+                return "❌ build failed" ~ allowedToFail;
+            case BuildOutcome.notBuilt:
+                return result.jobStatus == "failure"
+                    ? "❌ build job failed before building it" ~ allowedToFail
+                    : "⚠️ not built: build job " ~ (result.jobStatus.empty ? "ended" : result.jobStatus)
+                        ~ " before building it";
+        }
+    }
+
+    return !pkg.cachedAt.empty
+        ? "✅ cached: " ~ pkg.cacheProvenance
+        : buildJobResult.empty
+            ? "⏳ to be built"
+            : "⚠️ no build result recorded (build jobs: " ~ buildJobResult ~ ")";
+}
+
+/// The cell of one deployment closure on one system. A closure is published
+/// only on a live push, so a miss before it is expected. After it, a miss is
+/// reported, but it is not a failed build unless the build job said so.
+string deploymentClosureStatus(const(Package)* pkg, const(BuildResult)* result, bool expectPublished)
+{
+    if (pkg is null)
+        return "🚫 not supported";
+
+    if (!pkg.cachedAt.empty)
+        return fmt!"✅ in Attic %-(%s%||%)"(
+            pkg.cachedAt
+                .enumerate()
+                .map!(t => "[<%s>](%s)".fmt(t.index, t.value))
+        );
+
+    if (result !is null && result.outcome == BuildOutcome.failed)
+        return "❌ build failed";
+    if (result !is null && result.outcome == BuildOutcome.notBuilt && result.jobStatus == "failure")
+        return "❌ build job failed before building it";
+
+    const built = result !is null && result.outcome == BuildOutcome.passed;
+    return expectPublished
+        ? (built
+            ? "⚠️ built, not found in Attic after publish"
+            : "⚠️ not found in Attic after publish; no build result")
+        : (built ? "not in Attic yet (✅ built)" : "not in Attic yet");
 }
 
 SummaryTableEntry[] convertNixEvalToTableSummary(
     const Package[] packages,
-    bool expectPublished
+    bool expectPublished,
+    const BuildResults results = null,
 )
 {
-    SummaryTableEntry[] tableSummary = packages
+    import std.algorithm : uniq;
+
+    return packages
         .filter!(pkg => pkg.deploymentTarget)
-        .chunkBy!((a, b) => a.name == b.name)
-        .map!((group) {
-            JSONValue pkg;
-            string name = group.array.front.name;
-            pkg["name"] = JSONValue(name);
-            foreach (item; group)
-            {
-                pkg[item.system.enumToString] = item.toJSON();
-            }
-            SummaryTableEntry entry = {
-                name, {
-                    getStatus(pkg, "x86_64-linux", expectPublished),
-                    getStatus(pkg, "x86_64-darwin", expectPublished)
-                }, {
-                    getStatus(pkg, "aarch64-darwin", expectPublished)
-                }
-            };
-            return entry;
-        })
+        .map!(pkg => pkg.name.to!string)
         .array
-        .sort!((a, b) => a.name < b.name)
-        .release;
-    return tableSummary;
+        .sort
+        .uniq
+        .map!((name) {
+            string status(NixSystem system)
+            {
+                auto found = packages.find!(
+                    pkg => pkg.deploymentTarget && pkg.name == name && pkg.system == system);
+                const(Package)* pkg = found.empty ? null : &found[0];
+                return deploymentClosureStatus(
+                    pkg, pkg is null ? null : results.buildResultFor(*pkg), expectPublished);
+            }
+
+            return SummaryTableEntry(
+                name,
+                SummaryTableEntry_x86_64(status(NixSystem.x86_64_linux), status(NixSystem.x86_64_darwin)),
+                SummaryTableEntry_aarch64(status(NixSystem.aarch64_darwin)),
+            );
+        })
+        .array;
 }
 
-@("convertNixEvalToTableSummary/getStatus")
+@("convertNixEvalToTableSummary/deploymentClosureStatus")
 unittest
 {
     auto published = Package(
@@ -1707,6 +1833,7 @@ unittest
     );
     auto missing = Package(
         name: "changed-host",
+        attrPath: "serverMachines.changed-host",
         system: NixSystem.x86_64_linux,
         deploymentTarget: true,
     );
@@ -1723,14 +1850,278 @@ unittest
     assert(tableSummary[1].x86_64.darwin == "🚫 not supported");
     assert(tableSummary[1].aarch64.darwin == "🚫 not supported");
 
-    tableSummary = convertNixEvalToTableSummary(
-        [missing],
-        expectPublished: true
-    );
+    // The cache probe alone never labels a closure failed.
+    tableSummary = convertNixEvalToTableSummary([missing], expectPublished: true);
     assert(tableSummary.length == 1);
-    assert(tableSummary[0].x86_64.linux == "❌ missing after publish");
+    assert(tableSummary[0].x86_64.linux == "⚠️ not found in Attic after publish; no build result");
+
+    tableSummary = convertNixEvalToTableSummary([missing], expectPublished: true,
+        "1\tx86_64-linux\tserverMachines.changed-host\tchanged-host\tpass\tsuccess".parseBuildResults);
+    assert(tableSummary[0].x86_64.linux == "⚠️ built, not found in Attic after publish");
+
+    tableSummary = convertNixEvalToTableSummary([missing], expectPublished: true,
+        "1\tx86_64-linux\tserverMachines.changed-host\tchanged-host\tfail\tfailure".parseBuildResults);
+    assert(tableSummary[0].x86_64.linux == "❌ build failed");
 
     assert(convertNixEvalToTableSummary([ignored], expectPublished: false).empty);
+}
+
+/// The sticky matrix comment. It lists every output the matrix evaluated, on
+/// each of its systems, with the build job's result or the cache provenance
+/// of the evaluated output path (metacraft-pm
+/// spec/Testing/Nix-Catalog-CI-Output-Inventory.md: no header-only or
+/// placeholder comment). Deployment closures follow in their own section.
+string renderGHCIComment(
+    const Package[] packages,
+    const BuildResults results,
+    bool expectPublished,
+    string buildJobResult,
+)
+{
+    auto order = iota(packages.length).array;
+    order.sort!((a, b) => packages[a].name != packages[b].name
+        ? packages[a].name < packages[b].name
+        : packages[a].system < packages[b].system);
+
+    string comment = "## Flake outputs\n\n";
+    comment ~= packages.empty
+        ? "⚠️ This matrix evaluated no outputs.\n"
+        : "Every output this matrix evaluated, on each system. "
+            ~ "A built output shows its build job's result. "
+            ~ "A cached output links the narinfo of its evaluated output path "
+            ~ "in each cache that holds it, so it needed no build.\n\n"
+            ~ "| output | system | attribute | result |\n"
+            ~ "| ------ | ------ | --------- | ------ |\n"
+            ~ order
+                .map!(index => packages[index])
+                .map!(pkg => "| %s | `%s` | `%s` | %s |\n".fmt(
+                    pkg.name,
+                    pkg.system.enumToString,
+                    pkg.attrPath,
+                    outputStatus(pkg, results.buildResultFor(pkg), buildJobResult)))
+                .join;
+
+    const closures = convertNixEvalToTableSummary(packages, expectPublished, results);
+    if (!closures.empty)
+    {
+        comment ~= "\n## Deployment closures in Attic\n\n"
+            ~ "Only host closures this workflow publishes are listed. "
+            ~ "A closure already in Attic is unchanged. "
+            ~ "One that is absent has a new output path, or was never published. "
+            ~ "A pull request does not upload it. "
+            ~ "After a live publish, a missing row is unexpected.";
+        comment ~= "\n\n| package | `x86_64-linux` | `x86_64-darwin` | `aarch64-darwin` |";
+        comment ~= "\n| ------- | -------------- | --------------- | ---------------- |";
+        comment ~= closures.map!(
+            pkg => "\n| " ~ pkg.name ~ " | " ~ pkg.x86_64.linux ~ " | " ~ pkg.x86_64.darwin ~ " | " ~ pkg.aarch64.darwin ~ " |")
+            .join("");
+        comment ~= "\n";
+    }
+
+    return comment;
+}
+
+void saveGHCIComment(string comment)
+{
+    import std.path : buildNormalizedPath;
+
+    auto outputPath = rootDir.buildNormalizedPath("comment.md");
+    write(outputPath, comment);
+    infof("Wrote GitHub comment file to '%s'", outputPath);
+}
+
+version (unittest)
+{
+    string renderTestComment(
+        const Package[] packages,
+        string buildResultRows,
+        bool expectPublished = false,
+        string buildJobResult = "success",
+    )
+    {
+        return renderGHCIComment(
+            packages, buildResultRows.parseBuildResults, expectPublished, buildJobResult);
+    }
+
+    /// The table row of `attrPath` on `system`, or "" when it is not listed.
+    string commentRow(string comment, string system, string attrPath)
+    {
+        auto rows = comment.splitLines.find!(
+            line => line.indexOf("| `" ~ system ~ "` | `" ~ attrPath ~ "` |") != -1);
+        return rows.empty ? "" : rows.front;
+    }
+
+    // A catalog flake such as nix-nim-development: no deployment closures,
+    // on both supported systems.
+    Package[] catalogOutputs()
+    {
+        return [
+            Package(name: "langserver", attrPath: "checks.x86_64-linux.langserver",
+                system: NixSystem.x86_64_linux,
+                output: "/nix/store/0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-langserver"),
+            Package(name: "langserver", attrPath: "checks.aarch64-darwin.langserver",
+                system: NixSystem.aarch64_darwin,
+                output: "/nix/store/0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-langserver"),
+            Package(name: "chronos", attrPath: "checks.x86_64-linux.chronos",
+                cachedAt: ["https://cache.nixos.org/0ccccccccccccccccccccccccccccccc.narinfo"],
+                system: NixSystem.x86_64_linux,
+                output: "/nix/store/0ccccccccccccccccccccccccccccccc-chronos"),
+            Package(name: "chronos", attrPath: "checks.aarch64-darwin.chronos",
+                cachedAt: ["https://cache.nixos.org/0ddddddddddddddddddddddddddddddd.narinfo"],
+                system: NixSystem.aarch64_darwin,
+                output: "/nix/store/0ddddddddddddddddddddddddddddddd-chronos"),
+        ];
+    }
+
+    enum catalogBuildResults =
+        "1\tx86_64-linux\tchecks.x86_64-linux.langserver\tlangserver\tpass\tsuccess\n"
+        ~ "1\taarch64-darwin\tchecks.aarch64-darwin.langserver\tlangserver\tpass\tsuccess\n";
+}
+
+@("print-table lists every output of a matrix without deployment closures")
+unittest
+{
+    createResultDirs();
+    const resultsDir = resultDir.buildPath("print-table-catalog-build-results");
+    mkdirRecurse(resultsDir);
+    // One file per build job, as Final Results downloads them.
+    resultsDir.buildPath("x86_64-linux.tsv").write(catalogBuildResults.splitLines[0] ~ "\n");
+    resultsDir.buildPath("aarch64-darwin.tsv").write(catalogBuildResults.splitLines[1] ~ "\n");
+
+    PrintTableArgs args;
+    args.precalcMatrix = "precalculated";
+    args.githubOutput = resultDir.buildPath("print-table-catalog-test.env");
+    args.buildResults = resultsDir;
+    args.buildJobResult = "success";
+
+    printTableForCacheStatus(catalogOutputs, args);
+
+    const comment = rootDir.buildPath("comment.md").readText;
+    assert(comment.indexOf("no deployment closures") == -1, comment);
+    foreach (pkg; catalogOutputs)
+        assert(comment.commentRow(pkg.system.enumToString, pkg.attrPath) != "",
+            pkg.attrPath ~ " missing from:\n" ~ comment);
+    foreach (system; ["x86_64-linux", "aarch64-darwin"])
+    {
+        assert(comment.commentRow(system, "checks." ~ system ~ ".langserver")
+            .indexOf("✅ built and passed") != -1, comment);
+    }
+    assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.chronos").indexOf(
+        "✅ cached: [cache.nixos.org](https://cache.nixos.org/0ccccccccccccccccccccccccccccccc.narinfo)") != -1,
+        comment);
+    assert(comment.commentRow("aarch64-darwin", "checks.aarch64-darwin.chronos").indexOf(
+        "✅ cached: [cache.nixos.org](https://cache.nixos.org/0ddddddddddddddddddddddddddddddd.narinfo)") != -1,
+        comment);
+}
+
+@("print-table never labels a built uncached output failed")
+unittest
+{
+    // Uncached after a live publish: the probe misses, but the build passed.
+    auto closure = Package(name: "host/x86_64-linux", attrPath: "serverMachines.host",
+        system: NixSystem.x86_64_linux, deploymentTarget: true,
+        output: "/nix/store/0eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-host");
+    const comment = renderTestComment(
+        catalogOutputs ~ closure,
+        catalogBuildResults ~ "1\tx86_64-linux\tserverMachines.host\thost/x86_64-linux\tpass\tsuccess\n",
+        expectPublished: true,
+    );
+
+    assert(comment.indexOf("❌") == -1, comment);
+    assert(comment.commentRow("x86_64-linux", "serverMachines.host").indexOf("✅ built and passed") != -1, comment);
+    assert(comment.indexOf("| host/x86_64-linux | ⚠️ built, not found in Attic after publish |") != -1, comment);
+    foreach (system; ["x86_64-linux", "aarch64-darwin"])
+        assert(comment.commentRow(system, "checks." ~ system ~ ".langserver")
+            .indexOf("✅ built and passed") != -1, comment);
+}
+
+@("print-table labels an output failed when its build job failed")
+unittest
+{
+    auto closure = Package(name: "host/x86_64-linux", attrPath: "serverMachines.host",
+        system: NixSystem.x86_64_linux, deploymentTarget: true,
+        output: "/nix/store/0eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-host");
+    auto unreached = Package(name: "nimble", attrPath: "checks.x86_64-linux.nimble",
+        system: NixSystem.x86_64_linux,
+        output: "/nix/store/0fffffffffffffffffffffffffffffff-nimble");
+    const comment = renderTestComment(
+        catalogOutputs ~ closure ~ unreached,
+        "1\tx86_64-linux\tchecks.x86_64-linux.langserver\tlangserver\tfail\tfailure\n"
+        ~ "1\taarch64-darwin\tchecks.aarch64-darwin.langserver\tlangserver\tpass\tsuccess\n"
+        ~ "1\tx86_64-linux\tserverMachines.host\thost/x86_64-linux\tfail\tfailure\n"
+        ~ "1\tx86_64-linux\tchecks.x86_64-linux.nimble\tnimble\tnot-built\tfailure\n",
+        expectPublished: false,
+        buildJobResult: "failure",
+    );
+
+    assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.langserver")
+        .indexOf("❌ build failed") != -1, comment);
+    assert(comment.commentRow("aarch64-darwin", "checks.aarch64-darwin.langserver")
+        .indexOf("✅ built and passed") != -1, comment);
+    assert(comment.commentRow("x86_64-linux", "serverMachines.host")
+        .indexOf("❌ build failed") != -1, comment);
+    assert(comment.indexOf("| host/x86_64-linux | ❌ build failed |") != -1, comment);
+    assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.nimble")
+        .indexOf("❌ build job failed before building it") != -1, comment);
+    // Cached outputs of a failed run are still cached, not failed.
+    assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.chronos")
+        .indexOf("✅ cached") != -1, comment);
+}
+
+@("print-table shows the cache provenance of a cached output")
+unittest
+{
+    auto cachedTwice = Package(name: "default", attrPath: "checks.x86_64-linux.default",
+        cachedAt: [
+            "https://cache.nixos.org/01111111111111111111111111111111.narinfo",
+            "https://cache.metacraft-labs.com/metacraft-private-infrastructure/01111111111111111111111111111111.narinfo",
+        ],
+        system: NixSystem.x86_64_linux,
+        output: "/nix/store/01111111111111111111111111111111-default");
+    // No build job ran: everything was cached.
+    const comment = renderTestComment([cachedTwice], "", false, "success");
+
+    assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.default") ==
+        "| default | `x86_64-linux` | `checks.x86_64-linux.default` | ✅ cached: "
+        ~ "[cache.nixos.org](https://cache.nixos.org/01111111111111111111111111111111.narinfo), "
+        ~ "[cache.metacraft-labs.com](https://cache.metacraft-labs.com/metacraft-private-infrastructure/01111111111111111111111111111111.narinfo) |",
+        comment);
+}
+
+@("print-table writes no placeholder-only comment when outputs exist")
+unittest
+{
+    foreach (buildJobResult; ["", "success", "skipped"])
+    {
+        const comment = renderTestComment(catalogOutputs, "", false, buildJobResult);
+        assert(comment.indexOf("no deployment closures") == -1, comment);
+        assert(comment.indexOf("evaluated no outputs") == -1, comment);
+        assert(comment.indexOf("| output | system | attribute | result |") != -1, comment);
+        foreach (pkg; catalogOutputs)
+            assert(comment.commentRow(pkg.system.enumToString, pkg.attrPath) != "", comment);
+        // Uncached and without a build result: pending, never failed.
+        assert(comment.commentRow("x86_64-linux", "checks.x86_64-linux.langserver")
+            .indexOf(buildJobResult.empty ? "⏳ to be built" : "⚠️ no build result recorded") != -1, comment);
+        assert(comment.indexOf("❌") == -1, comment);
+    }
+
+    const empty = renderTestComment([], "");
+    assert(empty.indexOf("evaluated no outputs") != -1, empty);
+}
+
+@("renderGHCIComment keeps the deployment closure section")
+unittest
+{
+    auto closure = Package(name: "host/x86_64-linux", attrPath: "serverMachines.host",
+        cachedAt: ["https://cache.metacraft-labs.com/infra/0e.narinfo"],
+        system: NixSystem.x86_64_linux, deploymentTarget: true);
+    const comment = renderTestComment(catalogOutputs ~ closure, catalogBuildResults);
+    assert(comment.indexOf("## Deployment closures in Attic") != -1, comment);
+    assert(comment.indexOf("| host/x86_64-linux | ✅ in Attic [<0>](https://cache.metacraft-labs.com/infra/0e.narinfo) | 🚫 not supported | 🚫 not supported |") != -1, comment);
+    assert(comment.indexOf("cachix") == -1 && comment.indexOf("Cachix") == -1, comment);
+
+    assert(renderTestComment(catalogOutputs, catalogBuildResults)
+        .indexOf("Deployment closures") == -1);
 }
 
 void printTableForCacheStatus(T)(Package[] packages, auto ref T args)
@@ -1743,7 +2134,12 @@ void printTableForCacheStatus(T)(Package[] packages, auto ref T args)
         saveGHCIMatrix(packages, args);
     }
     saveCachixDeploySpec(packages);
-    saveGHCIComment(convertNixEvalToTableSummary(packages, args.expectPublished));
+    saveGHCIComment(renderGHCIComment(
+        packages,
+        loadBuildResults(args.buildResults),
+        args.expectPublished,
+        args.buildJobResult,
+    ));
 
     const outputPath = args.githubOutput
         ? args.githubOutput

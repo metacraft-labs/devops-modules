@@ -463,6 +463,7 @@
                     [bash_bin, str(script)], env=env, capture_output=True, text=True
                 )
                 attempted = [a for a in attempts.read_text().splitlines() if a]
+                run_batch.temp = temp_path
                 built_file = temp_path / "ci-built-outputs.txt"
                 run_batch.built = (
                     [b for b in built_file.read_text().splitlines() if b]
@@ -604,6 +605,83 @@
                 "push-check-caches:" in workflow
                 and "name: Push check outputs to the Attic cache" in workflow,
                 "the reusable workflow must expose the check-cache push",
+            )
+
+            # K. Per-output build results for Final Results' matrix comment.
+            #    Each output a job owns gets one row with its own outcome, so
+            #    the comment never infers a failure from a cache probe. An
+            #    output the Build step never reached gets a `not-built` row.
+            import re
+
+            def result_rows(temp_path):
+                path = Path(temp_path) / "flake-build-results" / "results.tsv"
+                return [row.split("\t") for row in path.read_text().splitlines() if row]
+
+            record_shell = run_block("- name: Record per-output build results")
+
+            def run_record(temp_path, rows, job_status, system="aarch64-darwin",
+                           fallback_name="batch", fallback_attr=""):
+                temp_path = Path(temp_path)
+                github_output = temp_path / "github-output"
+                github_output.write_text("")
+                script = temp_path / "record-step.sh"
+                script.write_text(record_shell)
+                env = os.environ.copy()
+                env.update({
+                    "BATCH_TSV": rows,
+                    "BATCH_FALLBACK_NAME": fallback_name,
+                    "BATCH_FALLBACK_ATTR": fallback_attr,
+                    "BUILD_SYSTEM": system,
+                    "JOB_STATUS": job_status,
+                    "RUNNER_TEMP": str(temp_path),
+                    "GITHUB_OUTPUT": str(github_output),
+                    "GITHUB_RUN_ATTEMPT": "2",
+                })
+                proc = subprocess.run([bash_bin, str(script)], env=env, capture_output=True, text=True)
+                return proc, github_output.read_text()
+
+            proc, attempted, _ = run_batch(rows3, ["b"])
+            check(
+                [row[2:5] for row in result_rows(run_batch.temp)]
+                == [["a", "a", "pass"], ["b", "b", "fail"], ["c", "c", "pass"]],
+                "the Build step must record each output's own pass/fail; got %r"
+                % result_rows(run_batch.temp),
+            )
+            proc, artifact = run_record(run_batch.temp, rows3, "failure")
+            check(proc.returncode == 0, "recording results must not fail the job: " + proc.stderr)
+            check(
+                len(result_rows(run_batch.temp)) == 3,
+                "outputs the Build step attempted must not get a second row",
+            )
+
+            proc, attempted, _ = run_batch("", [], fallback_name="solo", fallback_attr="solo")
+            check(
+                [row[2:5] for row in result_rows(run_batch.temp)] == [["solo", "solo", "pass"]],
+                "the unbatched path must record its single output",
+            )
+
+            unreached = Path(tempfile.mkdtemp())
+            proc, artifact = run_record(unreached, rows3, "failure")
+            check(proc.returncode == 0, "recording unreached outputs must succeed: " + proc.stderr)
+            check(
+                result_rows(unreached) == [
+                    ["2", "aarch64-darwin", n, n, "not-built", "failure"] for n in ("a", "b", "c")
+                ],
+                "outputs a failed job never built must be recorded not-built with the job status; got %r"
+                % result_rows(unreached),
+            )
+            name = re.fullmatch(r"artifact=(flake-build-results-aarch64-darwin-2-[0-9a-f]{16})\n", artifact)
+            check(name is not None, "the results artifact name must carry system, attempt and digest: %r" % artifact)
+            other = Path(tempfile.mkdtemp())
+            _, other_artifact = run_record(other, tsv("d"), "success")
+            check(artifact != other_artifact, "jobs with different outputs must upload distinct artifacts")
+
+            check(
+                re.search(r"BUILD_RESULTS: \$\{\{ runner\.temp \}\}/flake-build-results\n", workflow)
+                and "BUILD_JOB_RESULT: $" + "{{ needs.build.result }}" in workflow
+                and "pattern: flake-build-results-*" in workflow
+                and "path: $" + "{{ runner.temp }}/flake-build-results/results.tsv" in workflow,
+                "Final Results must hand every build job's per-output results to print-table",
             )
 
             if failures:
