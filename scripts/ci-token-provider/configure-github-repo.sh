@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Configure one repo with the CI-token-provider App secrets.
+# Configure one repo with the clone App secrets (CI_CLONE_APP_ID /
+# CI_CLONE_APP_KEY). The App must be the contents:read clone App, never a
+# GARM runner App; lib.sh refuses a key under a github-runners/ directory and
+# any CI_TOKEN_PROVIDER_* secret name before anything is decrypted.
 #
 # Usage: CTP_APP_ID=<id> CTP_KEY_AGE=<file> CTP_AGE_IDENTITY=<key> \
 #          configure-github-repo.sh <owner/repo>
@@ -17,5 +20,6 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
+ctp_preflight
 pem=$(ctp_decrypt_private_key)
 printf '%s' "$pem" | ctp_apply_to_repo "$1"

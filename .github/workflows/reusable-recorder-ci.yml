@@ -14,6 +14,11 @@ name: recorder-ci
 # ci-workflow-standards.md "no complex CI scripts" rule. The prep recipe may
 # export variables to later steps by appending to "$GITHUB_ENV".
 #
+# The CI token is minted from the clone App (the CI_CLONE_APP_ID and
+# CI_CLONE_APP_KEY secrets) and narrowed to `contents: read`. The clone App is a
+# separate GitHub App that holds `contents: read` only; it is never a GARM
+# runner App, whose keys are not distributed as Actions secrets.
+#
 # See metacraft-dev-guidelines policies/ci-workflow-standards.md
 # (§ In-house artifact store, § Local Reproducibility).
 
@@ -62,10 +67,18 @@ on:
         type: boolean
         default: false
     secrets:
+      CI_CLONE_APP_ID:
+        description: 'Numeric id of the clone GitHub App (a separate App holding contents:read only); the CI token minted from it is narrowed to contents:read'
+        required: true
+      CI_CLONE_APP_KEY:
+        description: 'PEM private key of the clone GitHub App (contents:read only)'
+        required: true
       CI_TOKEN_PROVIDER_APP_ID:
-        required: true
+        description: 'Deprecated and IGNORED: never used to mint a token. Declared only so callers that still pass it do not fail validation; pass CI_CLONE_APP_ID instead'
+        required: false
       CI_TOKEN_PROVIDER_PRIVATE_KEY:
-        required: true
+        description: 'Deprecated and IGNORED: never used to mint a token. Declared only so callers that still pass it do not fail validation; pass CI_CLONE_APP_KEY instead'
+        required: false
       ATTIC_TOKEN:
         required: false
       MCL_S3_ARTIFACTS_ACCESS_KEY_ID:
@@ -88,9 +101,10 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_ID }}
+          private-key: ${{ secrets.CI_CLONE_APP_KEY }}
           owner: metacraft-labs
+          permission-contents: read
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev

@@ -7,10 +7,10 @@ description: >-
 
 inputs:
   app-id:
-    description: GitHub App ID (public). e.g. the CI_TOKEN_PROVIDER_APP_ID secret.
+    description: GitHub App ID (public). e.g. the CI_CLONE_APP_ID secret (the contents:read clone App).
     required: true
   private-key:
-    description: GitHub App private key PEM. e.g. the CI_TOKEN_PROVIDER_PRIVATE_KEY secret.
+    description: GitHub App private key PEM. e.g. the CI_CLONE_APP_KEY secret (the contents:read clone App).
     required: true
   owner:
     description: Org/owner the token is scoped to. Defaults to the current repo's owner.

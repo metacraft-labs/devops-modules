@@ -64,9 +64,11 @@ name: 'Lint'
 # Both authenticate with the same token as setup-nix (NIX_GITHUB_TOKEN, else
 # GH_READ_METACRAFT_PRIVATE_REPOS), passed as a per-command HTTP header and
 # never written into any .git/config. An org with neither (agent-harbor) is
-# served by its CI token-provider App instead: with CI_TOKEN_PROVIDER_PRIVATE_KEY
-# and an app id (secret or variable CI_TOKEN_PROVIDER_APP_ID) available, a
-# short-lived read-only installation token is minted for the job.
+# served by its clone App instead: when the caller passes both the
+# CI_CLONE_APP_ID and CI_CLONE_APP_KEY secrets, a short-lived installation
+# token narrowed to `contents: read` is minted for the job. The clone App is a
+# separate GitHub App that holds `contents: read` only; it is never a GARM
+# runner App, whose keys are not distributed as Actions secrets.
 #
 # The discovery step, and the sibling / submodule steps, are exercised
 # hermetically by checks/ci-workflows.nix (`reusable-lint-hook-discovery`).
@@ -132,11 +134,17 @@ on:
       NIX_GITLAB_TOKEN:
         description: GitLab token to add as access-token in nix.conf
         required: false
+      CI_CLONE_APP_ID:
+        description: 'Numeric id of the clone GitHub App (a separate App holding contents:read only); with CI_CLONE_APP_KEY, mints a contents:read token used only when neither NIX_GITHUB_TOKEN nor GH_READ_METACRAFT_PRIVATE_REPOS is set'
+        required: false
+      CI_CLONE_APP_KEY:
+        description: 'PEM private key of the clone GitHub App (contents:read only); with CI_CLONE_APP_ID, mints a contents:read token used only when neither NIX_GITHUB_TOKEN nor GH_READ_METACRAFT_PRIVATE_REPOS is set'
+        required: false
       CI_TOKEN_PROVIDER_APP_ID:
-        description: 'CI token-provider GitHub App id (or set the CI_TOKEN_PROVIDER_APP_ID variable); used only when neither token above is set'
+        description: 'Deprecated and IGNORED: never used to mint a token. Declared only so callers that still pass it do not fail validation; pass CI_CLONE_APP_ID instead'
         required: false
       CI_TOKEN_PROVIDER_PRIVATE_KEY:
-        description: 'CI token-provider GitHub App private key; used only when neither NIX_GITHUB_TOKEN nor GH_READ_METACRAFT_PRIVATE_REPOS is set'
+        description: 'Deprecated and IGNORED: never used to mint a token. Declared only so callers that still pass it do not fail validation; pass CI_CLONE_APP_KEY instead'
         required: false
 
 jobs:
@@ -144,21 +152,21 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner) }}
     env:
       # Booleans only (secrets cannot appear in `if:`): whether a static
-      # private-repo token was passed, and whether the App can mint one.
+      # private-repo token was passed, and whether the clone App can mint one.
       LINT_HAS_STATIC_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN != '' || secrets.GH_READ_METACRAFT_PRIVATE_REPOS != '' }}
-      LINT_HAS_TOKEN_APP: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && (secrets.CI_TOKEN_PROVIDER_APP_ID != '' || vars.CI_TOKEN_PROVIDER_APP_ID != '') }}
+      LINT_HAS_TOKEN_APP: ${{ secrets.CI_CLONE_APP_KEY != '' && secrets.CI_CLONE_APP_ID != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.fetch-depth }}
 
-      - name: Mint a read-only token from the CI token-provider App
+      - name: Mint a read-only token from the clone App
         id: app-token
         if: env.LINT_HAS_STATIC_TOKEN != 'true' && env.LINT_HAS_TOKEN_APP == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_ID }}
+          private-key: ${{ secrets.CI_CLONE_APP_KEY }}
           owner: ${{ github.repository_owner }}
           permission-contents: read
 
