@@ -97,6 +97,7 @@
     ./terraform-ci-matrix.nix
     ./vm-automation-config-validation.nix
     ./vm-automation-darwin-builder-invocation.nix
+    ./vm-automation-max-install-time.nix
     ./vm-images-macos-release-mapping.nix
   ];
 }
