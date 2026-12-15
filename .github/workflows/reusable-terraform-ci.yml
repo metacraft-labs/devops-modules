@@ -928,7 +928,15 @@ jobs:
               with open(plan_path, encoding="utf-8") as handle:
                   plan = json.load(handle)
               for change in plan.get("resource_changes", []):
-                  actions = change.get("change", {}).get("actions", [])
+                  details = change.get("change", {})
+                  actions = details.get("actions", [])
+                  # A move or import with no attribute diff is a "no-op"
+                  # action that still rewrites state; count it before
+                  # skipping no-ops, as the sensitive-change gate reads these.
+                  if change.get("previous_address"):
+                      counts["to_move"] += 1
+                  if details.get("importing"):
+                      counts["to_import"] += 1
                   if actions == ["no-op"]:
                       continue
                   if "create" in actions:
@@ -939,8 +947,6 @@ jobs:
                       counts["to_destroy"] += 1
                   if actions == ["read"]:
                       counts["to_import"] += 1
-                  if change.get("previous_address"):
-                      counts["to_move"] += 1
 
           with open(output_path, "a", encoding="utf-8") as output:
               for key, value in counts.items():
@@ -1177,8 +1183,19 @@ jobs:
           nix shell --accept-flake-config --inputs-from "$GITHUB_WORKSPACE" nixpkgs#python3 --command \
             bash "$POLICY_RUNNER" "$POLICY_SCRIPT" "$PLAN_JSON" "${POLICY_ARGS[@]}"
 
+      # The label records that a person read a plan that can alter
+      # infrastructure, so key on the resource counts (like the destroy gate),
+      # not on -detailed-exitcode: an outputs-only plan exits 2 yet changes no
+      # resource. It is still applied; `changes` keeps driving that.
       - name: Sensitive-change gate
-        if: inputs.sensitive_change_label != '' && steps.plan.outputs.changes == 'true'
+        if: >-
+          inputs.sensitive_change_label != '' && (
+            steps.plan.outputs.to_add > 0 ||
+            steps.plan.outputs.to_change > 0 ||
+            steps.plan.outputs.to_destroy > 0 ||
+            steps.plan.outputs.to_move > 0 ||
+            steps.plan.outputs.to_import > 0
+          )
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

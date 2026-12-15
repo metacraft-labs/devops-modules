@@ -859,5 +859,18 @@
             python3 scripts/tests/test_reusable_terraform_provider_cache.py
             touch "$out"
           '';
+
+      # The sensitive-change gate fires on resource changes, not on an
+      # outputs-only plan that `-detailed-exitcode` still reports as a change.
+      checks.reusable-terraform-sensitive-change-gate =
+        pkgs.runCommand "reusable-terraform-sensitive-change-gate"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            cd ${../.}
+            python3 scripts/tests/test_reusable_terraform_sensitive_change_gate.py
+            touch "$out"
+          '';
     };
 }

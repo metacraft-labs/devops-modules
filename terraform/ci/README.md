@@ -50,6 +50,17 @@ The one fixed rule: the state key must match its sensitivity —
 for `sensitive`, where `<config>` is the root path minus the leading
 `terraform/`. This keeps sensitive state on an auditable key prefix.
 
+## PR-time sensitive-change gate
+
+With `sensitive_change_label` set, the credentialed plan fails unless the pull
+request carries that label whenever the plan adds, changes, destroys, moves or
+imports a resource, or defers a data-source read to apply (the `to_add`,
+`to_change`, `to_destroy`, `to_move` and `to_import` counts in the plan comment;
+a move or import with no attribute diff counts too). The label records that a person read a plan that can alter
+infrastructure, so a plan whose only changes are output values does not ask for
+it, although `tofu plan -detailed-exitcode` reports it as a change and the
+apply job still applies it to record the new output values in state.
+
 ## Apply-time destroy guard
 
 The PR-time gates (`allow-destroy`, `sensitive-change`) judge the plan of the
