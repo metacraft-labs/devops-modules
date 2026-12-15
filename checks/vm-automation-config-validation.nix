@@ -4,11 +4,10 @@
     { pkgs, lib, ... }:
     {
       # The runner's validation of a config against
-      # packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md. Its two
-      # cases are strict expected failures (unittest.expectedFailure): this
-      # check stays green while the runner ignores an undefined field and
-      # passes any modifier name through, and turns red once it refuses them
-      # (see the test's header). No VM: the subject is the parser.
+      # packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md: the runner
+      # refuses a command field its type does not define and a hotkey
+      # modifier outside the schema's list (see the test's header). No VM:
+      # the subject is the parser.
       checks = lib.optionalAttrs pkgs.stdenv.isLinux {
         vm-automation-config-validation =
           pkgs.runCommand "vm-automation-config-validation"

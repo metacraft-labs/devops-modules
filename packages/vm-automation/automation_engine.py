@@ -181,6 +181,25 @@ class UnattendedSetup:
             if self.vnc is not None:
                 self.vnc.disconnect()
 
+    # Modifier names a hotkey may use (YAML-AUTOMATION-SCHEMA.md, "Hotkeys").
+    HOTKEY_MODIFIERS = frozenset({'shift', 'ctrl', 'alt', 'cmd', 'meta', 'super'})
+
+    @staticmethod
+    def _reject_undefined_fields(cmd_type: str, params: Dict[str, Any],
+                                 defined: Tuple[str, ...]) -> None:
+        """Refuse a field the command type does not define (schema rule 3).
+
+        Without this, a misspelled or misplaced field (for example a
+        top-level ``xoffset`` on ``click``) is silently dropped and the
+        command runs with its default instead.
+        """
+        undefined = sorted(str(field) for field in params if field not in defined)
+        if undefined:
+            raise ValueError(
+                f"{cmd_type} does not define field(s) {', '.join(undefined)}; "
+                f"allowed: {', '.join(defined)}: {params}"
+            )
+
     def parse_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         """
         Parse a command into a structured command dict.
@@ -272,7 +291,11 @@ class UnattendedSetup:
                 # click: {text: "Agree", index: -1, offset: {x: 50, y: 0}}
                 if 'text' not in params:
                     raise ValueError(f"click command requires 'text' field: {params}")
+                self._reject_undefined_fields('click', params, ('text', 'index', 'offset'))
                 offset = params.get('offset', {})
+                if not isinstance(offset, dict):
+                    raise ValueError(f"click offset must be a dict with 'x' and 'y': {offset}")
+                self._reject_undefined_fields('click offset', offset, ('x', 'y'))
                 return {
                     'type': 'click',
                     'text': params['text'],
@@ -290,6 +313,7 @@ class UnattendedSetup:
                 raise ValueError(f"wait parameter must be a dict: {params}")
             if 'text' not in params:
                 raise ValueError(f"wait command requires 'text' field: {params}")
+            self._reject_undefined_fields('wait', params, ('text', 'timeout'))
             return {
                 'type': 'wait',
                 'text': params['text'],
@@ -302,6 +326,7 @@ class UnattendedSetup:
                 raise ValueError(f"click_at parameter must be a dict: {params}")
             if 'x' not in params or 'y' not in params:
                 raise ValueError(f"click_at requires 'x' and 'y' fields: {params}")
+            self._reject_undefined_fields('click_at', params, ('x', 'y'))
             return {
                 'type': 'click_at',
                 'x': params['x'],
@@ -316,6 +341,14 @@ class UnattendedSetup:
                 raise ValueError(f"hotkey requires 'key' and 'modifiers' fields: {params}")
             if not isinstance(params['modifiers'], list):
                 raise ValueError(f"hotkey modifiers must be a list: {params['modifiers']}")
+            self._reject_undefined_fields('hotkey', params, ('modifiers', 'key'))
+            unknown = [m for m in params['modifiers']
+                       if not isinstance(m, str) or m not in self.HOTKEY_MODIFIERS]
+            if unknown:
+                raise ValueError(
+                    f"hotkey modifier(s) {unknown} not in the allowed list "
+                    f"{sorted(self.HOTKEY_MODIFIERS)}: {params}"
+                )
             return {
                 'type': 'hotkey',
                 'modifiers': params['modifiers'],
@@ -328,6 +361,7 @@ class UnattendedSetup:
                 raise ValueError(f"move_mouse parameter must be a dict: {params}")
             if 'x' not in params or 'y' not in params:
                 raise ValueError(f"move_mouse requires 'x' and 'y' fields: {params}")
+            self._reject_undefined_fields('move_mouse', params, ('x', 'y'))
             return {
                 'type': 'move_mouse',
                 'x': params['x'],
