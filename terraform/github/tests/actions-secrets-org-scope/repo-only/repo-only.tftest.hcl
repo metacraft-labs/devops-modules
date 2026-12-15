@@ -1,4 +1,4 @@
-# Offline mock-provider gate for milestone G3, backward-compatible path: a
+# Mock-provider gate for milestone G3, backward-compatible path: a
 # repo-only caller (githubOwner + stateKey only, no deployment-fact params) must
 # still render a VALID config that plans cleanly. This is the exact scenario the
 # review proved broken — unconditional `value = null` fact outputs terranix
@@ -6,8 +6,11 @@
 # argument: value"). A clean plan here is the regression proof.
 #
 # The config under test is the terranix render of ./default.nix (produced into
-# this directory as config.tf.json before `tofu test` runs). No credentials, no
-# network: mock_provider + command = plan. Absence of the fact outputs from the
+# this directory as config.tf.json before `tofu test` runs). No credentials and
+# no GitHub API calls: mock_provider + command = plan. The mock does not supply
+# the provider executable: the gate's `tofu init` installs integrations/github
+# from registry.opentofu.org over the network unless the OpenTofu CLI
+# configuration names a provider mirror. Absence of the fact outputs from the
 # rendered config is asserted separately (jq) by the gate script, since a tofu
 # condition cannot reference an output that does not exist.
 mock_provider "github" {}
