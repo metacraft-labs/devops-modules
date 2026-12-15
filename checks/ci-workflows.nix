@@ -61,6 +61,22 @@
             touch "$out"
           '';
 
+      # Final Results reports a compute-mcl-ref that did not succeed, instead of
+      # running `print-table` with an empty mcl command.
+      checks.reusable-flake-checks-results-mcl-ref =
+        pkgs.runCommand "reusable-flake-checks-results-mcl-ref"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            BASH_BIN=${pkgs.bash}/bin/bash python3 ${../scripts/tests/test_reusable_flake_results_mcl_ref.py} ${flakeChecksWorkflow}
+            touch "$out"
+          '';
+
       # Selector input fixtures exercise the committed workflow expressions.
       # No network client or authentication response is mocked: GitHub evaluates
       # these same expressions in the live reusable workflow.
