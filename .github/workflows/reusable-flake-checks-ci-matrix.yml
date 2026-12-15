@@ -25,7 +25,7 @@ on:
         required: false
         type: string
       non-nix-runner:
-        description: 'JSON-encoded helper runner labels (comments, reference compute, and matrix planning)'
+        description: 'JSON-encoded helper runner labels (reference compute and matrix planning)'
         default: '["self-hosted","linux","x64"]'
         required: false
         type: string
@@ -233,7 +233,13 @@ jobs:
 
   post-initial-comment:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ fromJSON(inputs.non-nix-runner) }}
+    # Only the sticky-comment action runs here: actions/github-script calling
+    # the GitHub API, with no Nix, host store, kernel or topology need. So it
+    # takes the general self-hosted Linux class instead of `non-nix-runner`,
+    # which a caller may restrict for reference compute and matrix planning
+    # (e.g. bare-metal topology hosts); that restriction would only queue the
+    # comment behind scarce runners.
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
       issues: write
