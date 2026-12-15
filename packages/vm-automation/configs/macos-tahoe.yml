@@ -3,7 +3,7 @@
 
 # Unattended macOS Tahoe Setup Assistant Configuration
 #
-# This YAML config automates the macOS Tahoe (16.x) OOBE setup for creating
+# This YAML config automates the macOS Tahoe (26.x) OOBE setup for creating
 # reproducible VM images. Uses native YAML format for validation and IDE support.
 #
 # Usage:
