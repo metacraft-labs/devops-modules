@@ -5942,6 +5942,16 @@
             after = [ "garm.service" ];
             wants = [ "garm.service" ];
             wantedBy = [ "multi-user.target" ];
+            # A switch must not wait for this oneshot. It did: the switch
+            # restarted it and waited for it to finish, so a reconcile that
+            # failed on a transient provider error (an unreachable host) made
+            # every switch exit 4, and the deploy agent retried the deployment
+            # until its budget ran out (high-mem-server, 2026-12-09..10). The
+            # switch now leaves this unit alone and reloads
+            # garm-reconcile-kick, which queues a restart of it without
+            # waiting. It still runs at boot, and still retries and fails loudly
+            # on its own.
+            restartIfChanged = false;
 
             serviceConfig = {
               Type = "oneshot";
@@ -5976,6 +5986,25 @@
             unitConfig = {
               StartLimitIntervalSec = "120";
               StartLimitBurst = 6;
+            };
+          };
+
+          # Queues the reconcile after a switch that changed it, without holding
+          # the switch (see `restartIfChanged` above). A switch reloads this
+          # unit when the reconcile changes (`reloadTriggers`); its reload asks
+          # systemd to restart garm-reconcile and returns at once. Starting it
+          # at boot does nothing: garm-reconcile runs at boot by itself.
+          systemd.services.garm-reconcile-kick = mkIf rcfg.enable {
+            description = "Queue garm-reconcile after a configuration change without holding the switch";
+            wantedBy = [ "multi-user.target" ];
+            after = [ "garm.service" ];
+            reloadIfChanged = true;
+            reloadTriggers = [ reconcileScript ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = "${pkgs.coreutils}/bin/true";
+              ExecReload = "${pkgs.systemd}/bin/systemctl --no-block restart garm-reconcile.service";
             };
           };
 
