@@ -638,6 +638,14 @@ Resource keys and attribute shape match `governance.nix` exactly
 state and the targeted `github-bootstrap` secret flows are interchangeable
 between the two engines.
 
+It also refuses inconsistent id sets the way `governance.nix` does: a managed
+provider id with no rendered payload fails the render ("missing GitHub secret
+payload ids") instead of silently emitting no resource. Passing the optional
+reviewed `manifest` additionally refuses managed or payload ids that are not
+`manageWithTerraform` manifest secrets ("unknown managed GitHub secret ids",
+"unknown GitHub secret payload ids"). See
+[`tests/test-actions-secrets-payload-validation.sh`](./tests/test-actions-secrets-payload-validation.sh).
+
 ## `github-bootstrap` — GitHub Layer-0 driver
 
 Org-admin driver for the GitHub side of Layer 0: the CI-enabling repo settings

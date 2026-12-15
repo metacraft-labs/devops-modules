@@ -26,6 +26,21 @@
 # which refuses any config whose outputs do not carry expected_aws_account_id,
 # aws_region and github_access_check_repository (the "deployment facts"). Passing
 # them makes this engine emit the same output block mkGovernance does.
+#
+# Like governance.nix, the engine refuses to render inconsistent id sets rather
+# than silently managing fewer secrets than declared:
+#
+#   * every managed provider id must have a rendered payload
+#     ("missing GitHub secret payload ids"); and, when the reviewed `manifest`
+#     is passed (governance.nix's shape: `secrets` entries with providerId and
+#     manageWithTerraform),
+#   * every managed id must be a manageWithTerraform manifest secret
+#     ("unknown managed GitHub secret ids"), and
+#   * every payload id must be one too ("unknown GitHub secret payload ids").
+#
+# `manifest` defaults to null so callers that pass only managedDoc/payloadDoc
+# keep evaluating; for them only the missing-payload refusal applies, since
+# there is no reviewed id set to check the other two against.
 {
   githubOwner,
   stateKey,
@@ -41,15 +56,20 @@
     version = 1;
     payloads = { };
   },
+  manifest ? null,
 }:
 let
   inherit (builtins)
+    attrNames
     attrValues
+    concatStringsSep
     elem
     filter
+    hasAttr
     listToAttrs
     map
     replaceStrings
+    throw
     ;
 
   optionalAttrs = cond: attrs: if cond then attrs else { };
@@ -57,12 +77,36 @@ let
   resourceKey = value: "secret_${replaceStrings [ "/" ":" "." ] [ "_" "_" "_" ] value}";
 
   managedIds = managedDoc.providerIds or [ ];
-  payloads = payloadDoc.payloads or { };
+  requestedPayloads = payloadDoc.payloads or { };
+
+  # Same refusals, in the same words, as governance.nix. The manifest-based ones
+  # apply only when a manifest is passed.
+  eligibleSecrets =
+    if manifest == null then
+      [ ]
+    else
+      filter (secret: secret.manageWithTerraform or false) (manifest.secrets or [ ]);
+  manifestProviderIds = map (secret: secret.providerId) eligibleSecrets;
+  isUnknown = providerId: manifest != null && !(elem providerId manifestProviderIds);
+  unknownManagedIds = filter isUnknown managedIds;
+  unknownPayloadIds = filter isUnknown (attrNames requestedPayloads);
+  missingPayloadIds = filter (providerId: !(hasAttr providerId requestedPayloads)) managedIds;
+
+  payloads =
+    if unknownManagedIds != [ ] then
+      throw "unknown managed GitHub secret ids: ${concatStringsSep ", " unknownManagedIds}"
+    else if unknownPayloadIds != [ ] then
+      throw "unknown GitHub secret payload ids: ${concatStringsSep ", " unknownPayloadIds}"
+    else if missingPayloadIds != [ ] then
+      throw "missing GitHub secret payload ids: ${concatStringsSep ", " missingPayloadIds}"
+    else
+      requestedPayloads;
 
   # Enforced-managed payloads, split by provider resource. Repository-scoped
   # github_actions_secret and organization-scoped github_actions_organization_secret
   # are both handled here; environment/dependabot secrets and the Layer-0
-  # bootstrap secrets stay with their respective roots.
+  # bootstrap secrets stay with their respective roots. Every resource and count
+  # below reads `payloads`, so the refusals above fire on any render.
   managedPayloads = filter (p: elem p.providerId managedIds) (attrValues payloads);
 
   wantedRepository = filter (
