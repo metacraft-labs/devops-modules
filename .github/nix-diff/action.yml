@@ -1,0 +1,25 @@
+name: Nix diff GC roots
+description: >-
+  Root the derivations the nix-diff comparison reads, or release those roots.
+  The symlink lives under RUNNER_TEMP so the Nix daemon can resolve it.
+
+inputs:
+  mode:
+    description: 'root (default) or release'
+    required: false
+    default: root
+  attributes:
+    description: >-
+      YAML list from the discover step (displayName + attribute). Ignored
+      when mode is release.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ATTRIBUTES: ${{ inputs.attributes }}
+        NIX_DIFF_GC_MODE: ${{ inputs.mode }}
+      run: bash "$GITHUB_ACTION_PATH/root-gc-roots.sh"
