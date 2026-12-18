@@ -34,5 +34,6 @@
     ./virtualisation/desktop-vms.nix
     ./nix-topology
     ./alertmanager-fleet-routing
+    ./memory-protection
   ];
 }
