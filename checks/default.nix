@@ -30,6 +30,7 @@
     ./fleet-alerting.nix
     ./memory-protection-eval.nix
     ./memory-protection-exporter.nix
+    ./memory-protection-oomd.nix
     ./alertmanager-routing.nix
     ./fit-monitoring.nix
     ./fit-exporter-repos-env.nix
