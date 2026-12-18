@@ -1450,6 +1450,128 @@ unittest
     assert(restoreRuns == 2);
 }
 
+// A short Attic 502 window must not spend the per-manifest attempt budget, and
+// the next restore waits minutes (with jitter) instead of hitting the cache
+// again on the next poll. A 401 is a credential failure: it still consumes an
+// attempt and becomes terminal once the budget is spent. See
+// metacraft-labs/devops-modules#880.
+@("test_deploy_agent_transient_closure_restore_backs_off_without_spending_attempts")
+unittest
+{
+    import std.file : rmdirRecurse;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-restore-backoff");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto deniedState = base ~ ".denied-state";
+    auto manifestPath = base ~ ".manifest.json";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath])
+            if (path.exists) path.remove;
+        foreach (dir; [stateDir, deniedState])
+            if (dir.exists) dir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto desired = "/nix/store/11111111111111111111111111111111-system";
+    auto previous = "/nix/store/22222222222222222222222222222222-system";
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-restore-backoff",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: desired,
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    long clock = 1_700_000_000;
+    uint restoreRuns;
+    string restoreStderr =
+        "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 502\n"
+        ~ "response body:\n<html><head><title>502 Bad Gateway</title></head></html>\n";
+    ProcessResult fakeRun(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "restore-closure"])
+        {
+            restoreRuns++;
+            return ProcessResult(1, "", restoreStderr);
+        }
+        return ProcessResult(99, "", "unexpected command: " ~ command.join(" "));
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, previous ~ "\n", "");
+        return ProcessResult(1, "", "closure metadata unavailable");
+    }
+    auto deps = DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+        now: () => clock,
+    );
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = [manifestPath];
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.maxAttempts = 3;
+    args.restoreCommand = "restore-closure";
+    args.generationCommand = "current-generation";
+
+    // Three real HTTP 502 restores — each one after the previous backoff has
+    // elapsed — must leave the budget untouched and report a minutes-long backoff.
+    foreach (_; 0 .. 3)
+    {
+        auto runsBefore = restoreRuns;
+        assert(deployAgentImpl(args, deps) == 0);
+        assert(restoreRuns == runsBefore + 1);
+        auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+        assert(status["currentState"].str != "non-retryable", status.toString);
+        assert(status["currentState"].str == "deferred", status.toString);
+        assert(status["attempts"].integer == 0, status.toString);
+        assert(status["retryable"].boolean is true);
+        assert(status["errorCode"].str == "cache_restore_backoff", status.toString);
+        assert("backoffSeconds" in status.object, status.toString);
+        assert(status["backoffSeconds"].integer >= 60, status.toString);
+        assert("retryAt" in status.object, status.toString);
+        assert(status["retryAt"].integer == clock + status["backoffSeconds"].integer,
+            status.toString);
+
+        // A poll inside the window does not touch the cache and does not
+        // spend an attempt. The reported deadline stays put.
+        auto retryAt = status["retryAt"].integer;
+        clock += 30;
+        assert(clock < retryAt);
+        assert(deployAgentImpl(args, deps) == 0);
+        assert(restoreRuns == runsBefore + 1);
+        auto waiting = agentStatusPath(stateDir, "target").readText.parseJSON;
+        assert(waiting["currentState"].str == "deferred", waiting.toString);
+        assert(waiting["attempts"].integer == 0, waiting.toString);
+        assert(waiting["retryAt"].integer == retryAt, waiting.toString);
+        clock = retryAt;
+    }
+
+    // HTTP 401 still consumes an attempt, and at the budget it stays terminal.
+    args.stateDir = deniedState;
+    args.maxAttempts = 1;
+    restoreStderr =
+        "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 401\n"
+        ~ "401 Unauthorized\n";
+    assert(deployAgentImpl(args, deps) == 1);
+    auto denied = agentStatusPath(deniedState, "target").readText.parseJSON;
+    assert(denied["attempts"].integer == 1, denied.toString);
+    assert(denied["currentState"].str == "non-retryable", denied.toString);
+    assert(denied["retryable"].boolean is false);
+    assert(denied["errorCode"].str == "retry_budget_exhausted", denied.toString);
+}
+
 @("test_deploy_agent_reboot_required_keeps_the_retry_budget_and_converges_after_reboot")
 unittest
 {
