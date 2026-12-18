@@ -145,7 +145,7 @@ let
   ];
   monitors =
     sc: (sc.ManagedOOMMemoryPressure or "auto") == "kill" || (sc.ManagedOOMSwap or "auto") == "kill";
-  tmuxDropin = unitText "tmux-spawn-.scope";
+  tmuxDropin = cfg.userDropins."tmux-spawn-.scope" or "";
   useCgroups = config.nix.settings.use-cgroups or false;
 
   killSources = lib.concatMapStringsSep "\n" (
@@ -325,6 +325,16 @@ in
           as one. Gets a drop-in with OOMScoreAdjust=0 and ManagedOOMPreference=avoid.
         '';
       };
+    };
+
+    userDropins = mkOption {
+      type = types.attrsOf types.lines;
+      default = { };
+      internal = true;
+      description = ''
+        User-unit drop-ins this module ships (unit name -> drop-in text),
+        installed as <unit>.d/50-memory-protection.conf.
+      '';
     };
 
     agentHarborDaemon = {
@@ -590,36 +600,42 @@ in
       }
       // oomdKill;
     })
+    # User drop-ins ship as a package in systemd.packages, under their own
+    # file name, so they merge with however the host defines the unit (a
+    # NixOS systemd.user.services entry, a home-manager unit, or none yet).
     (mkIf cfg.tmux.spawnScopesInBackground {
-      systemd.user.units."tmux-spawn-.scope" = {
-        overrideStrategy = "asDropin";
-        text = ''
-          [Scope]
-          Slice=background.slice
-        '';
-      };
+      services.memory-protection.userDropins."tmux-spawn-.scope" = ''
+        [Scope]
+        Slice=background.slice
+      '';
     })
     (mkIf (cfg.tmux.serverUnit != null) {
-      systemd.user.units.${cfg.tmux.serverUnit} = {
-        overrideStrategy = "asDropin";
-        text = ''
-          [Service]
-          OOMScoreAdjust=0
-          ManagedOOMPreference=avoid
-        '';
-      };
+      services.memory-protection.userDropins.${cfg.tmux.serverUnit} = ''
+        [Service]
+        OOMScoreAdjust=0
+        ManagedOOMPreference=avoid
+      '';
     })
     (mkIf cfg.agentHarborDaemon.enable {
-      systemd.user.units."agent-harbor-daemon.service" = {
-        overrideStrategy = "asDropin";
-        text = ''
-          [Service]
-          MemoryHigh=${cfg.agentHarborDaemon.memoryHigh}
-          MemoryMax=${cfg.agentHarborDaemon.memoryMax}
-          MemorySwapMax=0
-          ManagedOOMPreference=avoid
-        '';
-      };
+      services.memory-protection.userDropins."agent-harbor-daemon.service" = ''
+        [Service]
+        MemoryHigh=${cfg.agentHarborDaemon.memoryHigh}
+        MemoryMax=${cfg.agentHarborDaemon.memoryMax}
+        MemorySwapMax=0
+        ManagedOOMPreference=avoid
+      '';
+    })
+    (mkIf (cfg.userDropins != { }) {
+      systemd.packages = [
+        (pkgs.runCommand "memory-protection-user-dropins" { } (
+          lib.concatStrings (
+            lib.mapAttrsToList (unit: text: ''
+              mkdir -p "$out/lib/systemd/user/${unit}.d"
+              cp ${pkgs.writeText "dropin.conf" text} "$out/lib/systemd/user/${unit}.d/50-memory-protection.conf"
+            '') cfg.userDropins
+          )
+        ))
+      ];
     })
 
     # ---- systemd-oomd ----------------------------------------------------

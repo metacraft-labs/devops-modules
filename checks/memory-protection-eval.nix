@@ -51,6 +51,10 @@ top@{ ... }:
 
       gpuProfile = {
         networking.hostName = "gpu-server-001";
+        # The host defines the tmux server unit itself; the module's drop-in
+        # must merge with it, not conflict (regression: it used to collide on
+        # systemd.user.units."tmux-server.service".overrideStrategy).
+        systemd.user.services.tmux-server.serviceConfig.ExecStart = "/run/current-system/sw/bin/tmux -D";
         services.memory-protection = {
           enable = true;
           hostProfile = {
@@ -164,7 +168,7 @@ top@{ ... }:
         };
         no-tmux-dropin-text = {
           expect = "tmux-spawn-.scope drop-in";
-          mod.systemd.user.units."tmux-spawn-.scope".text = lib.mkForce "[Scope]\n";
+          mod.services.memory-protection.userDropins."tmux-spawn-.scope" = lib.mkForce "[Scope]\n";
         };
       };
 
@@ -229,10 +233,7 @@ top@{ ... }:
             "MemoryMax"
             "MemorySwapMax"
           ]);
-        "tmux-spawn drop-in" = lib.hasInfix "Slice=background.slice" (utext "tmux-spawn-.scope");
-        "tmux server avoid" = lib.hasInfix "ManagedOOMPreference=avoid" (utext "tmux-server.service");
-        "tmux server 0" = lib.hasInfix "OOMScoreAdjust=0" (utext "tmux-server.service");
-        "ah daemon swap 0" = lib.hasInfix "MemorySwapMax=0" (utext "agent-harbor-daemon.service");
+        "host's own tmux-server unit kept" = lib.hasInfix "tmux -D" (utext "tmux-server.service");
         "oomd 15s" = lib.hasInfix "DefaultMemoryPressureDurationSec=15s" (etc "systemd/oomd.conf");
         "oomd 60%" = lib.hasInfix "DefaultMemoryPressureLimit=60%" (etc "systemd/oomd.conf");
         "user-.slice not monitored" = !(lib.hasInfix "ManagedOOM" (text "user-.slice"));
@@ -264,6 +265,8 @@ top@{ ... }:
           pkgs.runCommand "t_memory_protection_eval"
             {
               nativeBuildInputs = [ pkgs.jq ];
+              # The generated /etc/systemd/user tree (a cheap symlink farm).
+              userUnits = gpu.config.environment.etc."systemd/user".source;
               results = builtins.toJSON results;
               passAsFile = [ "results" ];
             }
@@ -294,6 +297,18 @@ top@{ ... }:
                   bad "mutation $name stayed GREEN (expected an assertion containing '$expect')"
                 fi
               done < <(jq -r '.mutationResults | to_entries[] | [.key, (.value.caught|tostring), .value.expect, (.value.failed|length|tostring)] | @tsv' "$r")
+
+              # User drop-ins as systemd will read them.
+              d=50-memory-protection.conf
+              grep -qx 'Slice=background.slice' "$userUnits/tmux-spawn-.scope.d/$d" || bad "tmux-spawn-.scope drop-in missing from the user unit tree"
+              grep -qx 'OOMScoreAdjust=0' "$userUnits/tmux-server.service.d/$d" || bad "tmux server OOMScoreAdjust=0 drop-in missing"
+              grep -qx 'ManagedOOMPreference=avoid' "$userUnits/tmux-server.service.d/$d" || bad "tmux server avoid drop-in missing"
+              grep -q 'tmux -D' "$userUnits/tmux-server.service" || bad "host's own tmux-server.service lost"
+              grep -qx 'MemorySwapMax=0' "$userUnits/agent-harbor-daemon.service.d/$d" || bad "agent-harbor-daemon drop-in missing"
+              grep -Rq 'ManagedOOMMemoryPressure=kill' "$userUnits/runquota.slice"* || bad "runquota.slice oomd kill missing from the tree"
+              ! grep -RqE '^Memory(High|Max|SwapMax)=' "$userUnits/background.slice"* || bad "background.slice carries a memory limit in the tree"
+              grep -Rq 'ManagedOOMMemoryPressure=kill' "$userUnits/background.slice"* || bad "background.slice oomd kill missing from the tree"
+              echo "ok   user unit tree"
 
               [ "$fail" = 0 ] || exit 1
               cp "$r" $out
