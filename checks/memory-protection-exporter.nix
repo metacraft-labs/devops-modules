@@ -76,6 +76,7 @@ _: {
               want 'memory_protection_host_pressure_seconds_total{kind="full"} 0.000007'
               want "memory_protection_oomd_kills_total{monitored=\"$u/runquota.slice\",slice=\"runquota\",uid=\"1003\",reason=\"memory_pressure\"} 2"
               want 'memory_protection_oomd_kills_total{monitored="builds.slice",slice="builds",uid="",reason="swap"} 1'
+              want "memory_protection_oomd_kills_total{monitored=\"$u/background.slice\",slice=\"background\",uid=\"1003\",reason=\"memory_pressure\"} 1"
               want 'memory_protection_guard_kills_total{source="runner-memory-guard"} 1'
 
               # Negative controls.
