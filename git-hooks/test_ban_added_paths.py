@@ -64,6 +64,30 @@ class BanAddedPathsTest(unittest.TestCase):
         git(self.repo, "add", rel)
         self.assertEqual(self.run_hook(rel), 1)
 
+    def test_recording_with_an_unusual_name_is_refused(self):
+        """Git C-quotes these names in line output; the ban must still match.
+
+        Non-ASCII is quoted by default (core.quotePath), and so are a tab, a
+        newline, `"` and `\\`; a leading space was lost to line stripping.
+        Each one let the recording through.  Windows cannot name most of these,
+        so only the non-ASCII case runs there.
+        """
+        names = ["rec/\u00e9t\u00e9.ct"]
+        if os.name != "nt":
+            names += [
+                "rec/tab\there.ct",
+                "rec/new\nline.ct",
+                'rec/quote".ct',
+                "rec/back\\slash.ct",
+                " rec/leading-space.ct",
+            ]
+        git(self.repo, "config", "core.quotePath", "true")
+        for rel in names:
+            with self.subTest(path=rel):
+                self.write(rel)
+                git(self.repo, "add", "--", rel)
+                self.assertEqual(self.run_hook(rel), 1)
+
     def test_recording_renamed_into_a_ct_path_is_refused(self):
         """`git mv` onto a `*.ct` path introduces a recording at that path.
 

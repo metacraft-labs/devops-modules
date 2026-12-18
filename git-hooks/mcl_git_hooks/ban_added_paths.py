@@ -116,15 +116,22 @@ def added_paths(cwd: str | None = None) -> set:
                 # A rename or a copy onto a banned path must stay an `A`.
                 "--no-renames",
                 "--diff-filter=A",
+                "-z",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
             cwd=cwd,
-        ).stdout.decode("utf-8", "replace")
+        ).stdout
     except (OSError, subprocess.CalledProcessError):
         return set()
-    return {line.strip() for line in out.splitlines() if line.strip()}
+    # `-z`, not lines.  Without it git C-quotes any path with a non-ASCII byte
+    # (core.quotePath defaults on), a tab, a newline, `"` or `\`, so
+    # `rec/\303\251.ct` in quotes never equals the `rec/é.ct` the hook
+    # framework passes, and the recording lands.  Stripping lines lost leading
+    # and trailing spaces the same way.  `os.fsdecode` decodes the way Python
+    # decoded argv, so undecodable bytes still compare equal.
+    return {os.fsdecode(p) for p in out.split(b"\0") if p}
 
 
 def main(argv=None) -> int:
