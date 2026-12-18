@@ -27,9 +27,6 @@ mkdir -p "$state" "$(dirname "$out")"
 tmp=$(mktemp "$out.XXXXXX.tmp")
 trap 'rm -f "$tmp"' EXIT
 
-# Escape a Prometheus label value.
-esc() { local v=${1//\\/\\\\}; v=${v//\"/\\\"}; printf '%s' "$v"; }
-
 # Labels for a cgroup path relative to the root: cgroup, slice (the unit name
 # without its suffix) and uid (the owning user manager, if any).
 labels() {
@@ -40,11 +37,13 @@ labels() {
   base=${base%.scope}
   case $base in lxc.payload.*) base=lxc.payload ;; esac
   if [[ $rel =~ user@([0-9]+)\.service ]]; then uid=${BASH_REMATCH[1]}; fi
-  printf 'cgroup="%s",slice="%s",uid="%s"' "$(esc "$rel")" "$(esc "$base")" "$uid"
+  local e=${rel//\\/\\\\} b=${base//\\/\\\\}
+  e=${e//\"/\\\"} b=${b//\"/\\\"}
+  L="cgroup=\"$e\",slice=\"$b\",uid=\"$uid\""
 }
 
-# A memory.{min,low,high,max,swap.max} value: "max" is +Inf.
-limit() { local v; v=$(cat "$1" 2>/dev/null) || return 0; [ "$v" = max ] && v=+Inf; printf '%s' "$v"; }
+# First line of a cgroup file into $REPLY, without forking; "max" becomes +Inf.
+val() { REPLY=; [ -r "$1" ] && read -r REPLY < "$1" 2>/dev/null; [ "$REPLY" = max ] && REPLY=+Inf; [ -n "$REPLY" ]; }
 
 {
   echo '# HELP memory_protection_cgroup_memory_bytes cgroup memory.current / memory.swap.current.'
@@ -68,24 +67,23 @@ limit() { local v; v=$(cat "$1" 2>/dev/null) || return 0; [ "$v" = max ] && v=+I
       rel=${dir#"$root"/}
       [ -z "${seen[$rel]:-}" ] || continue
       seen[$rel]=1
-      l=$(labels "$rel")
-      echo "memory_protection_cgroup_memory_bytes{$l,kind=\"ram\"} $(cat "$dir/memory.current")"
-      [ -f "$dir/memory.swap.current" ] \
-        && echo "memory_protection_cgroup_memory_bytes{$l,kind=\"swap\"} $(cat "$dir/memory.swap.current")"
+      labels "$rel"; l=$L
+      val "$dir/memory.current" && echo "memory_protection_cgroup_memory_bytes{$l,kind=\"ram\"} $REPLY"
+      val "$dir/memory.swap.current" && echo "memory_protection_cgroup_memory_bytes{$l,kind=\"swap\"} $REPLY"
       for k in min low high max swap.max; do
-        v=$(limit "$dir/memory.$k")
-        [ -n "$v" ] && echo "memory_protection_cgroup_limit_bytes{$l,kind=\"${k/./_}\"} $v"
+        val "$dir/memory.$k" && echo "memory_protection_cgroup_limit_bytes{$l,kind=\"${k/./_}\"} $REPLY"
       done
-      [ -f "$dir/memory.events" ] && awk -v l="$l" \
-        '{ printf "memory_protection_cgroup_events_total{%s,event=\"%s\"} %s\n", l, $1, $2 }' "$dir/memory.events"
-      [ -f "$dir/memory.pressure" ] && awk -v l="$l" '{
-          for (i = 2; i <= NF; i++) { split($i, kv, "=");
-            if (kv[1] == "avg10") printf "memory_protection_cgroup_pressure_avg10_ratio{%s,kind=\"%s\"} %.4f\n", l, $1, kv[2] / 100;
-            if (kv[1] == "total") printf "memory_protection_cgroup_pressure_seconds_total{%s,kind=\"%s\"} %.6f\n", l, $1, kv[2] / 1e6 } }' \
-        "$dir/memory.pressure"
-      [ -f "$dir/memory.stat" ] && awk -v l="$l" \
-        '$1 ~ /^(anon|file|shmem|pgscan|pgsteal|pgmajfault|workingset_refault_anon|workingset_refault_file)$/ {
-           printf "memory_protection_cgroup_stat{%s,field=\"%s\"} %s\n", l, $1, $2 }' "$dir/memory.stat"
+      # One awk for the three multi-line files.
+      awk -v l="$l" '
+        FILENAME ~ /memory\.events$/ { printf "memory_protection_cgroup_events_total{%s,event=\"%s\"} %s\n", l, $1, $2; next }
+        FILENAME ~ /memory\.pressure$/ {
+          for (i = 2; i <= NF; i++) { split($i, kv, "=")
+            if (kv[1] == "avg10") printf "memory_protection_cgroup_pressure_avg10_ratio{%s,kind=\"%s\"} %.4f\n", l, $1, kv[2] / 100
+            if (kv[1] == "total") printf "memory_protection_cgroup_pressure_seconds_total{%s,kind=\"%s\"} %.6f\n", l, $1, kv[2] / 1e6 }
+          next }
+        $1 ~ /^(anon|file|shmem|pgscan|pgsteal|pgmajfault|workingset_refault_anon|workingset_refault_file)$/ {
+          printf "memory_protection_cgroup_stat{%s,field=\"%s\"} %s\n", l, $1, $2 }' \
+        "$dir/memory.events" "$dir/memory.pressure" "$dir/memory.stat" 2>/dev/null || true
     done
   done <<< "${MP_CGROUP_GLOBS:-}"
 
@@ -122,14 +120,18 @@ jread() {
 }
 
 {
-  # systemd-oomd: "Killed <victim> due to memory pressure for <monitored> being ..."
-  #               "Killed <victim> due to swap used (...) / ... being ..."
+  # systemd-oomd, one line per kill:
+  #   systemd >= 258: "Marked /<victim> for killing due to memory pressure for /<monitored> being 84.88% > 60.00% ..."
+  #                   "Marked /<victim> for killing due to swap used (...) / total (...) being more than 90.00%"
+  #   older:          "Killed /sys/fs/cgroup/<victim> due to memory pressure for /sys/fs/cgroup/<monitored> being ..."
+  # Paths are normalised relative to the cgroup root.
   jread systemd-oomd.service cursor-oomd \
-    | awk '/^Killed / {
+    | awk '/^(Marked [^ ]+ for killing|Killed [^ ]+) due to / {
         reason = ($0 ~ / due to memory pressure /) ? "memory_pressure" : (($0 ~ / due to swap /) ? "swap" : "other")
         mon = ""
-        if (match($0, / for \/sys\/fs\/cgroup\/[^ ]+/)) mon = substr($0, RSTART + 20, RLENGTH - 20)
-        if (mon == "") { victim = $2; sub(/^\/sys\/fs\/cgroup\//, "", victim); n = split(victim, p, "/"); mon = (n > 1) ? substr(victim, 1, length(victim) - length(p[n]) - 1) : victim }
+        if (match($0, / for \/[^ ]+ being/)) mon = substr($0, RSTART + 5, RLENGTH - 11)
+        if (mon == "") { mon = $2; n = split(mon, p, "/"); mon = substr(mon, 1, length(mon) - length(p[n]) - 1) }
+        sub(/^\/sys\/fs\/cgroup/, "", mon); sub(/^\//, "", mon)
         print "oomd|" reason "|" mon }' >> "$counts.new" || true
 
   while IFS='|' read -r name unit regex; do

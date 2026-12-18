@@ -327,6 +327,29 @@ in
       };
     };
 
+    userManager = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Run user@.service (the systemd user manager) at oomScoreAdjust and
+          pin its services at serviceDefault (dotfiles user-manager-oom, OOM-AREQ1).
+          The manager's score is the floor its unprivileged children can reach:
+          at upstream's 100 a tmux server unit cannot go down to 0.
+        '';
+      };
+      oomScoreAdjust = mkOption {
+        type = types.int;
+        default = -100;
+        description = "OOMScoreAdjust of user@.service.";
+      };
+      serviceDefault = mkOption {
+        type = types.int;
+        default = 200;
+        description = "DefaultOOMScoreAdjust for user services (user.conf).";
+      };
+    };
+
     userDropins = mkOption {
       type = types.attrsOf types.lines;
       default = { };
@@ -424,7 +447,7 @@ in
         type = types.nullOr types.int;
         default = null;
         example = 60;
-        description = "rcupdate.rcu_cpu_stall_timeout and kernel.rcu_cpu_stall_timeout (§2.4 4A: 60 on GPU hosts).";
+        description = "rcupdate.rcu_cpu_stall_timeout kernel parameter, also written to /sys/module/rcupdate/parameters at boot (§2.4 4A: 60 on GPU hosts).";
       };
       softlockupPanic = mkOption {
         type = types.nullOr types.bool;
@@ -603,6 +626,23 @@ in
     # User drop-ins ship as a package in systemd.packages, under their own
     # file name, so they merge with however the host defines the unit (a
     # NixOS systemd.user.services entry, a home-manager unit, or none yet).
+    (mkIf cfg.userManager.enable {
+      systemd.services."user@".serviceConfig.OOMScoreAdjust = cfg.userManager.oomScoreAdjust;
+      systemd.user.extraConfig = ''
+        DefaultOOMScoreAdjust=${toString cfg.userManager.serviceDefault}
+      '';
+      # The unit change applies when a manager starts; NixOS never restarts
+      # user@ on a switch, so set the running managers too (as root).
+      system.activationScripts.memoryProtectionUserManagerOom.text = ''
+        for procs in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/init.scope/cgroup.procs; do
+          [ -r "$procs" ] || continue
+          while read -r pid; do
+            case "$(cat "/proc/$pid/comm" 2>/dev/null)" in systemd | "(sd-pam)") ;; *) continue ;; esac
+            echo ${toString cfg.userManager.oomScoreAdjust} > "/proc/$pid/oom_score_adj" 2>/dev/null || true
+          done < "$procs"
+        done
+      '';
+    })
     (mkIf cfg.tmux.spawnScopesInBackground {
       services.memory-protection.userDropins."tmux-spawn-.scope" = ''
         [Scope]
@@ -656,27 +696,36 @@ in
 
     # ---- kernel reclaim / deadlines --------------------------------------
     {
+      # mkDefault: a host that already sets one of these (high-mem-server's
+      # vm.swappiness, infra's GPU softlockup_panic) keeps its own value.
       boot.kernel.sysctl = {
-        "vm.panic_on_oom" = 0;
+        # Above mkDefault (NixOS test instrumentation sets mkDefault 2 = panic on
+        # any OOM), below a host's plain setting.
+        "vm.panic_on_oom" = lib.mkOverride 900 0;
       }
-      // lib.optionalAttrs (cfg.kernel.watermarkScaleFactor != null) {
-        "vm.watermark_scale_factor" = cfg.kernel.watermarkScaleFactor;
-      }
-      // lib.optionalAttrs (cfg.kernel.swappiness != null) {
-        "vm.swappiness" = cfg.kernel.swappiness;
-      }
-      // lib.optionalAttrs (cfg.kernel.rcuStallTimeout != null) {
-        "kernel.rcu_cpu_stall_timeout" = cfg.kernel.rcuStallTimeout;
-      }
-      // lib.optionalAttrs (cfg.kernel.softlockupPanic != null) {
-        "kernel.softlockup_panic" = if cfg.kernel.softlockupPanic then 1 else 0;
-      };
+      // lib.mapAttrs (_: mkDefault) (
+        lib.optionalAttrs (cfg.kernel.watermarkScaleFactor != null) {
+          "vm.watermark_scale_factor" = cfg.kernel.watermarkScaleFactor;
+        }
+        // lib.optionalAttrs (cfg.kernel.swappiness != null) {
+          "vm.swappiness" = cfg.kernel.swappiness;
+        }
+        // lib.optionalAttrs (cfg.kernel.softlockupPanic != null) {
+          "kernel.softlockup_panic" = if cfg.kernel.softlockupPanic then 1 else 0;
+        }
+      );
+      # There is no rcu_cpu_stall_timeout sysctl: the kernel parameter sets it at
+      # boot and the module parameter file applies it to the running kernel.
       boot.kernelParams = lib.optional (
         cfg.kernel.rcuStallTimeout != null
       ) "rcupdate.rcu_cpu_stall_timeout=${toString cfg.kernel.rcuStallTimeout}";
-      systemd.tmpfiles.rules = lib.optional (
-        cfg.kernel.mglruMinTtlMs != null
-      ) "w- /sys/kernel/mm/lru_gen/min_ttl_ms - - - - ${toString cfg.kernel.mglruMinTtlMs}";
+      systemd.tmpfiles.rules =
+        lib.optional (
+          cfg.kernel.mglruMinTtlMs != null
+        ) "w- /sys/kernel/mm/lru_gen/min_ttl_ms - - - - ${toString cfg.kernel.mglruMinTtlMs}"
+        ++
+          lib.optional (cfg.kernel.rcuStallTimeout != null)
+            "w- /sys/module/rcupdate/parameters/rcu_cpu_stall_timeout - - - - ${toString cfg.kernel.rcuStallTimeout}";
     }
     (mkIf (cfg.kernel.watchdogRuntime != null) {
       systemd.settings.Manager.RuntimeWatchdogSec = cfg.kernel.watchdogRuntime;
@@ -814,6 +863,13 @@ in
             cfg.userSlices.enable && monitors (config.systemd.user.slices.runquota.sliceConfig or { })
             || cfg.buildsSlice.services != [ ];
           message = "memory-protection: systemd-oomd monitors no workload cgroup (enable userSlices or list buildsSlice.services).";
+        }
+        {
+          assertion =
+            cfg.tmux.serverUnit == null
+            || cfg.userManager.enable && cfg.userManager.oomScoreAdjust <= 0
+            || (config.systemd.services."user@".serviceConfig.OOMScoreAdjust or 100) <= 0;
+          message = "memory-protection: the tmux server unit can only reach OOMScoreAdjust=0 if user@.service runs at <= 0 (enable userManager).";
         }
         {
           assertion = !cfg.tmux.spawnScopesInBackground || lib.hasInfix "Slice=background.slice" tmuxDropin;

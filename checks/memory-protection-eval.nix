@@ -158,6 +158,10 @@ top@{ ... }:
           expect = "must set hostProfile.sharedPool";
           mod.services.memory-protection.hostProfile.sharedPool = lib.mkForce false;
         };
+        tmux-server-without-user-manager = {
+          expect = "tmux server unit can only reach OOMScoreAdjust=0";
+          mod.services.memory-protection.userManager.enable = false;
+        };
         mglru-min-ttl = {
           expect = "min_ttl_ms must stay 0";
           mod.services.memory-protection.kernel.mglruMinTtlMs = 1000;
@@ -201,6 +205,24 @@ top@{ ... }:
         }
       ) mutations;
 
+      # A host with its own reclaim sysctls (high-mem-server sets vm.swappiness)
+      # must still evaluate, and keep its values.
+      sysctlOverride =
+        (evalHost {
+          imports = [ gpuProfile ];
+          boot.kernel.sysctl = {
+            "vm.swappiness" = 1;
+            "vm.watermark_scale_factor" = 50;
+            "kernel.softlockup_panic" = 1;
+            "vm.panic_on_oom" = 0;
+          };
+        }).config.boot.kernel.sysctl;
+      # NixOS test instrumentation sets vm.panic_on_oom = mkDefault 2; the policy's 0 must win.
+      panicOnOomVsDefault =
+        (evalHost {
+          imports = [ gpuProfile ];
+          boot.kernel.sysctl."vm.panic_on_oom" = lib.mkDefault 2;
+        }).config.boot.kernel.sysctl."vm.panic_on_oom";
       u = gpu.config.systemd.units;
       uu = gpu.config.systemd.user.units;
       text = n: u.${n}.text or "";
@@ -246,6 +268,16 @@ top@{ ... }:
         "softlockup_panic=0" = sysctl."kernel.softlockup_panic" == 0;
         "rcu stall 60 cmdline" =
           builtins.elem "rcupdate.rcu_cpu_stall_timeout=60" gpu.config.boot.kernelParams;
+        "rcu stall 60 live" =
+          builtins.elem "w- /sys/module/rcupdate/parameters/rcu_cpu_stall_timeout - - - - 60" gpu.config.systemd.tmpfiles.rules;
+        "panic_on_oom=0 beats mkDefault 2" = panicOnOomVsDefault == 0;
+        "user@ at -100" = lib.hasInfix "OOMScoreAdjust=-100" (text "user@.service");
+        "user services default 200" = lib.hasInfix "DefaultOOMScoreAdjust=200" (etc "systemd/user.conf");
+        "no rcu sysctl" = !(sysctl ? "kernel.rcu_cpu_stall_timeout");
+        "host sysctls win" =
+          sysctlOverride."vm.swappiness" == 1
+          && sysctlOverride."vm.watermark_scale_factor" == 50
+          && sysctlOverride."kernel.softlockup_panic" == 1;
         "zram priority above disk" = gpu.config.zramSwap.enable && gpu.config.zramSwap.priority == 100;
         "watchdog 120s" = gpu.config.systemd.settings.Manager.RuntimeWatchdogSec == "120s";
         "min_ttl_ms 0 tmpfile" =
