@@ -230,6 +230,26 @@ jobs:
           git remote set-url origin "$synthetic_origin"
           echo "Prepared synthetic origin/${base_ref} for nix-diff input overrides: $override_inputs"
 
+      # nix-diff-action evaluates each attribute, for the base and for this
+      # PR, with `nix path-info --derivation` and then reads those .drv files
+      # with dix. path-info keeps no permanent root, so on a shared store an
+      # automatic GC in between deletes a derivation and dix fails with "no
+      # such file or directory" (metacraft-labs/devops-modules#805). Root
+      # both sides first. The base side is evaluated from the same worktree
+      # path the action uses, because a `path:` flake's source depends on
+      # it; .github/nix-diff/root-gc-roots.sh says how. The helper is this
+      # called workflow's own file (`$/` resolves to the called repository at
+      # the running commit, not the caller checkout; runner >= 2.336.0).
+      # Indirect roots live under RUNNER_TEMP, which the daemon can resolve.
+      # .github/nix-diff/tests/gc-roots-test.sh collects a throwaway store
+      # between the root and the read, and again with the root step omitted.
+      - name: Root system derivations before the closure comparison
+        if: steps.discover.outputs.count != '0'
+        uses: $/.github/nix-diff
+        with:
+          attributes: ${{ steps.discover.outputs.attributes }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+
       - name: Diff NixOS system closures
         id: nix-diff-full
         if: steps.discover.outputs.count != '0'
@@ -275,3 +295,15 @@ jobs:
             (.format == "text" and has("text")) or (.format == "json" and has("report"))))' \
             <<<"$FALLBACK_DIFF" >/dev/null
           echo "nix-diff produced fallback output; treating artifact/comment publication failure as non-gating."
+
+      # Drop the roots from the step above once dix has read the closures,
+      # including when the comparison failed. The daemon's gcroots/auto
+      # entries point at these symlinks; removing them is what makes the
+      # derivations collectable again. RUNNER_TEMP is emptied between jobs,
+      # but a persistent runner should not hold the roots any longer than
+      # the job that needed them.
+      - name: Release nix-diff GC roots
+        if: always()
+        uses: $/.github/nix-diff
+        with:
+          mode: release
