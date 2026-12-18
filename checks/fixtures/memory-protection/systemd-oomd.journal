@@ -1,0 +1,3 @@
+Killed /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/runquota.slice/g/cap-1-1 due to memory pressure for /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/runquota.slice being 72.50% > 60.00% for > 15s with reclaim activity
+Killed /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/runquota.slice/g/cap-1-2 due to memory pressure for /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/runquota.slice being 80.00% > 60.00% for > 15s with reclaim activity
+Killed /sys/fs/cgroup/builds.slice/github-runner-x.service due to swap used (90%) / total (100%) being more than 90.00%

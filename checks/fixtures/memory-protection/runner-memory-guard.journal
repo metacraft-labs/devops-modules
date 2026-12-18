@@ -1,0 +1,2 @@
+stopping garm-abc: wrote 1 to /sys/fs/cgroup/lxc.payload.garm-abc/cgroup.kill
+unrelated line

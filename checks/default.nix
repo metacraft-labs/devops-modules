@@ -29,6 +29,8 @@
     ./garm-pools-cutover-complete.nix
     ./garm-capability-placement.nix
     ./fleet-alerting.nix
+    ./memory-protection-eval.nix
+    ./memory-protection-exporter.nix
     ./alertmanager-routing.nix
     ./fit-monitoring.nix
     ./fit-exporter-repos-env.nix
