@@ -52,6 +52,25 @@ let
         for c in chunks:
             c[0] ^= 1
   '';
+  # 75 logins, one per second; prints "ok <seconds>" or "fail" per login.
+  sshProbe = pkgs.writeShellScript "ssh-probe" ''
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        pkgs.openssh
+        pkgs.coreutils
+        pkgs.gawk
+      ]
+    }
+    for _ in $(seq 75); do
+      s=$(date +%s.%N)
+      if timeout 30 ssh -F /root/.ssh/config machine true </dev/null; then
+        echo "ok $(awk -v s="$s" -v e="$(date +%s.%N)" 'BEGIN{print e-s}')"
+      else
+        echo fail
+      fi
+      sleep 1
+    done
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "memory-protection-oomd";
@@ -90,9 +109,7 @@ pkgs.testers.runNixOSTest {
       };
       # The tmux server as a user service (OOM-AREQ1).
       systemd.user.services.tmux-server = {
-        # -vv: the server logs why a pane could not be moved to its own scope.
-        serviceConfig.ExecStart = "${pkgs.tmux}/bin/tmux -vv -D -S %t/tmux-test";
-        serviceConfig.WorkingDirectory = "%t";
+        serviceConfig.ExecStart = "${pkgs.tmux}/bin/tmux -D -S %t/tmux-test";
       };
 
       services.memory-protection = {
@@ -188,11 +205,8 @@ pkgs.testers.runNixOSTest {
         assert dt < 45, f"oomd kill took {dt:.1f}s (>= 45s)"
 
     with subtest("M2.1 host storm in background.slice: SSH stays reachable (p99 <= 5 s)"):
-        client.succeed(
-            "(for i in $(seq 75); do s=$(date +%s.%N); "
-            "if timeout 30 ssh machine true; then echo ok $(awk -v s=$s -v e=$(date +%s.%N) 'BEGIN{print e-s}'); else echo fail; fi; "
-            "sleep 1; done) > /tmp/probe.log 2>&1 &"
-        )
+        # A unit, not a `&` job of the driver's shell (that can wedge the driver).
+        client.succeed("systemd-run --unit=ssh-probe -p StandardOutput=file:/tmp/probe.log ${sshProbe}")
         machine.succeed(U + "systemd-run --user --slice=background.slice --unit=storm ${hog} 2600 24 random")
         t0 = time.monotonic()
         machine.wait_until_succeeds(U + "systemctl --user is-failed storm.service || ! " + U + "systemctl --user is-active storm.service", timeout=120)
@@ -253,6 +267,10 @@ pkgs.testers.runNixOSTest {
         assert client.succeed("ssh machine cat /proc/self/oom_score_adj").strip() == "0"
 
     with subtest("M2.4 tmux panes in background.slice/tmux-spawn-*.scope"):
+        # The drop-in itself: a transient tmux-spawn-*.scope that asks for
+        # app.slice (as tmux does) lands in background.slice.
+        machine.succeed(U + "systemd-run --user --scope -p Slice=app.slice --unit=tmux-spawn-dropin-check -- sleep 600 >/dev/null 2>&1 &")
+        machine.wait_until_succeeds(f"test -d {USER_SVC}/background.slice/tmux-spawn-dropin-check.scope", timeout=30)
         machine.succeed(U + "systemctl --user start tmux-server.service")
         machine.wait_until_succeeds("test -S /run/user/1000/tmux-test", timeout=30)
         srv = machine.succeed(U + "systemctl --user show -p MainPID --value tmux-server").strip()
@@ -261,10 +279,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed(U + "systemctl --user show -p ManagedOOMPreference --value tmux-server | grep -qx avoid")
         machine.succeed(U + "tmux -S /run/user/1000/tmux-test new-session -d -s pos 'sleep infinity'")
         pane = machine.wait_until_succeeds(U + "tmux -S /run/user/1000/tmux-test list-panes -t pos -F '#{pane_pid}'").strip()
+        # tmux moves the pane into its scope through a D-Bus job; wait for it.
+        machine.wait_until_succeeds(f"grep -q '/tmux-spawn-[^/]*\\.scope$' /proc/{pane}/cgroup", timeout=15)
         cg = machine.succeed(f"cat /proc/{pane}/cgroup").strip()
         print("positive pane cgroup:", cg)
-        print("tmux server env:", machine.succeed(f"tr '\\0' '\\n' < /proc/{srv}/environ | grep -E 'DBUS|XDG_RUNTIME' || true"))
-        print("tmux cgroup log:", machine.succeed("grep -h -iE 'cgroup|bus' /run/user/1000/tmux-server-*.log | tail -5 || true"))
         assert re.search(r"/background\.slice/tmux-spawn-[^/]+\.scope$", cg), cg
         assert adj(pane) == 0, f"pane at {adj(pane)}"
         # Negative control: override the drop-in's Slice at higher precedence.
@@ -275,6 +293,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(U + "systemctl --user daemon-reload")
         machine.succeed(U + "tmux -S /run/user/1000/tmux-test new-session -d -s neg 'sleep infinity'")
         pane2 = machine.wait_until_succeeds(U + "tmux -S /run/user/1000/tmux-test list-panes -t neg -F '#{pane_pid}'").strip()
+        machine.wait_until_succeeds(f"grep -q '/tmux-spawn-[^/]*\\.scope$' /proc/{pane2}/cgroup", timeout=15)
         cg2 = machine.succeed(f"cat /proc/{pane2}/cgroup").strip()
         print("negative-control pane cgroup:", cg2)
         assert "tmux-spawn-" in cg2 and "background.slice" not in cg2, cg2
