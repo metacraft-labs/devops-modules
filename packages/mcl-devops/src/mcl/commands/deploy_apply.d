@@ -712,6 +712,56 @@ void validateDurableManifest(
         "Durable latest-target state failed signature verification.");
 }
 
+// A failed closure restore is retryable only when the command's own output or
+// exit says the cache failure was transient: HTTP 5xx, a timeout, or a
+// connection reset. HTTP 4xx and anything unrecognised stay non-retryable:
+// those need a human. A 4xx anywhere in the output wins, so a credential or
+// missing-path failure is not retried because another line mentions a gateway
+// error. Exit status 124 is GNU timeout's "timed out" code. This only sets the
+// event's flag; retry budgets and backoff are decided elsewhere.
+private bool closureRestoreFailureRetryable(ProcessResult result)
+{
+    import std.algorithm : canFind, filter, splitter, startsWith;
+    import std.array : join;
+    import std.ascii : isWhite;
+    import std.regex : matchFirst, regex;
+    import std.string : toLower;
+
+    if (result.succeeded)
+        return false;
+
+    // Store paths, URLs and nix's quoted names say what was being fetched, not
+    // why it failed: a closure holding async-timeout, or a URL with 500 in it,
+    // must not make an unrelated failure look transient. Drop those words.
+    auto text = (result.stdout ~ "\n" ~ result.stderr)
+        .toLower
+        .splitter!isWhite
+        .filter!(word => word.length && !word.canFind('/') && !word.startsWith('\''))
+        .join(" ");
+
+    // '-' and '_' count as part of a word, so "connect-timeout" or
+    // "async-timeout-4.0.3" is a name, not a timeout report.
+    enum before = `(?:^|[^a-z0-9_-])`;
+    enum after = `(?:$|[^a-z0-9_-])`;
+    enum reasons = `(?:bad request|unauthorized|forbidden|not found|request time-?out`
+        ~ `|too many requests|internal server error|bad gateway|service unavailable`
+        ~ `|gateway time-?out)`;
+    bool reports(string pattern)
+    {
+        return !text.matchFirst(regex(before ~ pattern ~ after)).empty;
+    }
+    bool reportsHttpClass(char hundreds)
+    {
+        return reports(`(?:http(?: error)? ` ~ hundreds ~ `\d\d|` ~ hundreds ~ `\d\d ` ~ reasons ~ `)`);
+    }
+
+    if (reportsHttpClass('4'))
+        return false;
+    return reportsHttpClass('5')
+        || result.exitCode == 124
+        || reports(`(?:timeout|time-out|timed out|connection reset)`);
+}
+
 int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
 {
     import std.json : JSONOptions;
@@ -1067,7 +1117,8 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
         restore.succeeded ? "" : "Failed to restore deployment closure",
         "cache_restore_failed",
         restore.succeeded ? "" : restore.stderr.stderrSummary,
-        restoreMetadata);
+        restoreMetadata,
+        closureRestoreFailureRetryable(restore));
     if (!restore.succeeded)
     {
         markDeploymentState(args.stateDir, manifest, "failed", "Closure restore failed.");
@@ -1425,6 +1476,167 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
             "outcome": JSONValue(outcome),
         ]);
     return succeeded ? 0 : rebootRequired ? deployApplyRebootRequiredExitCode : 1;
+}
+
+// A short Attic outage (HTTP 5xx, a timeout, a connection reset) must be
+// recorded as retryable. HTTP 4xx and anything we do not recognise stay
+// non-retryable: those need a human, not another attempt. See
+// metacraft-labs/devops-modules#827.
+@("test_deploy_apply_classifies_transient_closure_restore_failures_as_retryable")
+unittest
+{
+    import std.algorithm : filter;
+    import std.array : array;
+    import std.conv : to;
+    import std.file : rmdirRecurse;
+    import std.json : JSONOptions;
+    import mcl.utils.deploy_manifest : ManifestSigningRequest, signManifest;
+    import mcl.utils.deployment_events : readDeploymentEvents;
+
+    auto base = uniqueDeployStateTestPath("deploy-apply-restore-retryable");
+    auto keyPath = base ~ ".ed25519";
+    auto manifestPath = base ~ ".manifest.json";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath])
+            if (path.exists) path.remove;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto publicKey = (keyPath ~ ".pub").readText.strip;
+    auto desired = "/nix/store/22222222222222222222222222222222-nixos-system-host";
+    auto previous = "/nix/store/11111111111111111111111111111111-nixos-system-host";
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-restore-retryable",
+        target: "host",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: desired,
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    static struct Sample
+    {
+        string name;
+        string stderr;
+        int exitCode;
+        bool retryable;
+    }
+    auto samples = [
+        Sample("http-502",
+            "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 502\n"
+            ~ "response body:\n<html><head><title>502 Bad Gateway</title></head></html>\n",
+            1, true),
+        Sample("http-500",
+            "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 500 Internal Server Error\n",
+            1, true),
+        Sample("http-503",
+            "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 503 Service Unavailable\n",
+            1, true),
+        Sample("http-401",
+            "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 401\n"
+            ~ "401 Unauthorized\n",
+            1, false),
+        Sample("http-403",
+            "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 403 Forbidden\n",
+            1, false),
+        Sample("http-404",
+            "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 404 Not Found\n",
+            1, false),
+        Sample("timeout",
+            "error: unable to download 'https://cache.example/nar/x.nar': curl error: Timeout was reached\n",
+            1, true),
+        Sample("timed-out",
+            "error: unable to download 'https://cache.example/nar/x.nar': Operation timed out after 300000 milliseconds\n",
+            1, true),
+        Sample("connection-reset",
+            "error: unable to download 'https://cache.example/nar/x.nar': Recv failure: Connection reset by peer\n",
+            1, true),
+        Sample("unrecognised",
+            "error: path '/nix/store/22222222222222222222222222222222-nixos-system-host' is not valid\n",
+            1, false),
+        Sample("timeout-exit", "", 124, true),
+        // Store path and URL names are not failure reports: a closure that
+        // contains async-timeout or a 500-page package must not turn an
+        // unrelated failure into a retryable one.
+        Sample("timeout-in-store-path",
+            "copying path '/nix/store/33333333333333333333333333333333-python3.12-async-timeout-4.0.3' "
+            ~ "from 'https://cache.example'...\n"
+            ~ "error: hash mismatch importing path "
+            ~ "'/nix/store/33333333333333333333333333333333-python3.12-async-timeout-4.0.3'\n",
+            1, false),
+        Sample("timeout-in-unquoted-name",
+            "building python3.12-async-timeout-4.0.3\n"
+            ~ "error: No space left on device\n",
+            1, false),
+        Sample("timeout-in-setting-name",
+            "warning: ignoring the client-specified setting 'connect-timeout'\n"
+            ~ "error: cannot open connection to remote store 'daemon': permission denied\n",
+            1, false),
+        Sample("5xx-in-url",
+            "error: unable to download 'https://cache.example/http 500/x.nar': hash mismatch\n",
+            1, false),
+        Sample("5xx-in-store-path",
+            "copying path '/nix/store/44444444444444444444444444444444-nginx-error-pages-502-bad-gateway' "
+            ~ "from 'https://cache.example'...\n"
+            ~ "error: signature verification failed\n",
+            1, false),
+        Sample("http-504-gateway-timeout",
+            "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 504\n"
+            ~ "<title>504 Gateway Time-out</title>\n",
+            1, true),
+        Sample("http-4xx-wins-over-5xx",
+            "warning: error: unable to download 'https://cache.example/nar/x.nar': HTTP error 500; retrying\n"
+            ~ "error: unable to download 'https://cache.example/nar/y.nar': HTTP error 403 Forbidden\n",
+            1, false),
+    ];
+
+    foreach (sample; samples)
+    {
+        auto stateDir = base ~ "." ~ sample.name ~ ".state";
+        auto eventLog = base ~ "." ~ sample.name ~ ".events.jsonl";
+        scope(exit)
+        {
+            if (stateDir.exists) stateDir.rmdirRecurse;
+            if (eventLog.exists) eventLog.remove;
+        }
+
+        ProcessResult fakeRun(string[] command)
+        {
+            if (command == ["/bin/sh", "-c", "current-generation"])
+                return ProcessResult(0, previous ~ "\n", "");
+            if (command == ["/bin/sh", "-c", "restore-closure"])
+                return ProcessResult(sample.exitCode, "", sample.stderr);
+            return ProcessResult(99, "", "unexpected command: " ~ command.join(" "));
+        }
+
+        DeployApplyArgs args;
+        args.manifest = manifestPath;
+        args.target = "host";
+        args.trustedManifestPublicKey = publicKey;
+        args.stateDir = stateDir;
+        args.eventLog = eventLog;
+        args.generationCommand = "current-generation";
+        args.restoreCommand = "restore-closure";
+
+        assert(deployApplyImpl(args, DeployApplyDependencies(
+            runProcess: &fakeRun,
+            queryProcess: (string[] command) => ProcessResult(1, "", "closure metadata unavailable"),
+        )) == 1, sample.name);
+
+        auto restores = readDeploymentEvents(eventLog)
+            .filter!(event => event["phase"].str == "agent-restore")
+            .array;
+        assert(restores.length == 1, sample.name);
+        assert(restores[0]["command"]["status"].str == "failed", sample.name);
+        assert(restores[0]["error"]["code"].str == "cache_restore_failed", sample.name);
+        assert(restores[0]["error"]["retryable"].boolean == sample.retryable,
+            sample.name ~ ": retryable="
+            ~ restores[0]["error"]["retryable"].boolean.to!string);
+    }
 }
 
 @("test_deploy_apply_rejects_ssh_original_command")
