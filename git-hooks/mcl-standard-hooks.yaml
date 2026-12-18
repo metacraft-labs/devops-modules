@@ -45,15 +45,21 @@
 # WHAT BOTH COMMITTED-BINARY HOOKS HAVE IN COMMON
 # ------------------------------------------------------------------------
 #
-# Both act on files a commit ADDS, never on files already tracked. Adopting the
-# set in a repo that already carries large blobs or recordings therefore does
-# not retroactively fail it — only new additions are refused. That is what makes
-# the requirement adoptable repo-by-repo instead of needing a flag day.
+# Both act on paths a commit newly introduces, never on files it only modifies.
+# Adopting the set in a repo that already carries large blobs or recordings
+# therefore does not retroactively fail it — editing an existing blob or
+# recording is still allowed. That is what makes the requirement adoptable
+# repo-by-repo instead of needing a flag day.
 # `check-added-large-files` gets that property from upstream intersecting its
 # candidates with `git diff --staged --diff-filter=A` (verified in
 # pre-commit-hooks 6.0.0, check_added_large_files.py + util.added_files);
 # `--enforce-all` is deliberately not passed and must not be added to "tighten"
-# it. `ban-added-ct-recordings` runs the same intersection itself.
+# it. `ban-added-ct-recordings` keeps the same modification exemption, but a
+# recording is banned by the path it lands on, so its candidate set is wider:
+# `git diff --staged --name-status --find-renames --find-copies
+# --diff-filter=ACR`, taking the DESTINATION of a rename or a copy. `git mv`
+# or a copy onto a `*.ct` path is a new recording, and `--diff-filter=A` alone
+# does not list that destination.
 
 minimum_pre_commit_version: '3.0.0'
 

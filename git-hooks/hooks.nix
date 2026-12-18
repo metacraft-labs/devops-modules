@@ -52,6 +52,14 @@ in
   # makes a 147-repo rollout safe, so do not add `--enforce-all` to "tighten"
   # it.
   #
+  # That `--diff-filter=A` intersection is upstream's, for THIS hook only.
+  # `ban-added-ct-recordings` does not use it. A recording is banned by the
+  # path it lands on, and `git mv` or a copy onto `*.ct` is a rename or a
+  # copy, not an add, so `--diff-filter=A` does not list the destination.
+  # The recording ban's candidate set is `--find-renames --find-copies
+  # --diff-filter=ACR` (the destination path); see that hook below and
+  # `mcl_git_hooks/ban_added_paths.py`.
+  #
   # `mkDefault` on `args`, not a bare list: git-hooks.nix types `args` as
   # `listOf str`, whose merge is CONCATENATION. A plain list here would append
   # to a consumer's own `--maxkb=1200` and leave argparse to take whichever
@@ -100,6 +108,13 @@ in
   # and the 19-of-20 measurement that justifies the rule live in ONE place (the
   # Python module's PRESETS table), so the flake entry and the committed YAML
   # entry cannot disagree about what the rule says.
+  #
+  # Candidate set: `git diff --staged --name-status --find-renames
+  # --find-copies --diff-filter=ACR`, and for an `R` or `C` record the path
+  # checked is the DESTINATION. A modification of a recording that is already
+  # tracked is not in that set, which is what keeps the flag-day property
+  # described on `check-added-large-files`. `--diff-filter=A` alone does not:
+  # a rename or a copy is not an add, so the destination would sail through.
   ban-added-ct-recordings = {
     enable = lib.mkDefault true;
     name = "ban added .ct recordings";

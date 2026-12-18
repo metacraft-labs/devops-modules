@@ -8,14 +8,33 @@ say about them is ``--preset`` / ``--message`` / ``--explain``.  So the `.ct`
 recording ban, and any future ban of the same shape, is configuration of this
 one implementation rather than a separate implementation.
 
-WHY "ADDED" AND NOT "CHANGED".  ``git diff --staged --diff-filter=A`` is the
-same set ``check-added-large-files`` intersects against, and for the same
-reason: a ban has to be switchable on in repos that ALREADY carry the banned
-content without making their every subsequent commit unlandable.  New additions
-are refused; the existing ones are a separate cleanup with its own sequencing.
-(Measured: blocktracer carries 55 committed recordings, codetracer-wasm-recorder
-26, codetracer 20.)  A ban that fired on modifications would be a flag day, and
-a flag day across 147 repos does not get rolled out, it gets reverted.
+WHY "ADDED" AND NOT "CHANGED".  The candidate set is the paths a commit newly
+introduces:
+
+    git diff --staged --name-status --find-renames --find-copies --diff-filter=ACR
+
+``A`` is an add.  ``R`` and ``C`` are a rename or a copy, and the path that
+counts is the DESTINATION (the last field of the name-status record).
+``git mv notes.txt rec.ct`` and a copy onto ``rec.ct`` both introduce a
+recording there, and ``--diff-filter=A`` lists neither once git has called the
+change a rename or a copy.  ``--find-renames`` and ``--find-copies`` are passed
+explicitly so that classification does not depend on a repo-local
+``diff.renames``.  With detection forced on, a rename is ``R`` and a copy of a
+file also staged in the same commit is ``C``; the filter keeps both, and the
+path kept is the destination.  Leaving detection to the config is how the hole
+opens: the default already detects renames, and ``copies`` turns that copy
+into ``C``, which ``A`` alone misses.  ``--find-copies-harder`` is deliberately
+not passed.  It scans every unmodified file, and a copy of an unmodified file
+is already an add.
+
+Modifications stay out of the set for the same reason ``check-added-large-files``
+intersects with ``git diff --staged --diff-filter=A``: a ban has to be
+switchable on in repos that ALREADY carry the banned content without making
+their every subsequent commit unlandable.  New paths are refused; the existing
+ones are a separate cleanup with its own sequencing.  (Measured: blocktracer
+carries 55 committed recordings, codetracer-wasm-recorder 26, codetracer 20.)
+A ban that fired on modifications would be a flag day, and a flag day across
+147 repos does not get rolled out, it gets reverted.
 
 WHY PYTHON AND NOT A SHELL SCRIPT.  Two independent reasons, both measured:
 
@@ -77,17 +96,27 @@ away.""",
 
 
 def added_paths(cwd: str | None = None) -> set:
-    """Paths with git status ``A`` in the index.
+    """Paths a commit newly introduces.
 
-    Returns an empty set (rather than raising) when git cannot answer, which
-    makes the hook fail *open* on a broken repo state instead of blocking every
-    commit with a traceback.  A ban that cannot be landed past is worse than one
-    that occasionally misses: the miss is caught at review, the unlandable repo
-    is caught by someone disabling the hook.
+    Adds, and the destination of a rename or a copy.  A path that is only
+    modified is absent, on purpose: see the module docstring.  Returns an
+    empty set (rather than raising) when git cannot answer, which makes the
+    hook fail *open* on a broken repo state instead of blocking every commit
+    with a traceback.  A ban that cannot be landed past is worse than one
+    that occasionally misses: the miss is caught at review, the unlandable
+    repo is caught by someone disabling the hook.
     """
     try:
         out = subprocess.run(
-            ["git", "diff", "--staged", "--name-only", "--diff-filter=A"],
+            [
+                "git",
+                "diff",
+                "--staged",
+                "--name-status",
+                "--find-renames",
+                "--find-copies",
+                "--diff-filter=ACR",
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -95,7 +124,21 @@ def added_paths(cwd: str | None = None) -> set:
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.CalledProcessError):
         return set()
-    return {line.strip() for line in out.splitlines() if line.strip()}
+    # name-status records, tab-separated:
+    #   A    <path>
+    #   R100 <old> <new>
+    #   C100 <old> <new>
+    # The last field is the destination.  For a rename or a copy that is the
+    # path the commit introduces; the source is a path that already existed.
+    introduced = set()
+    for line in out.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 2:
+            continue
+        dest = fields[-1].strip()
+        if dest:
+            introduced.add(dest)
+    return introduced
 
 
 def main(argv=None) -> int:
