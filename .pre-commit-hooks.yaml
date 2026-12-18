@@ -43,6 +43,8 @@
   # Both shapes. Measured, they are not interchangeable: every `.ct` in
   # codetracer is a FILE, so a pattern written as `\.ct/` matches zero of its
   # 20 recordings. A rule written with only one shape in mind does not fire.
+  # The `ct-recordings` preset carries the same regex (to recognise a move of
+  # an existing recording); a test keeps them equal.
   files: \.ct($|/)
   types: [file]
 

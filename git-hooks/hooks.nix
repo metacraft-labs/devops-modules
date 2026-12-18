@@ -101,11 +101,11 @@ in
   # Python module's PRESETS table), so the flake entry and the committed YAML
   # entry cannot disagree about what the rule says.
   #
-  # Candidate set: `git diff --staged --no-renames --diff-filter=A`, i.e. the
-  # same "added, not modified" intersection as `check-added-large-files`, but
-  # with rename detection off so that `git mv` or a copy onto a `*.ct` path
-  # counts as the add it is. Without `--no-renames` git reports it as `R`/`C`
-  # and `--diff-filter=A` waves the recording through.
+  # Candidate set: the same "added, not modified" intersection as
+  # `check-added-large-files`, plus what `--diff-filter=A` alone misses: a copy
+  # onto a `*.ct` path, and `git mv` of anything else onto one. Moving a
+  # recording the repo already carries is not an addition and is accepted.
+  # The script's docstring has the exact `git diff` query and why.
   ban-added-ct-recordings = {
     enable = lib.mkDefault true;
     name = "ban added .ct recordings";
@@ -115,7 +115,8 @@ in
     # (`foo.ct/payload`). Measured, these are not interchangeable — every
     # `.ct` in codetracer is a FILE, so codetracer's own `"\\.ct/"` exclude
     # pattern matches zero of its 20 recordings. A rule written with only one
-    # shape in mind is a rule that does not fire.
+    # shape in mind is a rule that does not fire. The `ct-recordings` preset
+    # carries the same regex (to recognise a move); a test keeps them equal.
     files = "\\.ct($|/)";
     types = [ "file" ];
   };

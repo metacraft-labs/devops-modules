@@ -54,9 +54,10 @@
 # candidates with `git diff --staged --diff-filter=A` (verified in
 # pre-commit-hooks 6.0.0, check_added_large_files.py + util.added_files);
 # `--enforce-all` is deliberately not passed and must not be added to "tighten"
-# it. `ban-added-ct-recordings` runs the same intersection itself, with
-# `--no-renames` added so that `git mv` or a copy onto a `*.ct` path is an add
-# rather than a rename or copy that `--diff-filter=A` would skip.
+# it. `ban-added-ct-recordings` runs the same intersection itself, and also
+# refuses a copy onto a `*.ct` path or `git mv` of anything else onto one,
+# which git stages as a copy or rename that `--diff-filter=A` would skip.
+# Moving a recording the repo already carries stays allowed.
 
 minimum_pre_commit_version: '3.0.0'
 
