@@ -19,7 +19,7 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
     currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
-    validateDurableManifest;
+    loadClosureRestoreBackoff, validateDurableManifest;
 import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
     manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
@@ -222,6 +222,8 @@ JSONValue agentStatusJson(
     string message,
     string errorCode = "",
     string observedTarget = "",
+    long retryAt = 0,
+    long backoffSeconds = 0,
 )
 {
     JSONValue[string] status = [
@@ -239,6 +241,10 @@ JSONValue agentStatusJson(
         status["errorCode"] = JSONValue(errorCode);
     if (observedTarget != "")
         status["observedTarget"] = JSONValue(observedTarget);
+    if (retryAt != 0)
+        status["retryAt"] = JSONValue(retryAt);
+    if (backoffSeconds != 0)
+        status["backoffSeconds"] = JSONValue(backoffSeconds);
 
     return JSONValue(status);
 }
@@ -255,6 +261,8 @@ JSONValue writeAgentStatus(
     string message,
     string errorCode = "",
     string observedTarget = "",
+    long retryAt = 0,
+    long backoffSeconds = 0,
 )
 {
     ensureDeployStateDirs(stateDir);
@@ -269,6 +277,8 @@ JSONValue writeAgentStatus(
         message,
         errorCode,
         observedTarget,
+        retryAt,
+        backoffSeconds,
     );
     auto path = agentStatusPath(stateDir, target);
     if (path.dirName != "" && !path.dirName.exists)
@@ -618,6 +628,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     bool alreadyCurrent;
     bool incompleteSwitch;
     bool incompleteSwitchBackoff;
+    bool retryableRestoreBackoff;
     auto result = deployApplyImpl(applyArgs, DeployApplyDependencies(
         runProcess: deps.runProcess,
         queryProcess: deps.queryProcess,
@@ -629,6 +640,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         onAlreadyCurrent: { alreadyCurrent = true; },
         onIncompleteSwitch: { incompleteSwitch = true; },
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
+        onRetryableRestoreBackoff: { retryableRestoreBackoff = true; },
         now: deps.now,
         bootId: deps.bootId,
     ));
@@ -643,6 +655,23 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
             "The desired generation is selected but its last switch did not complete; "
                 ~ "the switch retry is backing off.",
             "switch_incomplete_backoff");
+        writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+        return 0;
+    }
+
+    if (result == deployApplyDeferredExitCode && retryableRestoreBackoff)
+    {
+        // Same shape as an incomplete-switch backoff: deferred and retryable,
+        // and not an attempt. The budget stays for real deploy failures. The
+        // deadline is the one deploy-apply stored, minutes plus jitter.
+        auto backoff = loadClosureRestoreBackoff(args.stateDir, args.target);
+        auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+            "deferred", previousAttempts, args.maxAttempts, true,
+            "Closure restore failed with a transient cache error; the retry is backing off.",
+            "cache_restore_backoff",
+            "",
+            backoff.isNull ? 0 : backoff.get.retryAt,
+            backoff.isNull ? 0 : backoff.get.backoffSeconds);
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 0;
     }
