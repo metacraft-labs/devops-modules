@@ -712,6 +712,74 @@ void validateDurableManifest(
         "Durable latest-target state failed signature verification.");
 }
 
+// A failed closure restore is retryable only when the command's own output or
+// exit says the cache failure was transient: HTTP 5xx, a timeout, or a
+// connection reset. HTTP 4xx (401, 403, 404, and the rest of that class) and
+// anything unrecognised stay non-retryable. A 4xx anywhere in the output wins,
+// so a credential or missing-path failure is not retried because another line
+// mentions a gateway error. Exit status 124 is GNU timeout's "timed out" code.
+// Retry budgets and backoff are unchanged; this only sets the event flag.
+private bool closureRestoreFailureRetryable(ProcessResult result)
+{
+    import std.algorithm : canFind;
+    import std.ascii : isDigit;
+    import std.conv : to;
+    import std.string : indexOf, toLower;
+
+    if (result.succeeded)
+        return false;
+
+    bool boundedContains(string haystack, string needle)
+    {
+        long start = 0;
+        while (start < haystack.length)
+        {
+            auto index = haystack.indexOf(needle, start);
+            if (index < 0)
+                return false;
+            auto end = index + needle.length;
+            auto before = index == 0 || !haystack[index - 1].isDigit;
+            auto after = end >= haystack.length || !haystack[end].isDigit;
+            if (before && after)
+                return true;
+            start = index + 1;
+        }
+        return false;
+    }
+
+    bool mentionsHttpStatus(string output, int code)
+    {
+        auto digits = code.to!string;
+        return boundedContains(output, "http error " ~ digits)
+            || boundedContains(output, "http " ~ digits)
+            || boundedContains(output, digits ~ " bad gateway")
+            || boundedContains(output, digits ~ " internal server error")
+            || boundedContains(output, digits ~ " service unavailable")
+            || boundedContains(output, digits ~ " gateway timeout")
+            || boundedContains(output, digits ~ " unauthorized")
+            || boundedContains(output, digits ~ " forbidden")
+            || boundedContains(output, digits ~ " not found");
+    }
+
+    bool mentionsHttpClass(string output, int hundreds)
+    {
+        foreach (code; hundreds * 100 .. hundreds * 100 + 100)
+            if (mentionsHttpStatus(output, code))
+                return true;
+        return false;
+    }
+
+    auto output = (result.stdout ~ "\n" ~ result.stderr).toLower;
+    if (mentionsHttpClass(output, 4))
+        return false;
+    if (mentionsHttpClass(output, 5))
+        return true;
+    // "timeout" and "timed out" are the two spellings nix and curl use.
+    if (result.exitCode == 124 || output.canFind("timed out") || output.canFind("timeout"))
+        return true;
+    return output.canFind("connection reset");
+}
+
 int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
 {
     import std.json : JSONOptions;
@@ -1067,7 +1135,8 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
         restore.succeeded ? "" : "Failed to restore deployment closure",
         "cache_restore_failed",
         restore.succeeded ? "" : restore.stderr.stderrSummary,
-        restoreMetadata);
+        restoreMetadata,
+        !restore.succeeded && closureRestoreFailureRetryable(restore));
     if (!restore.succeeded)
     {
         markDeploymentState(args.stateDir, manifest, "failed", "Closure restore failed.");
