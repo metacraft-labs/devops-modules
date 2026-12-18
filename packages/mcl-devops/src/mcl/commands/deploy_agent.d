@@ -19,7 +19,7 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
     currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
-    validateDurableManifest;
+    ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest;
 import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
     manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
@@ -222,6 +222,7 @@ JSONValue agentStatusJson(
     string message,
     string errorCode = "",
     string observedTarget = "",
+    Nullable!ClosureRestoreBackoff restoreBackoff = Nullable!ClosureRestoreBackoff.init,
 )
 {
     JSONValue[string] status = [
@@ -239,6 +240,15 @@ JSONValue agentStatusJson(
         status["errorCode"] = JSONValue(errorCode);
     if (observedTarget != "")
         status["observedTarget"] = JSONValue(observedTarget);
+    // Only a closure-restore backoff carries these: when the cache is tried
+    // again (Unix seconds), the delay that chose it, and how many transient
+    // restore failures in a row led here.
+    if (!restoreBackoff.isNull)
+    {
+        status["retryAt"] = JSONValue(restoreBackoff.get.retryAt);
+        status["backoffSeconds"] = JSONValue(restoreBackoff.get.backoffSeconds);
+        status["restoreFailures"] = JSONValue(restoreBackoff.get.failures);
+    }
 
     return JSONValue(status);
 }
@@ -255,6 +265,7 @@ JSONValue writeAgentStatus(
     string message,
     string errorCode = "",
     string observedTarget = "",
+    Nullable!ClosureRestoreBackoff restoreBackoff = Nullable!ClosureRestoreBackoff.init,
 )
 {
     ensureDeployStateDirs(stateDir);
@@ -269,6 +280,7 @@ JSONValue writeAgentStatus(
         message,
         errorCode,
         observedTarget,
+        restoreBackoff,
     );
     auto path = agentStatusPath(stateDir, target);
     if (path.dirName != "" && !path.dirName.exists)
@@ -618,6 +630,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     bool alreadyCurrent;
     bool incompleteSwitch;
     bool incompleteSwitchBackoff;
+    bool retryableRestoreBackoff;
     auto result = deployApplyImpl(applyArgs, DeployApplyDependencies(
         runProcess: deps.runProcess,
         queryProcess: deps.queryProcess,
@@ -626,9 +639,11 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         durableLatestBound: true,
         retryIdempotentManifest: true,
         requireAlreadyCurrent: recoveryOnlyAtExhaustedBudget,
+        backOffRetryableRestore: true,
         onAlreadyCurrent: { alreadyCurrent = true; },
         onIncompleteSwitch: { incompleteSwitch = true; },
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
+        onRetryableRestoreBackoff: { retryableRestoreBackoff = true; },
         now: deps.now,
         bootId: deps.bootId,
     ));
@@ -643,6 +658,22 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
             "The desired generation is selected but its last switch did not complete; "
                 ~ "the switch retry is backing off.",
             "switch_incomplete_backoff");
+        writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+        return 0;
+    }
+
+    if (result == deployApplyDeferredExitCode && retryableRestoreBackoff)
+    {
+        // Same shape as an incomplete-switch backoff: deferred and retryable,
+        // and not an attempt. The budget stays for real deploy failures. The
+        // deadline is the one deploy-apply stored: minutes, doubling per
+        // consecutive transient failure up to an hour, plus jitter.
+        auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+            "deferred", previousAttempts, args.maxAttempts, true,
+            "Closure restore failed with a transient cache error; the retry is backing off.",
+            "cache_restore_backoff",
+            "",
+            loadClosureRestoreBackoff(args.stateDir, args.target));
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 0;
     }
@@ -1448,6 +1479,258 @@ unittest
     assert(status["attempts"].integer == 2);
     assert(status["errorCode"].str == "retry_budget_exhausted");
     assert(restoreRuns == 2);
+}
+
+// A short Attic 502 window must not spend the per-manifest attempt budget, and
+// the next restore waits minutes (with jitter) instead of hitting the cache
+// again on the next poll. A 401 is a credential failure: it still consumes an
+// attempt and becomes terminal once the budget is spent. See
+// metacraft-labs/devops-modules#880.
+@("test_deploy_agent_transient_closure_restore_backs_off_without_spending_attempts")
+unittest
+{
+    import std.file : rmdirRecurse;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-restore-backoff");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto deniedState = base ~ ".denied-state";
+    auto manifestPath = base ~ ".manifest.json";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath])
+            if (path.exists) path.remove;
+        foreach (dir; [stateDir, deniedState])
+            if (dir.exists) dir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto desired = "/nix/store/11111111111111111111111111111111-system";
+    auto previous = "/nix/store/22222222222222222222222222222222-system";
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-restore-backoff",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: desired,
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    long clock = 1_700_000_000;
+    uint restoreRuns;
+    string restoreStderr =
+        "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 502\n"
+        ~ "response body:\n<html><head><title>502 Bad Gateway</title></head></html>\n";
+    ProcessResult fakeRun(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "restore-closure"])
+        {
+            restoreRuns++;
+            return ProcessResult(1, "", restoreStderr);
+        }
+        return ProcessResult(99, "", "unexpected command: " ~ command.join(" "));
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, previous ~ "\n", "");
+        return ProcessResult(1, "", "closure metadata unavailable");
+    }
+    auto deps = DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+        now: () => clock,
+    );
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = [manifestPath];
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.maxAttempts = 3;
+    args.restoreCommand = "restore-closure";
+    args.generationCommand = "current-generation";
+
+    // Three real HTTP 502 restores, each one after the previous backoff has
+    // elapsed, leave the budget untouched and report a backoff that starts at
+    // two minutes and doubles: [2, 4), [4, 8), [8, 16) minutes.
+    foreach (i; 0 .. 3)
+    {
+        auto runsBefore = restoreRuns;
+        assert(deployAgentImpl(args, deps) == 0);
+        assert(restoreRuns == runsBefore + 1);
+        auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+        assert(status["currentState"].str != "non-retryable", status.toString);
+        assert(status["currentState"].str == "deferred", status.toString);
+        assert(status["attempts"].integer == 0, status.toString);
+        assert(status["retryable"].boolean is true);
+        assert(status["errorCode"].str == "cache_restore_backoff", status.toString);
+        assert(status["restoreFailures"].integer == i + 1, status.toString);
+        auto nominal = 120L << i;
+        assert(status["backoffSeconds"].integer >= nominal, status.toString);
+        assert(status["backoffSeconds"].integer < 2 * nominal, status.toString);
+        assert(status["retryAt"].integer == clock + status["backoffSeconds"].integer,
+            status.toString);
+
+        // A poll inside the window does not touch the cache and does not
+        // spend an attempt. The reported deadline stays put.
+        auto retryAt = status["retryAt"].integer;
+        clock += 60;
+        assert(clock < retryAt);
+        assert(deployAgentImpl(args, deps) == 0);
+        assert(restoreRuns == runsBefore + 1);
+        auto waiting = agentStatusPath(stateDir, "target").readText.parseJSON;
+        assert(waiting["currentState"].str == "deferred", waiting.toString);
+        assert(waiting["attempts"].integer == 0, waiting.toString);
+        assert(waiting["retryAt"].integer == retryAt, waiting.toString);
+        clock = retryAt;
+    }
+
+    // HTTP 401 still consumes an attempt, and at the budget it stays terminal.
+    args.stateDir = deniedState;
+    args.maxAttempts = 1;
+    restoreStderr =
+        "error: unable to download 'https://cache.metacraft-labs.com/nar/x.nar': HTTP error 401\n"
+        ~ "401 Unauthorized\n";
+    assert(deployAgentImpl(args, deps) == 1);
+    auto denied = agentStatusPath(deniedState, "target").readText.parseJSON;
+    assert(denied["attempts"].integer == 1, denied.toString);
+    assert(denied["currentState"].str == "non-retryable", denied.toString);
+    assert(denied["retryable"].boolean is false);
+    assert(denied["errorCode"].str == "retry_budget_exhausted", denied.toString);
+    assert(("retryAt" in denied.object) is null, denied.toString);
+}
+
+// Transient and hard restore failures interleave: only the hard ones (4xx,
+// unrecognised) spend attempts, a hard failure ends the transient streak so
+// the next 502 backs off from two minutes again, and a restore that succeeds
+// clears the backoff and converges. See metacraft-labs/devops-modules#880.
+@("test_deploy_agent_mixed_closure_restore_failures_spend_only_hard_attempts")
+unittest
+{
+    import std.file : rmdirRecurse;
+    import mcl.commands.deploy_apply : nixosSwitchCommand;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-restore-mixed");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto manifestPath = base ~ ".manifest.json";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath])
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto desired = "/nix/store/33333333333333333333333333333333-nixos-system-host";
+    auto previous = "/nix/store/44444444444444444444444444444444-nixos-system-host";
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-restore-mixed",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: desired,
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    enum http502 =
+        "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 502\n";
+    enum http401 =
+        "error: unable to download 'https://cache.example/nar/x.nar': HTTP error 401\n";
+    long clock = 1_700_000_000;
+    string running = previous;
+    string restoreOutcome;
+    uint restoreRuns;
+    auto switchCommand = nixosSwitchCommand(base ~ ".profile", desired);
+    ProcessResult fakeRun(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "restore-closure"])
+        {
+            restoreRuns++;
+            return restoreOutcome == "" ? ProcessResult(0, "", "")
+                : ProcessResult(1, "", restoreOutcome);
+        }
+        if (command == ["/bin/sh", "-c", switchCommand])
+            running = desired;
+        return ProcessResult(0, "", "");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, running ~ "\n", "");
+        return ProcessResult(0, "{}", "");
+    }
+    auto deps = DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+        now: () => clock,
+    );
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = [manifestPath];
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.maxAttempts = 2;
+    args.restoreCommand = "restore-closure";
+    args.generationCommand = "current-generation";
+    args.systemProfile = base ~ ".profile";
+    args.noDetachSwitch = true;
+
+    JSONValue run(string outcome, int expectedExit)
+    {
+        restoreOutcome = outcome;
+        assert(deployAgentImpl(args, deps) == expectedExit);
+        return agentStatusPath(stateDir, "target").readText.parseJSON;
+    }
+    void expectBackoff(JSONValue status, long attempts, long restoreFailures)
+    {
+        assert(status["currentState"].str == "deferred", status.toString);
+        assert(status["errorCode"].str == "cache_restore_backoff", status.toString);
+        assert(status["attempts"].integer == attempts, status.toString);
+        assert(status["restoreFailures"].integer == restoreFailures, status.toString);
+        auto nominal = 120L << (restoreFailures - 1);
+        assert(status["backoffSeconds"].integer >= nominal, status.toString);
+        assert(status["backoffSeconds"].integer < 2 * nominal, status.toString);
+        clock = status["retryAt"].integer;
+    }
+
+    // 502, 502: two transient failures, no attempt spent, the backoff grows.
+    expectBackoff(run(http502, 0), 0, 1);
+    expectBackoff(run(http502, 0), 0, 2);
+
+    // 401: a hard failure spends the first attempt and ends the streak.
+    auto denied = run(http401, 1);
+    assert(denied["currentState"].str == "failed", denied.toString);
+    assert(denied["attempts"].integer == 1, denied.toString);
+    assert(("restoreFailures" in denied.object) is null, denied.toString);
+    assert(loadClosureRestoreBackoff(stateDir, "target").isNull);
+
+    // 502 again: back to a two-minute backoff, still one attempt spent, and the
+    // next run is not held back by the 401.
+    expectBackoff(run(http502, 0), 1, 1);
+
+    // The cache recovers: the restore succeeds, the deployment converges with
+    // one attempt spent, and no backoff is left behind.
+    auto runsBefore = restoreRuns;
+    auto converged = run("", 0);
+    assert(restoreRuns == runsBefore + 1);
+    assert(converged["currentState"].str == "succeeded", converged.toString);
+    assert(converged["attempts"].integer == 2, converged.toString);
+    assert(("retryAt" in converged.object) is null, converged.toString);
+    assert(loadClosureRestoreBackoff(stateDir, "target").isNull);
+    assert(running == desired);
 }
 
 @("test_deploy_agent_reboot_required_keeps_the_retry_budget_and_converges_after_reboot")

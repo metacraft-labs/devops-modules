@@ -270,6 +270,14 @@ struct DeployApplyDependencies
     void delegate() onIncompleteSwitch;
     // Called when an incomplete-switch retry is deferred by its backoff.
     void delegate() onIncompleteSwitchBackoff;
+    // Opt-in for callers that own a retry loop (deploy-agent): a transient
+    // closure-restore failure defers the apply (exit 75) behind a backoff kept
+    // in the state directory, and a run inside that backoff does not touch the
+    // cache. Without it a transient failure fails the apply with exit 1.
+    bool backOffRetryableRestore;
+    // Called when a transient closure-restore failure is deferred by its
+    // backoff. The failure is retryable and must not consume an apply attempt.
+    void delegate() onRetryableRestoreBackoff;
     // Test seams; null uses the wall clock and the kernel boot id.
     long delegate() now;
     string delegate() bootId;
@@ -717,8 +725,10 @@ void validateDurableManifest(
 // connection reset. HTTP 4xx and anything unrecognised stay non-retryable:
 // those need a human. A 4xx anywhere in the output wins, so a credential or
 // missing-path failure is not retried because another line mentions a gateway
-// error. Exit status 124 is GNU timeout's "timed out" code. This only sets the
-// event's flag; retry budgets and backoff are decided elsewhere.
+// error. Exit status 124 is GNU timeout's "timed out" code. When the caller
+// opts in (deploy-agent, through backOffRetryableRestore), a retryable result
+// defers the apply behind a jittered backoff instead of failing it, so it does
+// not spend an attempt. A direct deploy-apply still fails with exit 1.
 private bool closureRestoreFailureRetryable(ProcessResult result)
 {
     import std.algorithm : canFind, filter, splitter, startsWith;
@@ -760,6 +770,167 @@ private bool closureRestoreFailureRetryable(ProcessResult result)
     return reportsHttpClass('5')
         || result.exitCode == 124
         || reports(`(?:timeout|time-out|timed out|connection reset)`);
+}
+
+// How long a transient closure-restore failure waits before the cache is
+// tried again. Retries in #827 came 11 seconds apart and burned the deploy
+// budget, so the first wait is two minutes, and it doubles with each
+// consecutive transient failure up to one hour. A cache that stays broken is
+// then polled at most about once an hour, not forever every few minutes,
+// while each failed restore still emits a `cache_restore_failed` event for
+// alerting. On top of the nominal delay comes up to the same again in jitter,
+// derived from the host and the moment of the failure, so a fleet that misses
+// the cache together does not come back together. The jitter is a pure
+// function of its inputs: tests drive it through the injected clock.
+enum long closureRestoreBackoffBaseSeconds = 2 * 60;
+enum long closureRestoreBackoffCapSeconds = 60 * 60;
+
+struct ClosureRestoreBackoff
+{
+    long retryAt;
+    long backoffSeconds;
+    // Consecutive transient restore failures, reset by a successful restore or
+    // a non-retryable failure.
+    long failures;
+}
+
+long closureRestoreBackoffNominalSeconds(long failures)
+{
+    long delay = closureRestoreBackoffBaseSeconds;
+    foreach (_; 1 .. failures)
+    {
+        if (delay >= closureRestoreBackoffCapSeconds)
+            break;
+        delay *= 2;
+    }
+    return delay < closureRestoreBackoffCapSeconds ? delay : closureRestoreBackoffCapSeconds;
+}
+
+long closureRestoreBackoffSeconds(string target, long now, long failures)
+{
+    import std.conv : to;
+
+    auto nominal = closureRestoreBackoffNominalSeconds(failures);
+    uint hash = 2166136261;
+    foreach (c; target ~ ":" ~ now.to!string ~ ":" ~ failures.to!string)
+        hash = (hash ^ c) * 16777619;
+    return nominal + hash % nominal;
+}
+
+// The stored deadline holds only while it is no further away than the delay
+// that produced it. A clock that stepped backwards (a host booting without a
+// working RTC) must not keep the host off the cache until the old deadline.
+private bool closureRestoreBackoffPending(ClosureRestoreBackoff backoff, long now)
+{
+    return now < backoff.retryAt && backoff.retryAt - now <= backoff.backoffSeconds;
+}
+
+private string closureRestoreBackoffPath(string stateDir, string target)
+{
+    import std.path : buildPath;
+
+    return stateDir.buildPath("cache-restore-backoff", safeTargetName(target) ~ ".json");
+}
+
+Nullable!ClosureRestoreBackoff loadClosureRestoreBackoff(string stateDir, string target)
+{
+    import std.file : exists, readText;
+    import std.json : parseJSON;
+
+    auto path = closureRestoreBackoffPath(stateDir, target);
+    if (!path.exists)
+        return Nullable!ClosureRestoreBackoff.init;
+    try
+    {
+        auto json = path.readText.parseJSON;
+        return Nullable!ClosureRestoreBackoff(ClosureRestoreBackoff(
+            retryAt: json["retryAt"].integer,
+            backoffSeconds: json["backoffSeconds"].integer,
+            failures: "failures" in json.object ? json["failures"].integer : 0,
+        ));
+    }
+    catch (Exception)
+    {
+        // An unreadable marker must not pin the host off the cache forever.
+        return Nullable!ClosureRestoreBackoff.init;
+    }
+}
+
+private void writeClosureRestoreBackoff(
+    string stateDir,
+    string target,
+    ClosureRestoreBackoff backoff,
+)
+{
+    import std.file : exists, mkdirRecurse, remove, rename, setAttributes, write;
+    import std.json : JSONOptions, JSONValue;
+    import std.path : dirName;
+    import std.uuid : randomUUID;
+
+    auto path = closureRestoreBackoffPath(stateDir, target);
+    mkdirRecurse(path.dirName);
+    auto temporary = path ~ ".tmp-" ~ randomUUID.toString;
+    scope(failure)
+        if (temporary.exists)
+            temporary.remove;
+    temporary.write(JSONValue([
+        "target": JSONValue(target),
+        "retryAt": JSONValue(backoff.retryAt),
+        "backoffSeconds": JSONValue(backoff.backoffSeconds),
+        "failures": JSONValue(backoff.failures),
+    ]).toString(JSONOptions.doNotEscapeSlashes));
+    version (Posix)
+        temporary.setAttributes(416);
+    temporary.rename(path);
+}
+
+private void removeClosureRestoreBackoff(string stateDir, string target)
+{
+    import std.file : exists, remove;
+
+    auto path = closureRestoreBackoffPath(stateDir, target);
+    if (path.exists)
+        path.remove;
+}
+
+@("test_closure_restore_backoff_doubles_from_minutes_caps_at_an_hour_and_jitters")
+unittest
+{
+    import std.algorithm : sort, uniq;
+    import std.array : array;
+    import std.conv : to;
+
+    assert(closureRestoreBackoffNominalSeconds(1) == 120);
+    assert(closureRestoreBackoffNominalSeconds(2) == 240);
+    assert(closureRestoreBackoffNominalSeconds(3) == 480);
+    assert(closureRestoreBackoffNominalSeconds(6) == 3600);
+    assert(closureRestoreBackoffNominalSeconds(1000) == 3600);
+
+    enum now = 1_700_000_000;
+    foreach (failures; [1L, 2, 3, 5, 6, 40])
+    {
+        auto nominal = closureRestoreBackoffNominalSeconds(failures);
+        long[] delays;
+        foreach (i; 0 .. 32)
+        {
+            auto host = "host-" ~ i.to!string;
+            auto delay = closureRestoreBackoffSeconds(host, now, failures);
+            assert(delay >= nominal && delay < 2 * nominal, host);
+            // Deterministic for the same host, moment and failure count.
+            assert(delay == closureRestoreBackoffSeconds(host, now, failures));
+            delays ~= delay;
+        }
+        // Hosts that failed in the same second do not come back together.
+        assert(delays.sort.uniq.array.length >= 24, failures.to!string);
+    }
+
+    // A deadline further away than its own delay is a clock that went
+    // backwards, and does not hold the host off the cache.
+    auto backoff = ClosureRestoreBackoff(retryAt: now + 300, backoffSeconds: 300, failures: 2);
+    assert(closureRestoreBackoffPending(backoff, now));
+    assert(closureRestoreBackoffPending(backoff, now + 299));
+    assert(!closureRestoreBackoffPending(backoff, now + 300));
+    assert(!closureRestoreBackoffPending(backoff, now - 1));
 }
 
 int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
@@ -1087,6 +1258,34 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
         return 1;
     }
 
+    // A transient cache failure recorded earlier is still inside its backoff.
+    // Do not touch the cache again until the deadline; the attempt budget is
+    // untouched because this returns the deferred exit, not a hard failure.
+    int deferRetryableClosureRestore(ClosureRestoreBackoff backoff)
+    {
+        if (deps.onRetryableRestoreBackoff !is null)
+            deps.onRetryableRestoreBackoff();
+        markDeploymentState(args.stateDir, manifest, "deferred",
+            "Transient closure restore failure is backing off.");
+        emit("complete", "mcl-devops deploy-apply", ["mcl-devops", "deploy-apply"],
+            "skipped", deployApplyDeferredExitCode,
+            "Closure restore is backing off after a transient cache failure",
+            "cache_restore_backoff", "", [
+                "outcome": JSONValue("cache-restore-backoff"),
+                "retryAt": JSONValue(backoff.retryAt),
+                "backoffSeconds": JSONValue(backoff.backoffSeconds),
+                "restoreFailures": JSONValue(backoff.failures),
+            ], true);
+        return deployApplyDeferredExitCode;
+    }
+
+    auto pendingRestoreBackoff = deps.backOffRetryableRestore
+        ? loadClosureRestoreBackoff(args.stateDir, args.target)
+        : Nullable!ClosureRestoreBackoff.init;
+    if (!pendingRestoreBackoff.isNull
+        && closureRestoreBackoffPending(pendingRestoreBackoff.get, nowSeconds()))
+        return deferRetryableClosureRestore(pendingRestoreBackoff.get);
+
     ProcessResult restore;
     string[] restoreArgv;
     JSONValue[string] restoreMetadata;
@@ -1111,6 +1310,7 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
     scope(exit)
         if (args.restoreCommand == "")
             removeGcRoot(restoreGcRootPath(args.stateDir, args.target));
+    auto restoreRetryable = closureRestoreFailureRetryable(restore);
     emit("agent-restore", "nix restore deployment closure", restoreArgv,
         restore.succeeded ? "succeeded" : "failed",
         restore.exitCode,
@@ -1118,12 +1318,31 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
         "cache_restore_failed",
         restore.succeeded ? "" : restore.stderr.stderrSummary,
         restoreMetadata,
-        closureRestoreFailureRetryable(restore));
+        restoreRetryable);
     if (!restore.succeeded)
     {
+        if (restoreRetryable && deps.backOffRetryableRestore)
+        {
+            auto failures = pendingRestoreBackoff.isNull
+                ? 1 : pendingRestoreBackoff.get.failures + 1;
+            auto now = nowSeconds();
+            auto backoffSeconds = closureRestoreBackoffSeconds(args.target, now, failures);
+            auto backoff = ClosureRestoreBackoff(
+                retryAt: now + backoffSeconds,
+                backoffSeconds: backoffSeconds,
+                failures: failures,
+            );
+            writeClosureRestoreBackoff(args.stateDir, args.target, backoff);
+            return deferRetryableClosureRestore(backoff);
+        }
+        // A 4xx or unrecognised failure ends the transient streak; it is an
+        // ordinary failed attempt from here on.
+        if (!restoreRetryable)
+            removeClosureRestoreBackoff(args.stateDir, args.target);
         markDeploymentState(args.stateDir, manifest, "failed", "Closure restore failed.");
         return 1;
     }
+    removeClosureRestoreBackoff(args.stateDir, args.target);
 
     // The pre-switch hook runs after the closure is restored and before any
     // activation, while the previous generation's services still serve. It
@@ -1626,6 +1845,9 @@ unittest
             runProcess: &fakeRun,
             queryProcess: (string[] command) => ProcessResult(1, "", "closure metadata unavailable"),
         )) == 1, sample.name);
+        // A direct deploy-apply has no retry loop to defer to: it fails and
+        // leaves no backoff behind for a later run to honour.
+        assert(loadClosureRestoreBackoff(stateDir, "host").isNull, sample.name);
 
         auto restores = readDeploymentEvents(eventLog)
             .filter!(event => event["phase"].str == "agent-restore")
