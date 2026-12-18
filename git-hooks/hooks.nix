@@ -100,6 +100,12 @@ in
   # and the 19-of-20 measurement that justifies the rule live in ONE place (the
   # Python module's PRESETS table), so the flake entry and the committed YAML
   # entry cannot disagree about what the rule says.
+  #
+  # Candidate set: `git diff --staged --no-renames --diff-filter=A`, i.e. the
+  # same "added, not modified" intersection as `check-added-large-files`, but
+  # with rename detection off so that `git mv` or a copy onto a `*.ct` path
+  # counts as the add it is. Without `--no-renames` git reports it as `R`/`C`
+  # and `--diff-filter=A` waves the recording through.
   ban-added-ct-recordings = {
     enable = lib.mkDefault true;
     name = "ban added .ct recordings";

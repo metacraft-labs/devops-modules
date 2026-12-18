@@ -8,14 +8,34 @@ say about them is ``--preset`` / ``--message`` / ``--explain``.  So the `.ct`
 recording ban, and any future ban of the same shape, is configuration of this
 one implementation rather than a separate implementation.
 
-WHY "ADDED" AND NOT "CHANGED".  ``git diff --staged --diff-filter=A`` is the
-same set ``check-added-large-files`` intersects against, and for the same
-reason: a ban has to be switchable on in repos that ALREADY carry the banned
-content without making their every subsequent commit unlandable.  New additions
-are refused; the existing ones are a separate cleanup with its own sequencing.
-(Measured: blocktracer carries 55 committed recordings, codetracer-wasm-recorder
-26, codetracer 20.)  A ban that fired on modifications would be a flag day, and
-a flag day across 147 repos does not get rolled out, it gets reverted.
+WHY "ADDED" AND NOT "CHANGED".  The candidate set is every path the commit
+newly introduces:
+
+    git diff --staged --name-only --no-renames --diff-filter=A
+
+That is the ``--diff-filter=A`` intersection ``check-added-large-files`` uses
+(plus ``--no-renames``, below), for the same reason: a ban has to be
+switchable on in repos that ALREADY carry the banned content without making
+their every subsequent commit unlandable.  New paths are refused; the
+existing ones are a separate cleanup with its own sequencing.  (Measured:
+blocktracer carries 55 committed recordings, codetracer-wasm-recorder 26,
+codetracer 20.)  A ban that fired on modifications would be a flag day, and a
+flag day across 147 repos does not get rolled out, it gets reverted.
+
+WHY ``--no-renames``.  Without it, git's rename detection (on by default, and
+extended to copies by ``diff.renames=copies``) reports ``git mv notes.txt
+rec.ct``, or a copy onto ``rec.ct``, as ``R`` or ``C`` rather than ``A``, and
+``--diff-filter=A`` drops the recording that just landed there.  With
+detection off, every path that is in the index but not in ``HEAD`` is an
+``A``, whatever the repo's or the user's config says: one flag, no record
+parsing.  That includes renaming an already-tracked recording to a new ``.ct``
+path, and refusing that is intended.  This script cannot tell "a recording
+moved" from "something else renamed onto a ``.ct`` path": the old path is a
+deletion, which the hook framework never hands it, and the ban's ``files:``
+pattern is not visible here.  A move is also a one-off commit, not every
+subsequent commit, so the flag-day argument above does not cover it; that
+commit is where the test should start recording on the fly (or, deliberately,
+``SKIP=ban-added-ct-recordings``).
 
 WHY PYTHON AND NOT A SHELL SCRIPT.  Two independent reasons, both measured:
 
@@ -77,8 +97,9 @@ away.""",
 
 
 def added_paths(cwd: str | None = None) -> set:
-    """Paths with git status ``A`` in the index.
+    """Paths the staged commit newly introduces, renames and copies included.
 
+    See the module docstring for why that is ``--no-renames --diff-filter=A``.
     Returns an empty set (rather than raising) when git cannot answer, which
     makes the hook fail *open* on a broken repo state instead of blocking every
     commit with a traceback.  A ban that cannot be landed past is worse than one
@@ -87,7 +108,15 @@ def added_paths(cwd: str | None = None) -> set:
     """
     try:
         out = subprocess.run(
-            ["git", "diff", "--staged", "--name-only", "--diff-filter=A"],
+            [
+                "git",
+                "diff",
+                "--staged",
+                "--name-only",
+                # A rename or a copy onto a banned path must stay an `A`.
+                "--no-renames",
+                "--diff-filter=A",
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,

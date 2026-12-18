@@ -72,8 +72,9 @@ one, add it to the other in the same commit.
 `mcl_git_hooks/ban_added_paths.py` is the mechanism behind
 `ban-added-ct-recordings`: standard library only, no bash, no `/nix/store`, so
 the _same_ implementation backs both forms. Read its docstring before changing
-it — it documents why the rule is scoped to files a commit **adds** and why it
-is Python rather than a shell one-liner.
+it — it documents why the rule is scoped to paths a commit **adds** (renames and
+copies onto a banned path included) and why it is Python rather than a shell
+one-liner.
 
 `check-added-large-files` is not reimplemented. It already exists, maintained,
 in `pre-commit/pre-commit-hooks`, and a second implementation of a rule is

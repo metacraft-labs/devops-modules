@@ -24,9 +24,10 @@
   name: ban added .ct recordings
   description: >-
     Refuse CodeTracer recordings (*.ct files and *.ct/ directories) that a
-    commit ADDS. Recordings are derived artefacts: a committed one pins a
-    recorder version that nothing tracks, so it goes stale silently and then
-    fails as a content mismatch rather than as "the recorder changed".
+    commit ADDS, including by renaming or copying onto a .ct path.
+    Recordings are derived artefacts: a committed one pins a recorder version
+    that nothing tracks, so it goes stale silently and then fails as a
+    content mismatch rather than as "the recorder changed".
     Record on the fly in the test instead.
 
     This cannot be folded into check-added-large-files. Measured in

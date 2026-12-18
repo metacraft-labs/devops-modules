@@ -3,8 +3,8 @@
 
 NO MOCKS.  Every case builds a real git repository in a temporary directory and
 runs the real script against the real index.  The thing under test is precisely
-the `git diff --staged --diff-filter=A` distinction, so a fake git would be
-testing the fake.
+which staged paths git counts as newly introduced (adds, and the destinations
+of renames and copies), so a fake git would be testing the fake.
 
 BOTH DIRECTIONS FOR EVERY RULE.  A ban that never fires satisfies every
 "must not commit" requirement ever written, so each rule here has a planted
@@ -64,19 +64,52 @@ class BanAddedPathsTest(unittest.TestCase):
         git(self.repo, "add", rel)
         self.assertEqual(self.run_hook(rel), 1)
 
-    @unittest.expectedFailure
     def test_recording_renamed_into_a_ct_path_is_refused(self):
-        """A rename to a `*.ct` path adds a recording at that path.
+        """`git mv` onto a `*.ct` path introduces a recording at that path.
 
-        Staged as `R100`, not `A`, so the `--diff-filter=A` candidate list
-        never sees it. Expected to fail until the candidate list also takes
-        renames and copies (`--diff-filter=ACR`); the fix removes the marker.
+        Rename detection stages it as `R100`, not `A`, so a plain
+        `--diff-filter=A` never lists the destination.  `diff.renames=true` is
+        git's default, pinned here so a user's global `false` cannot make this
+        case pass for the wrong reason.
         """
+        git(self.repo, "config", "diff.renames", "true")
         rel = self.write("rec/fresh.txt")
         git(self.repo, "add", rel)
         git(self.repo, "commit", "-qm", "base")
         git(self.repo, "mv", rel, "rec/fresh.ct")
         self.assertEqual(self.run_hook("rec/fresh.ct"), 1)
+
+    def test_recording_copied_into_a_ct_path_is_refused(self):
+        """A copy onto a `*.ct` path introduces a recording at that path.
+
+        With `diff.renames=copies`, a new path that copies a file also modified
+        in the same commit is staged as `C`, not `A`, once the two clear git's
+        50% similarity threshold (a one-byte file does not, hence the body).
+        """
+        git(self.repo, "config", "diff.renames", "copies")
+        body = b"a" * 200 + b"\n"
+        rel = self.write("rec/fresh.txt", body)
+        git(self.repo, "add", rel)
+        git(self.repo, "commit", "-qm", "base")
+        edited = body + b"z\n"
+        self.write(rel, edited)
+        copied = self.write("rec/fresh.ct", edited)
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.run_hook(copied), 1)
+
+    def test_existing_recording_moved_to_a_new_ct_path_is_refused(self):
+        """Deliberate: moving a recording is a new recording path.
+
+        The hook cannot tell this from a non-recording renamed onto `*.ct`
+        (see the module docstring), and a move is a one-off commit rather than
+        the every-commit flag day that exempting modifications avoids.
+        """
+        git(self.repo, "config", "diff.renames", "true")
+        rel = self.write("rec/existing.ct")
+        git(self.repo, "add", rel)
+        git(self.repo, "commit", "-qm", "base")
+        git(self.repo, "mv", rel, "rec/moved.ct")
+        self.assertEqual(self.run_hook("rec/moved.ct"), 1)
 
     # -- the legitimate cases that must be accepted ----------------------
     def test_modified_preexisting_recording_is_accepted(self):
