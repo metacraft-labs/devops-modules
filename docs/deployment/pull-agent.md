@@ -216,136 +216,109 @@ need new arguments.
    listed file is missing; and reinstalling m1 with stock Nix. A missing file
    adds nothing to the command line, so the failure stays the substituter's own
    401 rather than a new error class.
-   Between the restore and the profile selection, before the pre-switch hook,
-   the agent runs the desired generation's activation checks only. A refusal
-   ends the attempt there; see
-   [Activation Checks Before The Switch](#activation-checks-before-the-switch-nix-darwin).
 4. Execute the desired generation's `activate` directly, without
    `systemd-run`.
 5. If activation fails, atomically restore the previous profile and execute
    the previous generation's `activate` before reporting failure. Automatic
-   health-check rollback uses the same pair of operations.
+   health-check rollback uses the same pair of operations. One activation
+   failure is classified on its own; see
+   [Full Disk Access Refusals](#full-disk-access-refusals-nix-darwin).
 
-### Activation Checks Before The Switch (nix-darwin)
+### Full Disk Access Refusals (nix-darwin)
 
-**Requirement.** A nix-darwin generation whose activation is certain to be
-refused is never selected, activated or rolled back. After the closure restore
-and before the pre-switch hook, the agent runs
-`env checkActivation=1 <desired>/activate`. This is the check-only mode
-nix-darwin's own `darwin-rebuild check` uses. The script stops after
-`system.checks`, printing `ok` and exiting 0, and runs no later activation
-script.
+**Requirement.** A nix-darwin activation refused for want of Full Disk Access
+is rolled back like any failed activation. When the rollback is verified, it
+is reported as that condition and not retried while the desired generation is
+unchanged. Nothing runs before or besides the normal transaction to detect
+it: there is no pre-check of a generation.
 
-Check mode runs the desired generation's `preActivation` as root before
-`system.checks`, exactly as `darwin-rebuild check` does: nix-darwin's
-`activate` script orders them that way. So a generation whose checks then
-refuse has still run its `preActivation`. Before this step, that code ran only
-at a real activation, which ran it too and then failed.
+There is no pre-check because nix-darwin offers no side-effect-free one.
+Its `activate` starts with `#!/usr/bin/env -i <shell>`, so the caller's
+environment never reaches it, and the `checkActivation` early exit in
+`modules/system/checks.nix` never fires. `checkActivation=1 <gen>/activate`
+(and upstream `darwin-rebuild check`, which does the same) is a full
+activation. Even invoked so that the variable does arrive, `activate` runs
+the generation's `preActivation` as root before `system.checks`.
 
-When the checks fail:
+The condition is nix-darwin's users module refusing to create or delete an
+account. The write it probes is guarded by TCC (Full Disk Access) even for
+root, and outside an `Aqua` session it aborts the activation in
+`system.checks`, before any later activation step. A launchd daemon is never
+an `Aqua` session, so retrying cannot succeed until the cause is fixed at the
+host.
 
-- The system profile is not written, the generation is not activated, no
-  rollback runs and no generation is created. The pre-switch hook does not run,
-  so a host whose hook stops CI resources does not stop them for an attempt that
-  cannot succeed.
-- A `switch` event named `nix-darwin activation checks` records the failure,
-  with `metadata.lifecycleStage` `activation-checks`. It is followed by a
-  `complete` event, both `failed` with error code `activation_checks_refused`
-  and `retryable = false`. `error.details.stderrSummary` carries the checks'
-  stderr. `metadata.reason` names the refusal:
-  - `needs-full-disk-access:<user>[,<user>...]` when nix-darwin's users module
-    refused to create or delete accounts. It prints `users cannot be created`
-    (or deleted) `over SSH without Full Disk Access` and names each account in
-    `The user <name> could not be created` (or deleted). A launchd daemon
-    without Full Disk Access is never an `Aqua` session, so that module always
-    refuses there. Root alone does not help: the write it probes is guarded by
-    TCC.
-  - `checks-failed` for any other failure.
-- The durable state is `failed` with the reason in its message, and
-  `deploy-apply` exits 78.
-- `deploy-agent` reports `currentState` `non-retryable`, error code
-  `activation_checks_refused`, the reason in its message, and does not consume
-  the retry budget. It records the refused generation in
-  `<state-dir>/<target>.activation-checks-refused.json`. While the desired
-  generation is that one, later polls report the same status without restoring,
-  running hooks or re-running the checks. That is the back-off: it ends when the
-  desired generation changes, or when an operator removes the file after fixing
-  the cause. A manual
-  `deploy-apply` does not read the file and always re-runs the checks.
+**What qualifies.** Only nix-darwin's exact message, once colour codes are
+stripped (nix-darwin `modules/users/default.nix`, `ensurePerms`):
 
-Reason: on two hosts, nix-darwin refused every activation that had to create a
-new service account, because the agent runs without Full Disk Access. The
-agent selected the generation, failed activation, rolled back, and tried again
-every poll for about two weeks. That left hundreds of generations, a CI cordon
-for every attempt on one host, and only "Deployment did not converge" as the
-reported cause. How such accounts should be created is a separate host
-decision. This check only makes the refusal immediate, named and quiet.
+- a line that is exactly `error: users cannot be <create|delete> over SSH
+without Full Disk Access, aborting activation`;
+- one `The user <name> could not be <create|delete> as ...` line per account.
 
-This ordering was hardened after an m3 incident where a newly published
-revision and sequence retained the exact current system store path. Entering
-the pre-switch hook for that non-transaction stopped CI resources even though
-there was no generation to activate. The equality decision therefore remains
-before closure restore and the pre-switch hook, while signature validation and
-durable high-water acceptance remain before the equality decision.
+Anything else, a lookalike included, is an ordinary activation failure:
+retryable, and an attempt is spent, exactly as before.
 
-A second m3 incident exposed the inverse edge: activation had selected the
-desired generation, but post-switch CI restoration failed and retained its
-authenticated recovery journal. An identical retry therefore observed the
-desired path as current even though host lifecycle state was not clean. The
-generic engine cannot infer a host's recovery format, so
-`--already-current-recovery-hook` is a separate executable contract called only
-on equality, with `DESIRED_GENERATION CURRENT_GENERATION`. It must validate or
-complete retained state without beginning a new deployment transaction. It is
-not the pre-switch hook: invoking normal preparation on a clean equality would
-recreate the first incident.
+**When it is classified.** The failed activation's stderr carries that
+message, AND the rollback is verified:
 
-This repository provides the engine and nix-darwin option, not m3's
-host-specific recovery implementation. The infra consumer must provide a
-dedicated `m3-phase deploy-recover` executable (or an equivalent recovery-only
-command) and set `alreadyCurrentRecoveryHook` to it before enabling m3's
-lifecycle hooks; the module assertion deliberately rejects that configuration
-when the recovery hook is missing.
+- `nix-env --profile ... --set <previous>` and the previous generation's
+  `activate` both succeed;
+- the profile reads back as the previous generation;
+- `--current-system-link` (default `/run/current-system`) resolves to it;
+- the post-switch hook succeeds.
 
-The optional lifecycle hooks are executable paths, not shell fragments. The
-agent invokes them with separate arguments so generation values cannot be
-reinterpreted as shell syntax:
+A failed or unverifiable rollback is never classified. It keeps the ordinary
+path: the `rollback_failed` event, the retry, and the alerts on a failed
+deployment. Nothing is recorded that would suppress a retry.
 
-```text
-PRE_SWITCH_HOOK  DESIRED_GENERATION PREVIOUS_GENERATION
-POST_SWITCH_HOOK DESIRED_GENERATION PREVIOUS_GENERATION OUTCOME
-ALREADY_CURRENT_RECOVERY_HOOK DESIRED_GENERATION CURRENT_GENERATION
-```
+**What is reported.**
 
-The pre-switch hook runs after closure restoration and generation discovery,
-but before any profile or system switch. Exit 75 means “not ready yet” and is
-the only deferred result. Once readiness succeeds, the post-switch hook runs
-after success, activation failure, health-check failure, and rollback. Its
-`OUTCOME` is one of `succeeded`, `switch-failed`, `healthcheck-failed`, or
-`rolled-back`. A failed post-switch hook prevents a successful deployment from
-being marked converged.
+- The `complete` event: error code `needs_full_disk_access`,
+  `retryable = false`, and `metadata.reason`
+  `needs-full-disk-access:<accounts, sorted, comma-separated>`.
+- `deploy-apply` exits 78.
+- `deploy-agent` reports `currentState` `non-retryable` with the same error
+  code, and does not spend an attempt. It records the generation in
+  `<state-dir>/<target>.full-disk-access-refused.json`. Only the agent's root
+  context writes the state directory.
 
-Lifecycle events remain within the checked-in deployment event schema: hook
-execution uses the existing `switch` phase and distinguishes `pre-switch` from
-`post-switch` with `metadata.lifecycleStage`. Readiness deferral uses command
-status `skipped`, exit code 75, error code `deployment_deferred`, and
-`error.retryable = true`; it does not introduce a new phase or status value.
-Both the hook's `switch` event and the terminal `complete` event record the
-hook's stderr summary in `error.details.stderrSummary`, so the outcome itself
-names the readiness condition that failed. The durable deployment state
-message carries the same reason. A readiness hook should therefore print one
-specific reason line on stderr when it defers.
-Darwin activation events report target kind `darwin`.
+**The back-off.** While the desired generation is the recorded one, later
+polls report the same status and run NOTHING: no restore, no hook, no profile
+write, no activation. It ends when one of these happens:
 
-Both hooks accept a timeout (`--pre-switch-hook-timeout-seconds`,
-`--post-switch-hook-timeout-seconds`; 0, the CLI default, means none). The hook
-then runs under coreutils `timeout`, which terminates its whole process group
-and kills it 30 seconds later if it is still alive; a timed-out hook is a
-failed hook with error code `pre_switch_hook_timeout` /
-`post_switch_hook_timeout`. `--pre-switch-hook-failure abort|continue` decides
-what a failed or timed-out pre-switch hook does: `abort` (the default) fails the
-apply before any switch, retryable and counted against `maxAttempts`;
-`continue` records the failed hook event with `metadata.continuedAfterFailure`
-and switches anyway. Exit 75 always defers, whatever the policy.
+- the desired generation changes;
+- the host already runs it (for example, after an operator's switch at the
+  Mac);
+- an operator clears the record after fixing the cause, with
+  `mcl-devops deploy-agent --target <target> --clear-full-disk-access-refusal`
+  (`--state-dir` if not the default). It takes the target's state lock,
+  removes the record, prints what it removed, and the next poll deploys
+  again.
+
+A manual `deploy-apply` never reads the record.
+
+**Cost.** One activation and rollback per desired generation while the cause
+remains, instead of one per poll.
+
+**`preActivation` must be safe to run for a generation that is then rolled
+back.** Every real activation, including one that is refused and rolled back,
+runs the desired generation's `preActivation` as root before `system.checks`.
+Code in `preActivation` must therefore be idempotent, and must leave the host
+correct for the previous generation. Things that may run first, then be
+undone by the previous generation's activation, include:
+
+- creating directories;
+- refreshing a credential file both generations read.
+
+Moving or rewriting state that only the new generation understands is not
+safe there. It belongs in a later activation script, after `system.checks`.
+
+Reason: on two hosts, nix-darwin refused every activation that had to create
+a new service account, because the agent runs without Full Disk Access. The
+agent switched, failed, rolled back and tried again every poll for about two
+weeks. That left hundreds of generations, a CI cordon per attempt on one
+host, and only "Deployment did not converge" as the reported cause. How such
+accounts should be created is a separate host decision. This only makes the
+refusal named, bounded and quiet.
 
 ## Incomplete NixOS Switches
 

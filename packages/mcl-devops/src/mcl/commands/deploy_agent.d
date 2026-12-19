@@ -20,9 +20,9 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
     ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest,
-    deployApplyActivationChecksRefusedExitCode, ActivationChecksRefusal,
-    activationChecksRefusalPath, loadActivationChecksRefusal,
-    removeActivationChecksRefusal, writeActivationChecksRefusal;
+    deployApplyFullDiskAccessRefusedExitCode, FullDiskAccessRefusal,
+    fullDiskAccessRefusalPath, loadFullDiskAccessRefusal,
+    removeFullDiskAccessRefusal, writeFullDiskAccessRefusal;
 import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
     manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
@@ -114,6 +114,16 @@ struct DeployAgentArgs
         .Placeholder("N")
         .Description("Timeout used when fetching HTTP(S) manifest sources"))
     ulong fetchTimeoutSeconds = 30;
+
+    @(NamedArgument(["current-system-link"])
+        .Placeholder("PATH")
+        .Description("nix-darwin's link to the active generation, read to verify a rollback"))
+    string currentSystemLink = "/run/current-system";
+
+    @(NamedArgument(["clear-full-disk-access-refusal"])
+        .Description("Operator command: remove this target's recorded Full Disk Access refusal "
+            ~ "(after fixing the cause) so the next poll deploys it again, then exit"))
+    bool clearFullDiskAccessRefusal;
 
     @(NamedArgument(["dry-run"])
         .Description("Verify and record state, but do not restore, switch, health-check, or rollback"))
@@ -292,11 +302,39 @@ JSONValue writeAgentStatus(
     return status;
 }
 
-string activationChecksRefusedMessage(string reason, string recordPath)
+string fullDiskAccessRefusedMessage(string reason)
 {
-    return "nix-darwin activation checks refused the desired generation (" ~ reason
-        ~ "); it is not retried until the desired generation changes or "
-        ~ recordPath ~ " is removed.";
+    return "nix-darwin refused the activation for want of Full Disk Access (" ~ reason
+        ~ "); it was rolled back, and is not retried until the desired generation changes "
+        ~ "or an operator runs `mcl-devops deploy-agent --target <target> "
+        ~ "--clear-full-disk-access-refusal` after fixing the cause.";
+}
+
+/// The operator command `mcl-devops deploy-agent --target T
+/// --clear-full-disk-access-refusal [--state-dir D]` (pull-agent.md, "Full
+/// Disk Access Refusals"): under the target's state lock, so it cannot race a
+/// running poll, remove the recorded refusal and say what was removed. The
+/// next poll deploys the desired generation again.
+int clearFullDiskAccessRefusalCommand(DeployAgentArgs args)
+{
+    auto stateLock = acquireDeployTargetStateLock(args.stateDir, args.target);
+    scope(exit) stateLock.release();
+    auto refusal = loadFullDiskAccessRefusal(args.stateDir, args.target);
+    auto path = fullDiskAccessRefusalPath(args.stateDir, args.target);
+    auto existed = path.exists;
+    removeFullDiskAccessRefusal(args.stateDir, args.target);
+    JSONValue[string] result = [
+        "target": JSONValue(args.target),
+        "path": JSONValue(path),
+        "cleared": JSONValue(existed),
+    ];
+    if (!refusal.isNull)
+    {
+        result["generation"] = JSONValue(refusal.get.generation);
+        result["reason"] = JSONValue(refusal.get.reason);
+    }
+    writeln(JSONValue(result).toString(JSONOptions.doNotEscapeSlashes));
+    return 0;
 }
 
 bool isUrlSource(string source)
@@ -409,6 +447,8 @@ bool isConverged(string stateDir, JSONValue manifest)
 int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
 {
     enforce(args.target != "", "--target is required.");
+    if (args.clearFullDiskAccessRefusal)
+        return clearFullDiskAccessRefusalCommand(args);
     enforce(args.trustedManifestPublicKey != "" || args.allowedSigners != "",
         "--trusted-manifest-public-key or --allowed-signers is required.");
     enforce(args.maxAttempts > 0, "--max-attempts must be greater than zero.");
@@ -605,14 +645,15 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         }
     }
 
-    // THE ACTIVATION-CHECKS BACK-OFF (pull-agent.md, "Activation Checks Before
-    // The Switch"): a nix-darwin generation whose activation checks refused is
-    // not restored, hooked or re-checked again while it is still the desired
-    // one. A host that reached it some other way (an operator's switch at the
-    // Mac) is let through to deploy-apply's already-current path.
+    // THE FULL DISK ACCESS BACK-OFF (pull-agent.md, "Full Disk Access
+    // Refusals"): a nix-darwin generation whose activation was refused for want
+    // of Full Disk Access (and verifiably rolled back) is not restored, hooked
+    // or activated again while it is still the desired one. A host that
+    // reached it some other way (an operator's switch at the Mac) is let
+    // through to deploy-apply's already-current path.
     if (args.activationMode == DeploymentActivationMode.nixDarwin && !args.dryRun)
     {
-        auto refused = loadActivationChecksRefusal(args.stateDir, args.target);
+        auto refused = loadFullDiskAccessRefusal(args.stateDir, args.target);
         if (!refused.isNull)
         {
             DeployApplyArgs generationArgs;
@@ -627,13 +668,12 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
             {
                 auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
                     "non-retryable", previousAttempts, args.maxAttempts, false,
-                    activationChecksRefusedMessage(refused.get.reason,
-                        activationChecksRefusalPath(args.stateDir, args.target)),
-                    "activation_checks_refused");
+                    fullDiskAccessRefusedMessage(refused.get.reason),
+                    "needs_full_disk_access");
                 writeln(status.toString(JSONOptions.doNotEscapeSlashes));
                 return 1;
             }
-            removeActivationChecksRefusal(args.stateDir, args.target);
+            removeFullDiskAccessRefusal(args.stateDir, args.target);
         }
     }
 
@@ -651,6 +691,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     applyArgs.stateDir = args.stateDir;
     applyArgs.activationMode = args.activationMode;
     applyArgs.systemProfile = args.systemProfile;
+    applyArgs.currentSystemLink = args.currentSystemLink;
     applyArgs.preSwitchHook = args.preSwitchHook;
     applyArgs.postSwitchHook = args.postSwitchHook;
     applyArgs.alreadyCurrentRecoveryHook = args.alreadyCurrentRecoveryHook;
@@ -673,7 +714,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     bool incompleteSwitch;
     bool incompleteSwitchBackoff;
     bool retryableRestoreBackoff;
-    string activationChecksRefusal;
+    string fullDiskAccessRefusal;
     auto result = deployApplyImpl(applyArgs, DeployApplyDependencies(
         runProcess: deps.runProcess,
         queryProcess: deps.queryProcess,
@@ -687,32 +728,33 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         onIncompleteSwitch: { incompleteSwitch = true; },
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
         onRetryableRestoreBackoff: { retryableRestoreBackoff = true; },
-        onActivationChecksRefused: (string reason) { activationChecksRefusal = reason; },
+        onFullDiskAccessRefused: (string reason) { fullDiskAccessRefusal = reason; },
         now: deps.now,
         bootId: deps.bootId,
     ));
 
-    if (result == deployApplyActivationChecksRefusedExitCode)
+    if (result == deployApplyFullDiskAccessRefusedExitCode)
     {
-        // Nothing was selected, hooked or activated, so no attempt is spent;
-        // the refusal is recorded so later polls back off (see above).
+        // deploy-apply returns this only after the rollback was verified, so
+        // the host runs its previous generation. Retrying cannot succeed until
+        // an operator fixes the cause, so no attempt is spent and the refusal
+        // is recorded for later polls to back off (see above).
         import std.datetime.systime : Clock;
 
-        writeActivationChecksRefusal(args.stateDir, args.target, ActivationChecksRefusal(
+        writeFullDiskAccessRefusal(args.stateDir, args.target, FullDiskAccessRefusal(
             generation: manifestDesiredSystemPath(manifest),
-            reason: activationChecksRefusal,
+            reason: fullDiskAccessRefusal,
             refusedAt: deps.now !is null ? deps.now() : Clock.currTime.toUnixTime,
         ));
         auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
             "non-retryable", previousAttempts, args.maxAttempts, false,
-            activationChecksRefusedMessage(activationChecksRefusal,
-                activationChecksRefusalPath(args.stateDir, args.target)),
-            "activation_checks_refused");
+            fullDiskAccessRefusedMessage(fullDiskAccessRefusal),
+            "needs_full_disk_access");
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 1;
     }
     if (result == 0)
-        removeActivationChecksRefusal(args.stateDir, args.target);
+        removeFullDiskAccessRefusal(args.stateDir, args.target);
 
     if (result == deployApplyDeferredExitCode && incompleteSwitchBackoff)
     {
@@ -1990,18 +2032,19 @@ unittest
     assert(!manifestStatePath(stateDir, "converged", "deploy-deferred").exists);
 }
 
-@("test_deploy_agent_darwin_activation_checks_refusal_backs_off_until_the_generation_changes")
+@("test_deploy_agent_darwin_full_disk_access_refusal_backs_off_and_only_it_is_non_retryable")
 unittest
 {
-    import std.algorithm : canFind, count;
+    import std.algorithm : canFind;
     import std.file : rmdirRecurse;
     import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
         buildManifest, signManifest;
 
-    auto base = uniqueDeployStateTestPath("deploy-agent-darwin-checks");
+    auto base = uniqueDeployStateTestPath("deploy-agent-darwin-fda");
     auto keyPath = base ~ ".ed25519";
     auto stateDir = base ~ ".state";
-    auto manifestPaths = [base ~ ".1.json", base ~ ".2.json", base ~ ".3.json"];
+    auto manifestPaths = [base ~ ".1.json", base ~ ".2.json", base ~ ".3.json",
+        base ~ ".4.json", base ~ ".5.json"];
     auto eventLog = base ~ ".events.jsonl";
     scope(exit)
     {
@@ -2014,13 +2057,14 @@ unittest
         "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
     ]);
     assert(keygen.succeeded, keygen.stderr);
-    auto previous = "/nix/store/11111111111111111111111111111111-darwin-system";
-    auto refusedGeneration = "/nix/store/22222222222222222222222222222222-darwin-system";
-    auto nextGeneration = "/nix/store/33333333333333333333333333333333-darwin-system";
+    auto previous = "/nix/store/cccccccccccccccccccccccccccccccc-darwin-system";
+    auto refused = "/nix/store/dddddddddddddddddddddddddddddddd-darwin-system";
+    auto brokenOtherwise = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-darwin-system";
+    auto refusedToo = "/nix/store/ffffffffffffffffffffffffffffffff-darwin-system";
     void writeManifest(string path, ulong sequence, string desired)
     {
         path.write(signManifest(buildManifest(ManifestBuildRequest(
-            deploymentId: "deploy-darwin-checks-" ~ sequence.to!string,
+            deploymentId: "deploy-darwin-fda-" ~ sequence.to!string,
             target: "m3",
             system: "aarch64-darwin",
             gitRevision: "0123456789abcdef0123456789abcdef01234567",
@@ -2029,44 +2073,58 @@ unittest
         )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
             .toString(JSONOptions.doNotEscapeSlashes));
     }
-    writeManifest(manifestPaths[0], 1, refusedGeneration);
+    writeManifest(manifestPaths[0], 1, refused);
     // A new deployment identity for the SAME generation (CI republishes often).
-    writeManifest(manifestPaths[1], 2, refusedGeneration);
-    writeManifest(manifestPaths[2], 3, nextGeneration);
+    writeManifest(manifestPaths[1], 2, refused);
 
-    bool checksRefuse = true;
+    enum fdaRefusal = "error: users cannot be create over SSH without Full Disk Access,"
+        ~ " aborting activation\nThe user runquota could not be create as"
+        ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n";
+    bool refuses = true;
+    // When set, every activation except the refusing one fails: the rollback.
+    bool rollbackFails;
     string current = previous;
+    // What nix-darwin's /run/current-system names: moved only by an activation
+    // that completes.
+    string active = previous;
     string[][] commands;
     ProcessResult fakeRun(string[] command)
     {
         commands ~= command.dup;
         if (command.length >= 5 && command[0] == "nix-env")
             current = command[$ - 1];
-        if (checksRefuse && command.length == 3 && command[0] == "env"
-            && command[1] == "checkActivation=1")
-            return ProcessResult(1, "", "error: users cannot be create over SSH without Full"
-                ~ " Disk Access, aborting activation\nThe user runquota could not be create as"
-                ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n");
+        if (command.length == 1 && command[0].endsWith("/activate"))
+        {
+            auto generation = command[0][0 .. $ - "/activate".length];
+            if ((refuses && generation == refused) || generation == refusedToo)
+                return ProcessResult(1, "", fdaRefusal);
+            if (generation == brokenOtherwise)
+                return ProcessResult(31, "", "error: some other activation step failed\n");
+            if (rollbackFails)
+                return ProcessResult(5, "", "error: the rollback failed too\n");
+            active = generation;
+        }
         return ProcessResult(0, "", "");
     }
     ProcessResult fakeQuery(string[] command)
     {
         if (command == ["/bin/sh", "-c", "current-generation"])
             return ProcessResult(0, current ~ "\n", "");
+        if (command == ["readlink", "-f", base ~ ".current-system"])
+            return ProcessResult(0, active ~ "\n", "");
         return ProcessResult(0, "{}", "");
     }
-    auto checksRuns = () => commands.count!(c => c.length && c[0] == "env");
 
     DeployAgentArgs args;
     args.target = "m3";
     args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
     args.stateDir = stateDir;
-    args.maxAttempts = 1;
+    args.maxAttempts = 3;
     args.restoreCommand = "restore";
     args.generationCommand = "current-generation";
     args.activationMode = DeploymentActivationMode.nixDarwin;
     args.systemProfile = base ~ ".profile";
-    args.preSwitchHook = "/hooks/readiness";
+    args.currentSystemLink = base ~ ".current-system";
     args.eventLog = eventLog;
     int run(string manifestPath)
     {
@@ -2077,50 +2135,80 @@ unittest
         ));
     }
     JSONValue status() { return agentStatusPath(stateDir, "m3").readText.parseJSON; }
-    auto recordPath = activationChecksRefusalPath(stateDir, "m3");
+    auto recordPath = fullDiskAccessRefusalPath(stateDir, "m3");
 
-    // 1. Refused: non-retryable, named, no attempt spent, nothing selected.
+    // 1. The real activation refuses: rolled back, named, non-retryable,
+    // no attempt spent.
     assert(run(manifestPaths[0]) == 1);
+    assert(current == previous);
+    assert(commands.canFind([refused ~ "/activate"]));
+    assert(commands.canFind([previous ~ "/activate"]));
     assert(status["currentState"].str == "non-retryable", status.toString);
-    assert(status["errorCode"].str == "activation_checks_refused");
+    assert(status["errorCode"].str == "needs_full_disk_access", status.toString);
     assert(status["retryable"].boolean is false);
     assert(status["attempts"].integer == 0);
     assert(status["message"].str.canFind("needs-full-disk-access:runquota"), status.toString);
     assert(recordPath.exists);
-    assert(checksRuns() == 1);
-    assert(!commands.canFind!(c => c.canFind("/hooks/readiness")));
-    assert(current == previous);
 
-    // 2. The same deployment again, and 3. a new identity for the same
-    // generation: backed off, so no restore, hook or checks run.
+    // 2. The same deployment, and 3. a new identity for the same generation:
+    // ZERO commands, not even a restore.
     auto before = commands.length;
     assert(run(manifestPaths[0]) == 1);
     assert(run(manifestPaths[1]) == 1);
-    assert(commands.length == before, commands.to!string);
-    assert(status["errorCode"].str == "activation_checks_refused");
-    assert(status["attempts"].integer == 0);
+    assert(commands.length == before, commands[before .. $].to!string);
+    assert(current == previous);
+    assert(status["errorCode"].str == "needs_full_disk_access");
 
-    // 4. The operator fixed the cause and removed the record: re-checked.
-    checksRefuse = false;
+    // 4. The operator fixed the cause and removed the record: deployed.
+    refuses = false;
     recordPath.remove;
     assert(run(manifestPaths[1]) == 0, status.toString);
-    assert(checksRuns() == 2);
-    assert(current == refusedGeneration);
-    assert(status["currentState"].str == "succeeded", status.toString);
+    assert(current == refused);
+
+    // 5. Any OTHER activation failure is retryable exactly as before: an
+    // attempt is spent, nothing is recorded, and it is rolled back.
+    writeManifest(manifestPaths[2], 3, brokenOtherwise);
+    assert(run(manifestPaths[2]) == 1);
+    assert(current == refused);
+    assert(status["currentState"].str == "failed", status.toString);
+    assert(status["retryable"].boolean is true);
+    assert(status["attempts"].integer == 1);
+    assert(status["errorCode"].str != "needs_full_disk_access");
     assert(!recordPath.exists);
 
-    // 5. A refusal, then a new desired generation: the record is dropped and
-    // the new generation is checked and deployed.
-    current = previous;
-    checksRefuse = true;
-    writeManifest(manifestPaths[2], 4, refusedGeneration);
-    assert(run(manifestPaths[2]) == 1);
-    assert(recordPath.exists);
-    checksRefuse = false;
-    writeManifest(manifestPaths[2], 5, nextGeneration);
-    assert(run(manifestPaths[2]) == 0, status.toString);
-    assert(current == nextGeneration);
+    // 6. audit-mgr's condition (b): the same refusal, but the ROLLBACK fails.
+    // Nothing is recorded that would suppress retries; it stays an ordinary,
+    // retryable, attempt-spending failure (and keeps its rollback_failed event).
+    rollbackFails = true;
+    writeManifest(manifestPaths[3], 4, refusedToo);
+    assert(run(manifestPaths[3]) == 1);
     assert(!recordPath.exists);
+    assert(status["currentState"].str == "failed", status.toString);
+    assert(status["retryable"].boolean is true);
+    assert(status["attempts"].integer == 1);
+    assert(status["errorCode"].str != "needs_full_disk_access");
+
+    // 7. The operator command clears a recorded refusal, under the lock, and
+    // the next poll of that generation deploys it again.
+    rollbackFails = false;
+    writeManifest(manifestPaths[4], 5, refusedToo);
+    assert(run(manifestPaths[4]) == 1);
+    assert(recordPath.exists);
+    auto clear = args;
+    clear.clearFullDiskAccessRefusal = true;
+    assert(deployAgentImpl(clear, DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+    )) == 0);
+    assert(!recordPath.exists);
+    // Clearing again is harmless.
+    assert(deployAgentImpl(clear, DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+    )) == 0);
+    auto beforeRetry = commands.length;
+    assert(run(manifestPaths[4]) == 1);
+    assert(commands.length > beforeRetry, "the cleared generation was not tried again");
 }
 
 @("test_deploy_agent_accepts_higher_already_current_manifest_without_activation_attempt")
@@ -2365,7 +2453,6 @@ unittest
     uint preRuns;
     uint profileSets;
     uint activations;
-    uint checksRuns;
     uint postRuns;
     uint recoveryRuns;
     ProcessResult fakeRun(string[] command)
@@ -2384,12 +2471,6 @@ unittest
         {
             profileSets++;
             current = desired;
-            return ProcessResult(0, "", "");
-        }
-        // The nix-darwin activation checks: check-only, not a mutation.
-        if (command == ["env", "checkActivation=1", desired ~ "/activate"])
-        {
-            checksRuns++;
             return ProcessResult(0, "", "");
         }
         if (command == [desired ~ "/activate"])
@@ -2464,7 +2545,6 @@ unittest
     assert(activations == 1);
     assert(postRuns == 1);
     assert(recoveryRuns == 0);
-    assert(checksRuns == 1);
 
     // The profile can change after the max-attempt preflight but before the
     // apply-side equality decision. That race must fail closed at the last
