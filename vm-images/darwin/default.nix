@@ -342,7 +342,8 @@ rec {
         echo "Running YAML automation..."
         ${yaml-automation-runner}/bin/yaml-automation-runner \
           --config ${automationConfig} \
-          --vnc localhost:${toString vncPort} \
+          --vnc-host localhost \
+          --vnc-port ${toString vncPort} \
           --debug \
           || echo "Automation completed or VM rebooted"
 

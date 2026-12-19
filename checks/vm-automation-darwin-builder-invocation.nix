@@ -5,10 +5,11 @@
     {
       # The darwin image builder's call to yaml-automation-runner, read from
       # the builder's source and run through the runner's real command line.
-      # Its two cases are strict expected failures (unittest.expectedFailure):
-      # this check stays green while the builder's call is refused and its
-      # status discarded, and turns red once either is fixed (see the test's
-      # header). No VM: the subject is the command line.
+      # The command-line case is asserted: argparse must accept the flags the
+      # builder passes. The status-discard case (`|| echo ...`) stays a strict
+      # expected failure (unittest.expectedFailure) until that design question
+      # is settled; an unexpected success there turns this check red. No VM:
+      # the subject is the command line.
       checks = lib.optionalAttrs pkgs.stdenv.isLinux {
         vm-automation-darwin-builder-invocation =
           pkgs.runCommand "vm-automation-darwin-builder-invocation"
