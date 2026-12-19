@@ -981,7 +981,8 @@ Nullable!FullDiskAccessRefusal loadFullDiskAccessRefusal(string stateDir, string
     catch (Exception)
     {
         // An unreadable record must not hold the host off forever: the next
-        // poll re-runs the checks and records a fresh one if they still refuse.
+        // poll deploys again, and records a fresh one if nix-darwin still
+        // refuses the activation for want of Full Disk Access.
         return Nullable!FullDiskAccessRefusal.init;
     }
 }
@@ -3081,9 +3082,10 @@ unittest
     import mcl.utils.deployment_events : readDeploymentEvents;
 
     // full-disk-access: the one non-retryable case. other-failure: any other
-    // activation failure. rollback-fails / rollback-unverified (audit-mgr's
-    // condition (b)): the same refusal, but the rollback fails or the active
-    // generation does not read back as the previous one -> never classified.
+    // activation failure. rollback-fails / rollback-unverified: the same
+    // refusal, but the rollback fails or the active generation does not read
+    // back as the previous one; a refusal is classified only after a verified
+    // rollback, so these are never classified.
     foreach (variant; ["full-disk-access", "other-failure", "rollback-fails", "rollback-unverified"])
     {
         auto base = uniqueDeployStateTestPath("deploy-apply-darwin-fda-" ~ variant);
