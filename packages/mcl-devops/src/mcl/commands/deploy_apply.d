@@ -132,6 +132,10 @@ enum deployApplyManifestConflictExitCode = 76;
 // implementation), and the generation was installed as the boot default
 // instead. Not a failure: the deployment converges when the host reboots.
 enum deployApplyRebootRequiredExitCode = 77;
+// nix-darwin's activation checks refused the desired generation before anything
+// was selected, hooked or activated (docs/deployment/pull-agent.md,
+// "Activation Checks Before The Switch").
+enum deployApplyActivationChecksRefusedExitCode = 78;
 
 @(Command("deploy-apply")
     .Description("Target-side signed deployment apply wrapper"))
@@ -278,6 +282,9 @@ struct DeployApplyDependencies
     // Called when a transient closure-restore failure is deferred by its
     // backoff. The failure is retryable and must not consume an apply attempt.
     void delegate() onRetryableRestoreBackoff;
+    // Called with the refusal's reason (`needs-full-disk-access:<users>` or
+    // `checks-failed`) when the nix-darwin activation checks refuse.
+    void delegate(string reason) onActivationChecksRefused;
     // Test seams; null uses the wall clock and the kernel boot id.
     long delegate() now;
     string delegate() bootId;
@@ -704,6 +711,44 @@ ProcessResult activateDarwinGeneration(ProcessRunner runner, string generation)
     return runner([generation ~ "/activate"]);
 }
 
+/// The check-only activation of a nix-darwin generation: what
+/// `darwin-rebuild check` runs (nix-darwin pkgs/nix-tools/darwin-rebuild.sh).
+/// With `checkActivation=1` the generation's `activate` runs `preActivation`
+/// and `system.checks`, then exits 0 (modules/system/checks.nix) before any
+/// other activation script, so it selects and changes nothing.
+string[] darwinActivationChecksCommand(string generation)
+{
+    return ["env", "checkActivation=1", generation ~ "/activate"];
+}
+
+/// The reason a refusal of the activation checks is reported under.
+///
+/// nix-darwin's users module refuses to create or delete an account unless
+/// the activation can write directory-service user records, a write TCC
+/// guards (Full Disk Access) even for root; outside an `Aqua` session it
+/// aborts with "users cannot be <create|delete> over SSH without Full Disk
+/// Access" and one "The user <name> could not be <create|delete>" line per
+/// account (nix-darwin modules/users/default.nix, `ensurePerms`). A launchd
+/// daemon is never an Aqua session, so the agent can only report that refusal:
+/// `needs-full-disk-access:<accounts, sorted, comma-separated>`. Any other
+/// failure is `checks-failed`.
+string darwinActivationChecksRefusal(string stderr)
+{
+    import std.algorithm : canFind, map, sort, uniq;
+    import std.array : array, join;
+    import std.regex : matchAll, regex;
+
+    if (!stderr.canFind("without Full Disk Access"))
+        return "checks-failed";
+    return "needs-full-disk-access:" ~ stderr
+        .matchAll(regex(`The user (\S+) could not be (?:create|delete)`))
+        .map!(m => m[1].idup)
+        .array
+        .sort
+        .uniq
+        .join(",");
+}
+
 void validateDurableManifest(
     JSONValue manifest,
     string target,
@@ -889,6 +934,84 @@ private void removeClosureRestoreBackoff(string stateDir, string target)
     import std.file : exists, remove;
 
     auto path = closureRestoreBackoffPath(stateDir, target);
+    if (path.exists)
+        path.remove;
+}
+
+// THE ACTIVATION-CHECKS BACK-OFF (pull-agent.md, "Activation Checks Before The
+// Switch"). deploy-agent records the generation nix-darwin's activation checks
+// refused; while the desired generation is that one, later polls report the
+// refusal without restoring, hooking or re-checking. It ends when the desired
+// generation changes, or when an operator removes the file after fixing the
+// cause. A manual deploy-apply never reads it.
+struct ActivationChecksRefusal
+{
+    string generation;
+    string reason;
+    long refusedAt;
+}
+
+string activationChecksRefusalPath(string stateDir, string target)
+{
+    import std.path : buildPath;
+
+    return stateDir.buildPath(safeTargetName(target) ~ ".activation-checks-refused.json");
+}
+
+Nullable!ActivationChecksRefusal loadActivationChecksRefusal(string stateDir, string target)
+{
+    import std.file : exists, readText;
+    import std.json : parseJSON;
+
+    auto path = activationChecksRefusalPath(stateDir, target);
+    if (!path.exists)
+        return Nullable!ActivationChecksRefusal.init;
+    try
+    {
+        auto json = path.readText.parseJSON;
+        return Nullable!ActivationChecksRefusal(ActivationChecksRefusal(
+            generation: json["generation"].str,
+            reason: json["reason"].str,
+            refusedAt: json["refusedAt"].integer,
+        ));
+    }
+    catch (Exception)
+    {
+        // An unreadable record must not hold the host off forever: the next
+        // poll re-runs the checks and records a fresh one if they still refuse.
+        return Nullable!ActivationChecksRefusal.init;
+    }
+}
+
+void writeActivationChecksRefusal(string stateDir, string target, ActivationChecksRefusal refusal)
+{
+    import std.file : exists, mkdirRecurse, remove, rename, setAttributes, write;
+    import std.json : JSONOptions, JSONValue;
+    import std.path : dirName;
+    import std.uuid : randomUUID;
+
+    auto path = activationChecksRefusalPath(stateDir, target);
+    mkdirRecurse(path.dirName);
+    auto temporary = path ~ ".tmp-" ~ randomUUID.toString;
+    scope(failure)
+        if (temporary.exists)
+            temporary.remove;
+    temporary.write(JSONValue([
+        "target": JSONValue(target),
+        "generation": JSONValue(refusal.generation),
+        "reason": JSONValue(refusal.reason),
+        "refusedAt": JSONValue(refusal.refusedAt),
+    ]).toString(JSONOptions.doNotEscapeSlashes));
+    version (Posix)
+        temporary.setAttributes(416);
+    temporary.rename(path);
+}
+
+void removeActivationChecksRefusal(string stateDir, string target)
+{
+    import std.file : exists, remove;
+
+    auto path = activationChecksRefusalPath(stateDir, target);
     if (path.exists)
         path.remove;
 }
@@ -1343,6 +1466,52 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
         return 1;
     }
     removeClosureRestoreBackoff(args.stateDir, args.target);
+
+    // nix-darwin: the desired generation's activation checks run before the
+    // pre-switch hook and before the profile write. A generation they refuse
+    // would fail activation and be rolled back on every poll, with a CI
+    // cordon each time on hosts whose hook takes one; refused here, nothing
+    // is selected, hooked, activated or rolled back (pull-agent.md,
+    // "Activation Checks Before The Switch").
+    if (args.activationMode == DeploymentActivationMode.nixDarwin)
+    {
+        auto checksArgv = darwinActivationChecksCommand(desired);
+        auto checks = runner(checksArgv);
+        auto refusal = checks.succeeded ? "" : darwinActivationChecksRefusal(checks.stderr);
+        auto checksMetadata = [
+            "lifecycleStage": JSONValue("activation-checks"),
+            "desiredGeneration": JSONValue(desired),
+            "previousGeneration": JSONValue(previous),
+        ];
+        if (!checks.succeeded)
+            checksMetadata["reason"] = JSONValue(refusal);
+        emit("switch", "nix-darwin activation checks", checksArgv,
+            checks.succeeded ? "succeeded" : "failed",
+            checks.exitCode,
+            checks.succeeded ? ""
+                : "nix-darwin activation checks refused the desired generation: " ~ refusal,
+            "activation_checks_refused",
+            checks.succeeded ? "" : checks.stderr.stderrSummary,
+            checksMetadata,
+            false);
+        if (!checks.succeeded)
+        {
+            markDeploymentState(args.stateDir, manifest, "failed",
+                "nix-darwin activation checks refused the desired generation: " ~ refusal ~ ".");
+            emit("complete", "mcl-devops deploy-apply", ["mcl-devops", "deploy-apply"],
+                "failed", deployApplyActivationChecksRefusedExitCode,
+                "nix-darwin activation checks refused the desired generation: " ~ refusal,
+                "activation_checks_refused",
+                checks.stderr.stderrSummary, [
+                    "lifecycleStage": JSONValue("activation-checks"),
+                    "outcome": JSONValue("activation-checks-refused"),
+                    "reason": JSONValue(refusal),
+                ], false);
+            if (deps.onActivationChecksRefused !is null)
+                deps.onActivationChecksRefused(refusal);
+            return deployApplyActivationChecksRefusedExitCode;
+        }
+    }
 
     // The pre-switch hook runs after the closure is restored and before any
     // activation, while the previous generation's services still serve. It
@@ -2869,6 +3038,232 @@ unittest
     assert(commands.canFind(["nix-env", "--profile", args.systemProfile, "--set", previous]));
     assert(commands.canFind([previous ~ "/activate"]));
     assert(manifestStatePath(stateDir, "failed", "deploy-darwin-rollback").exists);
+}
+
+@("deployApply.darwinActivationChecksRefusal names the accounts nix-darwin cannot create")
+unittest
+{
+    // nix-darwin 25.11 modules/users/default.nix, ensurePerms, verbatim
+    // including its colour codes and its "be create" grammar.
+    auto create = "\x1b[1;31merror: users cannot be create over SSH without Full Disk Access,"
+        ~ " aborting activation\x1b[0m\n"
+        ~ "The user runquota could not be create as `darwin-rebuild` was not executed with"
+        ~ " Full Disk Access over SSH.\nYou can either:\n";
+    assert(darwinActivationChecksRefusal(create) == "needs-full-disk-access:runquota");
+    // Several accounts, a deletion, and duplicates: sorted and unique.
+    auto several = "error: users cannot be delete over SSH without Full Disk Access\n"
+        ~ "The user zeta could not be delete as ...\n"
+        ~ "The user alpha could not be create as ...\n"
+        ~ "The user zeta could not be delete as ...\n";
+    assert(darwinActivationChecksRefusal(several) == "needs-full-disk-access:alpha,zeta");
+    // The Full Disk Access refusal with no account line still names the cause.
+    assert(darwinActivationChecksRefusal(
+        "users cannot be created over SSH without Full Disk Access") == "needs-full-disk-access:");
+    // Any other failed check.
+    assert(darwinActivationChecksRefusal("error: Nix daemon is not running\n") == "checks-failed");
+    assert(darwinActivationChecksRefusal("") == "checks-failed");
+}
+
+@("test_deploy_apply_nix_darwin_activation_checks_refusal_selects_nothing")
+unittest
+{
+    import std.algorithm : any, canFind, filter;
+    import std.array : array;
+    import std.file : rmdirRecurse;
+    import std.json : JSONOptions;
+    import mcl.utils.deploy_manifest : ManifestSigningRequest, signManifest;
+    import mcl.utils.deploy_state : manifestStatePath;
+    import mcl.utils.deployment_events : readDeploymentEvents;
+
+    foreach (variant; ["full-disk-access", "other-check"])
+    {
+        auto base = uniqueDeployStateTestPath("deploy-apply-darwin-checks-" ~ variant);
+        auto keyPath = base ~ ".ed25519";
+        auto manifestPath = base ~ ".manifest.json";
+        auto stateDir = base ~ ".state";
+        auto eventLog = base ~ ".events.jsonl";
+        scope(exit)
+        {
+            foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath, eventLog])
+                if (path.exists) path.remove;
+            if (stateDir.exists) stateDir.rmdirRecurse;
+        }
+
+        auto keygen = runProcessCapture([
+            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+        ]);
+        assert(keygen.succeeded, keygen.stderr);
+        auto desired = "/nix/store/66666666666666666666666666666666-darwin-system";
+        auto previous = "/nix/store/55555555555555555555555555555555-darwin-system";
+        auto manifest = signManifest(buildManifest(ManifestBuildRequest(
+            deploymentId: "deploy-darwin-checks-" ~ variant,
+            target: "m3",
+            system: "aarch64-darwin",
+            gitRevision: "0123456789abcdef0123456789abcdef01234567",
+            sequence: 1,
+            desiredSystemPath: desired,
+        )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"));
+        manifestPath.write(manifest.toString(JSONOptions.doNotEscapeSlashes));
+
+        auto checks = darwinActivationChecksCommand(desired);
+        auto refusal = variant == "full-disk-access"
+            ? "\x1b[1;31merror: users cannot be create over SSH without Full Disk Access,"
+                ~ " aborting activation\x1b[0m\nThe user runquota could not be create as"
+                ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n"
+            : "error: some other check failed\n";
+        string current = previous;
+        string[][] commands;
+        ProcessResult fakeRun(string[] command)
+        {
+            commands ~= command.dup;
+            if (command.length >= 5 && command[0] == "nix-env")
+                current = command[$ - 1];
+            if (command == checks)
+                return ProcessResult(1, "", refusal);
+            return ProcessResult(0, "", "");
+        }
+        ProcessResult fakeQuery(string[] command)
+        {
+            if (command == ["/bin/sh", "-c", "current-generation"])
+                return ProcessResult(0, current ~ "\n", "");
+            return ProcessResult(0, "{}", "");
+        }
+
+        string refusedReason;
+        DeployApplyArgs args;
+        args.manifest = manifestPath;
+        args.target = "m3";
+        args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+        args.stateDir = stateDir;
+        args.activationMode = DeploymentActivationMode.nixDarwin;
+        args.systemProfile = base ~ ".profile";
+        args.generationCommand = "current-generation";
+        args.restoreCommand = "restore";
+        args.preSwitchHook = base ~ ".pre-switch";
+        args.postSwitchHook = base ~ ".post-switch";
+        args.eventLog = eventLog;
+
+        assert(deployApplyImpl(args, DeployApplyDependencies(
+            runProcess: &fakeRun,
+            queryProcess: &fakeQuery,
+            onActivationChecksRefused: (string reason) { refusedReason = reason; },
+        )) == deployApplyActivationChecksRefusedExitCode, variant);
+
+        auto wantReason = variant == "full-disk-access"
+            ? "needs-full-disk-access:runquota" : "checks-failed";
+        assert(refusedReason == wantReason, variant ~ ": " ~ refusedReason);
+        // The checks ran, on the restored desired generation...
+        assert(commands.canFind(checks), variant);
+        assert(commands.canFind(["/bin/sh", "-c", "restore"]), variant);
+        // ...and nothing after them: no hook, no profile write, no activation,
+        // no rollback.
+        assert(!commands.any!(c => c.canFind(args.preSwitchHook)), variant);
+        assert(!commands.any!(c => c.canFind(args.postSwitchHook)), variant);
+        assert(!commands.any!(c => c.length && c[0] == "nix-env"), variant);
+        assert(!commands.canFind([desired ~ "/activate"]), variant);
+        assert(!commands.canFind([previous ~ "/activate"]), variant);
+        assert(current == previous, variant);
+        assert(manifestStatePath(stateDir, "failed", "deploy-darwin-checks-" ~ variant).exists,
+            variant);
+
+        auto events = readDeploymentEvents(eventLog);
+        auto checkEvents = events
+            .filter!(e => e["phase"].str == "switch"
+                && e["command"]["name"].str == "nix-darwin activation checks")
+            .array;
+        assert(checkEvents.length == 1, variant);
+        assert(checkEvents[0]["command"]["status"].str == "failed", variant);
+        assert(checkEvents[0]["metadata"]["lifecycleStage"].str == "activation-checks", variant);
+        assert(checkEvents[0]["metadata"]["reason"].str == wantReason, variant);
+        assert(checkEvents[0]["error"]["code"].str == "activation_checks_refused", variant);
+        assert(checkEvents[0]["error"]["retryable"].boolean is false, variant);
+        auto completes = events.filter!(e => e["phase"].str == "complete").array;
+        assert(completes.length == 1, variant);
+        assert(completes[0]["command"]["status"].str == "failed", variant);
+        assert(completes[0]["error"]["code"].str == "activation_checks_refused", variant);
+        assert(completes[0]["error"]["retryable"].boolean is false, variant);
+        assert(completes[0]["error"]["message"].str.canFind(wantReason), variant);
+    }
+}
+
+@("test_deploy_apply_nix_darwin_runs_activation_checks_before_the_switch")
+unittest
+{
+    import std.algorithm : countUntil;
+    import std.file : rmdirRecurse;
+    import std.json : JSONOptions;
+    import mcl.utils.deploy_manifest : ManifestSigningRequest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-apply-darwin-checks-order");
+    auto keyPath = base ~ ".ed25519";
+    auto manifestPath = base ~ ".manifest.json";
+    auto stateDir = base ~ ".state";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath])
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto desired = "/nix/store/88888888888888888888888888888888-darwin-system";
+    auto previous = "/nix/store/77777777777777777777777777777777-darwin-system";
+    auto manifest = signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "deploy-darwin-checks-order",
+        target: "m3",
+        system: "aarch64-darwin",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 1,
+        desiredSystemPath: desired,
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"));
+    manifestPath.write(manifest.toString(JSONOptions.doNotEscapeSlashes));
+
+    string current = previous;
+    string[][] commands;
+    ProcessResult fakeRun(string[] command)
+    {
+        commands ~= command.dup;
+        if (command.length >= 5 && command[0] == "nix-env")
+            current = command[$ - 1];
+        return ProcessResult(0, "", "");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, current ~ "\n", "");
+        return ProcessResult(0, "{}", "");
+    }
+
+    DeployApplyArgs args;
+    args.manifest = manifestPath;
+    args.target = "m3";
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.activationMode = DeploymentActivationMode.nixDarwin;
+    args.systemProfile = base ~ ".profile";
+    args.generationCommand = "current-generation";
+    args.restoreCommand = "restore";
+    args.preSwitchHook = base ~ ".pre-switch";
+
+    assert(deployApplyImpl(args, DeployApplyDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+    )) == 0);
+    assert(current == desired);
+    // restore < checks < pre-switch hook < profile write < activation
+    auto at = (string[] c) => commands.countUntil(c);
+    auto restore = at(["/bin/sh", "-c", "restore"]);
+    auto checks = at(darwinActivationChecksCommand(desired));
+    auto hook = at([args.preSwitchHook, desired, previous]);
+    auto profile = at(["nix-env", "--profile", args.systemProfile, "--set", desired]);
+    auto activate = at([desired ~ "/activate"]);
+    assert(restore >= 0 && checks > restore && hook > checks && profile > hook
+        && activate > profile, commands.to!string);
+    assert(darwinActivationChecksCommand(desired)
+        == ["env", "checkActivation=1", desired ~ "/activate"]);
 }
 
 @("test_deploy_apply_post_switch_restores_resources_on_success_and_failure")
