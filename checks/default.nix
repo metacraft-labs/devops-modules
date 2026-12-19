@@ -102,6 +102,7 @@
     ./terraform-ci-matrix.nix
     ./vm-automation-config-validation.nix
     ./vm-automation-darwin-builder-invocation.nix
+    ./vm-automation-windows-builder-invocation.nix
     ./vm-images-macos-release-mapping.nix
   ];
 }
