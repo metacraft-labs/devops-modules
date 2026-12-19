@@ -93,6 +93,32 @@
             description = "Set ZFS Pool redundancy - e.g. 'mirror', 'raidz1', etc.";
           };
 
+          dockerReservation = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            example = "100GiB";
+            description = ''
+              ZFS `reservation` for `<pool>/root/var/lib/docker`, for a host
+              whose Docker workload needs space guaranteed against the rest of
+              the pool. `null` (the default) sets none. A plain reservation,
+              not a refreservation: Docker's zfs driver keeps every layer in a
+              child dataset, which only a reservation counts. Like every disko
+              dataset property it is applied when the pool is created; on an
+              existing pool run `zfs set reservation=<size> <dataset>`.
+            '';
+          };
+
+          containersReservation = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            example = "100GiB";
+            description = ''
+              ZFS `reservation` for `<pool>/root/var/lib/containers` (Podman /
+              containers-storage), with the same semantics as
+              `dockerReservation`. `null` (the default) sets none.
+            '';
+          };
+
           extraDatasets = mkOption {
             type = types.attrsOf (
               types.submodule (
@@ -235,6 +261,8 @@
               poolMode = cfg.zpool.mode;
               poolExtraDatasets = cfg.zpool.extraDatasets;
               partitioningPreset = cfg.partitioningPreset;
+              dockerReservation = cfg.zpool.dockerReservation;
+              containersReservation = cfg.zpool.containersReservation;
               inherit lib;
             };
           };

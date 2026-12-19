@@ -28,6 +28,7 @@
     ./garm-pools-cutover-complete.nix
     ./garm-capability-placement.nix
     ./fleet-alerting.nix
+    ./mcl-disko-reservations.nix
     ./alertmanager-routing.nix
     ./fit-monitoring.nix
     ./fit-exporter-repos-env.nix
