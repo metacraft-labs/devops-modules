@@ -53,6 +53,33 @@
               };
             }
           );
+
+      # Copy-route render variant — the gate input proving a `copyRoutes`
+      # entry sits between the dead-man route and the `component` subtree with
+      # `continue: true`: every alert past the dead-man route ALSO reaches the
+      # copy receiver (e.g. an agent-dispatch webhook), and still reaches its
+      # usual pager / CI-ops receiver; the Watchdog reaches the dead-man
+      # receiver only. Credential-free inert webhooks, like the other renders.
+      packages.fleet-alertmanager-config-copy = (pkgs.formats.yaml { }).generate "alertmanager-copy.yml" (
+        import ./config.nix {
+          inherit lib;
+          deadManReceiver = "deadmanswitch";
+          copyRoutes = [
+            {
+              receiver = "copy";
+              matchers = [ ];
+              group_by = [ "..." ];
+            }
+          ];
+          receivers = {
+            default = { };
+            pager.webhook_configs = [ { url = "http://127.0.0.1:9099/pager"; } ];
+            "ci-ops".webhook_configs = [ { url = "http://127.0.0.1:9099/ci-ops"; } ];
+            deadmanswitch.webhook_configs = [ { url = "http://127.0.0.1:9099/deadman"; } ];
+            copy.webhook_configs = [ { url = "http://127.0.0.1:9099/copy"; } ];
+          };
+        }
+      );
     };
 
   flake.modules.nixos.alertmanager-fleet-routing =
@@ -89,6 +116,7 @@
           controllerDownSourceMatchers
           extraInhibitRules
           extraRoutes
+          copyRoutes
           deadManReceiver
           deadManMatchers
           deadManPingInterval
@@ -217,7 +245,24 @@
         extraRoutes = mkOption {
           type = types.listOf (types.attrsOf types.anything);
           default = [ ];
-          description = "Additional first-level routes, evaluated before the severity catch-alls (concrete per-team/per-org routing).";
+          description = "Additional first-level routes (concrete per-team/per-org routing), placed after the `component` subtree and before the severity catch-alls. The subtree does not continue, so alerts of `component` never reach them; use `copyRoutes` for routing that must see every alert.";
+        };
+
+        copyRoutes = mkOption {
+          type = types.listOf (types.attrsOf types.anything);
+          default = [ ];
+          example = lib.literalExpression ''
+            [ { receiver = "agent-dispatch"; matchers = [ ]; group_by = [ "..." ]; } ]
+          '';
+          description = ''
+            Routes placed after the dead-man route and BEFORE the `component`
+            subtree, each rendered with `continue: true` (forced): an alert that
+            matches one is delivered to its receiver AND still reaches its usual
+            pager / CI-ops receiver. For a receiver that must see every alert
+            (an agent-dispatch webhook), use `matchers = [ ]`; the Watchdog stops
+            at the dead-man route and never reaches a copy route. Each receiver
+            must be a key of `receivers`. Empty renders the tree unchanged.
+          '';
         };
 
         deadManReceiver = mkOption {

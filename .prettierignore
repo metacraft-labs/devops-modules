@@ -9,3 +9,7 @@ flake.lock
 # Verbatim snapshot of another repository's file; formatting it would make
 # it no longer the file it records (see scripts/tests/test_setup_nix_alignment.py).
 scripts/tests/fixtures/setup-nix-alignment/
+# Byte-for-byte renders of the Alertmanager routing tree that
+# checks/alertmanager-routing.nix compares against; formatting them would
+# make them no longer the rendered files.
+checks/fixtures/alertmanager-routing/
