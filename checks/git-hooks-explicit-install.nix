@@ -47,7 +47,7 @@
           repro
         ];
         text = ''
-          exec python3 ${../tests/git-hooks-explicit-integration.py} \
+          exec python3 -I ${../tests/git-hooks-explicit-integration.py} \
             --installer ${installer}/bin/mcl-install-own-hooks \
             --creator-git ${pkgs.git}/bin/git --repro ${repro}/bin/repro \
             --nix-store ${pkgs.nix}/bin/nix-store "$@"
@@ -80,7 +80,7 @@
               git add flake.nix; git commit -qm seed
             }
             inventory() {
-              python3 - "$PWD" <<'PY'
+              python3 -I - "$PWD" <<'PY'
             import hashlib,json,os,pathlib,stat,subprocess,sys
             root=pathlib.Path(sys.argv[1])
             common=subprocess.check_output(['git','rev-parse','--path-format=absolute','--git-common-dir'],text=True).strip()
@@ -157,7 +157,7 @@
             # The REAL matching CLI must reject an unsupported managed token
             # before native mutation, independently of constructor availability.
             cp .git/hooks/pre-commit.repro-managed "$TMPDIR/original-managed"
-            python3 - <<'PYTOKEN'
+            python3 -I - <<'PYTOKEN'
             from pathlib import Path
             import re
             p=Path('.git/hooks/pre-commit.repro-managed')
