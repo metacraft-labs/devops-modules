@@ -8,7 +8,7 @@
 # validation and IDE support.
 #
 # Usage:
-#   yaml-automation-runner --config macos-sonoma.yml --vnc localhost:5900
+#   yaml-automation-runner --config macos-sonoma.yml --vnc-host localhost --vnc-port 5900
 #
 # Prerequisites:
 #   - macOS Sonoma BaseSystem.img (from fetchMacOSBaseSystem)
