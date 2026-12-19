@@ -1,0 +1,23 @@
+# Fixture for check_pr_gating_branches.py (gate t_ci_pr_gating_branches):
+# every violation the linter must name. Not a real workflow.
+name: pr-gating-missing
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+jobs:
+  unguarded-self-hosted:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+  unguarded-dynamic:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    steps:
+      - run: true
+  unguarded-reusable:
+    uses: ./.github/workflows/reusable-lint.yml
+  hosted:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
