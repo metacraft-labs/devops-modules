@@ -30,6 +30,7 @@
     ./garm-capability-placement.nix
     ./fleet-alerting.nix
     ./memory-protection-eval.nix
+    ./mcl-disko-reservations.nix
     ./memory-protection-exporter.nix
     ./memory-protection-oomd.nix
     ./alertmanager-routing.nix

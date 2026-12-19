@@ -163,6 +163,9 @@ rec {
             };
           };
 
+          # No reservation on container storage, as in
+          # modules/mcl-disko/zpool.nix (the layout hosts use; nothing in this
+          # repository or infra imports this copy), which explains why.
           "root/var/lib/docker" = {
             mountpoint = "/var/lib/docker";
             type = "zfs_fs";
@@ -170,7 +173,6 @@ rec {
               "com.sun:auto-snapshot" = "false";
               canmount = "on";
               mountpoint = "legacy";
-              refreservation = "100GiB";
             };
           };
 
@@ -181,7 +183,6 @@ rec {
               "com.sun:auto-snapshot" = "false";
               canmount = "on";
               mountpoint = "legacy";
-              refreservation = "100GiB";
             };
           };
         };

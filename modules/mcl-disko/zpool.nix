@@ -4,6 +4,8 @@
   poolMode,
   poolExtraDatasets,
   partitioningPreset,
+  dockerReservation ? null,
+  containersReservation ? null,
 }:
 let
   translateDataSetToDiskoConfig =
@@ -65,6 +67,11 @@ in
             "com.sun:auto-snapshot" = "false";
             canmount = "on";
             mountpoint = "legacy";
+            # Kept: the store must stay writable when the rest of the pool
+            # fills, or a host cannot build, activate or roll back the
+            # generation that would free the space. /nix is never snapshotted
+            # (auto-snapshot off), so the refreservation costs no more than a
+            # plain reservation would.
             refreservation = "100GiB";
           };
         };
@@ -111,6 +118,19 @@ in
           };
         };
 
+        # Container storage carries NO reservation unless the host asks for one
+        # (`mcl.disko.zpool.dockerReservation` / `containersReservation`).
+        # Both used to take `refreservation=100GiB` from this base layout,
+        # 200 GiB per pool held whether or not the host ran a container. On
+        # nixos-ci-bare-002 (2026-12-19) /var/lib/containers referenced 32K and
+        # /var/lib/docker 22M, with no container running, while /home filled.
+        # The refreservation did not protect the images either: Docker's and
+        # Podman's zfs drivers put every layer in a CHILD dataset, and a
+        # refreservation covers only the parent's own referenced data. The
+        # option therefore sets a plain `reservation`, which counts children.
+        # Existing pools keep the old property until it is changed in place:
+        #   zfs set refreservation=none <pool>/root/var/lib/docker
+        #   zfs set refreservation=none <pool>/root/var/lib/containers
         "root/var/lib/docker" = {
           mountpoint = "/var/lib/docker";
           type = "zfs_fs";
@@ -118,8 +138,8 @@ in
             "com.sun:auto-snapshot" = "false";
             canmount = "on";
             mountpoint = "legacy";
-            refreservation = "100GiB";
-          };
+          }
+          // lib.optionalAttrs (dockerReservation != null) { reservation = dockerReservation; };
         };
 
         "root/var/lib/containers" = {
@@ -129,7 +149,9 @@ in
             "com.sun:auto-snapshot" = "false";
             canmount = "on";
             mountpoint = "legacy";
-            refreservation = "100GiB";
+          }
+          // lib.optionalAttrs (containersReservation != null) {
+            reservation = containersReservation;
           };
         };
       } restructuredDatasets);
