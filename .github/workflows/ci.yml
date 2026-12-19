@@ -11,6 +11,7 @@ on:
   pull_request:
     branches:
       - dev
+      - agents
       - main
 
 concurrency:
@@ -18,11 +19,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Pull requests can come from forks. A fork's code must not run on a
+  # self-hosted runner, so every job that can run on one (and every reusable
+  # workflow call, whose jobs may) is skipped for a fork pull request.
+  # Policy: scripts/ci/check_pr_gating_branches.py.
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/reusable-lint.yml
     secrets: inherit
 
   test-mcl:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Measured over the last 100 CI runs: successful runs take 2-3 minutes.
     # Without a bound, a hung test (see mcl.utils.process) held a self-hosted
     # runner for the 6-hour default on every PR, starving other repos' jobs.
@@ -53,6 +60,7 @@ jobs:
   # exported to $GITHUB_ENV. Uses the fixture flake under
   # `.github/setup-nix/tests/devshell-fixture/`.
   test-setup-nix-devshell:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Validate setup-nix devShell build-failure detection
     # Successful runs: at most 5 minutes (last 100 CI runs).
     timeout-minutes: 20
@@ -173,6 +181,7 @@ jobs:
   # wrong in either direction — too strict, or not checking at all — one of
   # these real platform contracts says so.
   test-setup-nix-verification:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Validate setup-nix verification (${{ matrix.system }})
     # Successful runs: at most 1 minute; failures at most 10 (last 100 CI runs).
     timeout-minutes: 20
@@ -305,6 +314,7 @@ jobs:
   # deletes the bridge from a copy of the Justfile and requires the bound to
   # fail ("MUTATION KILLED"), which is what shows the first step can fail.
   test-runquota-bridge:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 30
     runs-on: [self-hosted, linux, x64]
     steps:
@@ -331,6 +341,7 @@ jobs:
         run: bash tests/test_runquota_bridge.sh --mutate
 
   test-mcl-secret-integration:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Successful runs: at most 20 minutes (last 100 CI runs).
     timeout-minutes: 45
     runs-on: [self-hosted, linux, x64]
@@ -353,6 +364,7 @@ jobs:
         run: nix run .#checks.x86_64-linux.secret-integration
 
   ci:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/reusable-flake-checks-ci-matrix.yml
     permissions:
       contents: read
@@ -404,6 +416,7 @@ jobs:
   # `eph-linux-x64-nested` class is a transitional alias for the same container
   # and carries no extra capability.
   test-act:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
     runs-on: [self-hosted, linux, x64]

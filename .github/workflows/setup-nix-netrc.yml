@@ -30,6 +30,7 @@ on:
   pull_request:
     branches:
       - dev
+      - agents
       - main
   push:
     branches:

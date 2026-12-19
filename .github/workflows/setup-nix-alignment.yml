@@ -26,6 +26,7 @@ on:
   pull_request:
     branches:
       - dev
+      - agents
     paths:
       - '.github/setup-nix/**'
       - '.github/workflows/setup-nix-alignment.yml'
