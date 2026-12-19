@@ -4,6 +4,15 @@ on:
   # Allow this workflow to be reused by other workflows:
   workflow_call:
     inputs:
+      environment_name:
+        description: >-
+          Optional GitHub Environment for the job. A caller that keeps this
+          workflow's secrets as ENVIRONMENT secrets names the environment
+          here; the job then reads them from it under the secret names
+          declared below. Empty (the default) runs without an environment.
+        type: string
+        required: false
+        default: ''
       runner:
         description: 'JSON-encoded runner class (single-name self-hosted class, e.g. "eph-linux-x64")'
         default: '["self-hosted", "linux", "x64"]'
@@ -60,6 +69,7 @@ on:
 jobs:
   main:
     runs-on: ${{ fromJSON(inputs.runner) }}
+    environment: ${{ inputs.environment_name }}
     outputs:
       pull-request-url: ${{ steps.create-pr.outputs.pull-request-url }}
       pull-request-number: ${{ steps.create-pr.outputs.pull-request-number }}
