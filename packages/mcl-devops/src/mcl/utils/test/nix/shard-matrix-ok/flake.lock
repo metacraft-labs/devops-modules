@@ -1132,11 +1132,11 @@
     },
     "metacraft-github-actions": {
       "locked": {
-        "lastModified": 1797563486,
-        "narHash": "sha256-gYpWnMimJ4OiDyOx8DdruK/hP0xEgVnQU7UnPCoW3LA=",
+        "lastModified": 1797646739,
+        "narHash": "sha256-ER9BafiH9/+bhVc9fghnR3P2YpV8uFh8wZDTUqkzJCU=",
         "owner": "metacraft-labs",
         "repo": "metacraft-github-actions",
-        "rev": "24155c68b2084a6fc60767c203e3d1d8505198ca",
+        "rev": "ed757fa26c2d4551a597be995a198c4424c4c959",
         "type": "github"
       },
       "original": {
