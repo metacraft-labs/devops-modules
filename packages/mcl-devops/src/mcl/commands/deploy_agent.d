@@ -2176,7 +2176,8 @@ unittest
     assert(status["errorCode"].str != "needs_full_disk_access");
     assert(!recordPath.exists);
 
-    // 6. audit-mgr's condition (b): the same refusal, but the ROLLBACK fails.
+    // 6. A refusal is classified only after a verified rollback. Here the
+    // same refusal comes with a ROLLBACK that fails.
     // Nothing is recorded that would suppress retries; it stays an ordinary,
     // retryable, attempt-spending failure (and keeps its rollback_failed event).
     rollbackFails = true;

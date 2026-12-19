@@ -224,6 +224,72 @@ need new arguments.
    failure is classified on its own; see
    [Full Disk Access Refusals](#full-disk-access-refusals-nix-darwin).
 
+This ordering was hardened after an m3 incident where a newly published
+revision and sequence retained the exact current system store path. Entering
+the pre-switch hook for that non-transaction stopped CI resources even though
+there was no generation to activate. The equality decision therefore remains
+before closure restore and the pre-switch hook, while signature validation and
+durable high-water acceptance remain before the equality decision.
+
+A second m3 incident exposed the inverse edge: activation had selected the
+desired generation, but post-switch CI restoration failed and retained its
+authenticated recovery journal. An identical retry therefore observed the
+desired path as current even though host lifecycle state was not clean. The
+generic engine cannot infer a host's recovery format, so
+`--already-current-recovery-hook` is a separate executable contract called only
+on equality, with `DESIRED_GENERATION CURRENT_GENERATION`. It must validate or
+complete retained state without beginning a new deployment transaction. It is
+not the pre-switch hook: invoking normal preparation on a clean equality would
+recreate the first incident.
+
+This repository provides the engine and nix-darwin option, not m3's
+host-specific recovery implementation. The infra consumer must provide a
+dedicated `m3-phase deploy-recover` executable (or an equivalent recovery-only
+command) and set `alreadyCurrentRecoveryHook` to it before enabling m3's
+lifecycle hooks; the module assertion deliberately rejects that configuration
+when the recovery hook is missing.
+
+The optional lifecycle hooks are executable paths, not shell fragments. The
+agent invokes them with separate arguments so generation values cannot be
+reinterpreted as shell syntax:
+
+```text
+PRE_SWITCH_HOOK  DESIRED_GENERATION PREVIOUS_GENERATION
+POST_SWITCH_HOOK DESIRED_GENERATION PREVIOUS_GENERATION OUTCOME
+ALREADY_CURRENT_RECOVERY_HOOK DESIRED_GENERATION CURRENT_GENERATION
+```
+
+The pre-switch hook runs after closure restoration and generation discovery,
+but before any profile or system switch. Exit 75 means “not ready yet” and is
+the only deferred result. Once readiness succeeds, the post-switch hook runs
+after success, activation failure, health-check failure, and rollback. Its
+`OUTCOME` is one of `succeeded`, `switch-failed`, `healthcheck-failed`, or
+`rolled-back`. A failed post-switch hook prevents a successful deployment from
+being marked converged.
+
+Lifecycle events remain within the checked-in deployment event schema: hook
+execution uses the existing `switch` phase and distinguishes `pre-switch` from
+`post-switch` with `metadata.lifecycleStage`. Readiness deferral uses command
+status `skipped`, exit code 75, error code `deployment_deferred`, and
+`error.retryable = true`; it does not introduce a new phase or status value.
+Both the hook's `switch` event and the terminal `complete` event record the
+hook's stderr summary in `error.details.stderrSummary`, so the outcome itself
+names the readiness condition that failed. The durable deployment state
+message carries the same reason. A readiness hook should therefore print one
+specific reason line on stderr when it defers.
+Darwin activation events report target kind `darwin`.
+
+Both hooks accept a timeout (`--pre-switch-hook-timeout-seconds`,
+`--post-switch-hook-timeout-seconds`; 0, the CLI default, means none). The hook
+then runs under coreutils `timeout`, which terminates its whole process group
+and kills it 30 seconds later if it is still alive; a timed-out hook is a
+failed hook with error code `pre_switch_hook_timeout` /
+`post_switch_hook_timeout`. `--pre-switch-hook-failure abort|continue` decides
+what a failed or timed-out pre-switch hook does: `abort` (the default) fails the
+apply before any switch, retryable and counted against `maxAttempts`;
+`continue` records the failed hook event with `metadata.continuedAfterFailure`
+and switches anyway. Exit 75 always defers, whatever the policy.
+
 ### Full Disk Access Refusals (nix-darwin)
 
 **Requirement.** A nix-darwin activation refused for want of Full Disk Access
