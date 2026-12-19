@@ -232,9 +232,15 @@ need new arguments.
 refused is never selected, activated or rolled back. After the closure restore
 and before the pre-switch hook, the agent runs
 `env checkActivation=1 <desired>/activate`. This is the check-only mode
-nix-darwin's own `darwin-rebuild check` uses: the generation's `preActivation`
-and `system.checks` run, then the script exits 0 and prints `ok`, before any
-other activation script.
+nix-darwin's own `darwin-rebuild check` uses. The script stops after
+`system.checks`, printing `ok` and exiting 0, and runs no later activation
+script.
+
+Check mode runs the desired generation's `preActivation` as root before
+`system.checks`, exactly as `darwin-rebuild check` does: nix-darwin's
+`activate` script orders them that way. So a generation whose checks then
+refuse has still run its `preActivation`. Before this step, that code ran only
+at a real activation, which ran it too and then failed.
 
 When the checks fail:
 
@@ -264,7 +270,7 @@ When the checks fail:
   generation is that one, later polls report the same status without restoring,
   running hooks or re-running the checks. That is the back-off: it ends when the
   desired generation changes, or when an operator removes the file after fixing
-  the cause (for example after creating the account at the Mac). A manual
+  the cause. A manual
   `deploy-apply` does not read the file and always re-runs the checks.
 
 Reason: on two hosts, nix-darwin refused every activation that had to create a
