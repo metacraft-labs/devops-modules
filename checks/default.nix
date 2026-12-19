@@ -40,6 +40,7 @@
     ./runner-mode-manager.nix
     ./ci-runs-on-capability.nix
     ./ci-self-hosted-timeouts.nix
+    ./ci-pr-gating-branches.nix
     ./ci-nixos-runner-hazards.nix
     ./garm-reconcile.nix
     ./garm-repo-entities.nix

@@ -31,6 +31,7 @@ on:
   pull_request:
     branches:
       - dev
+      - agents
     paths:
       - 'flake.lock'
       - '**/flake.lock'

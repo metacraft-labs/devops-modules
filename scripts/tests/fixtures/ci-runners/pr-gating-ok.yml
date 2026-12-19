@@ -1,0 +1,43 @@
+# Fixture for check_pr_gating_branches.py (gate t_ci_pr_gating_branches):
+# a workflow the linter must pass. Not a real workflow.
+name: pr-gating-ok
+on:
+  pull_request:
+    branches:
+      - dev
+      - agents
+    paths:
+      - 'flake.lock'
+jobs:
+  guarded-self-hosted:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+  guarded-reusable:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/reusable-lint.yml
+  hosted:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+  heavy-flake-matrix:
+    if: github.base_ref != 'agents' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/reusable-flake-checks-ci-matrix.yml
+  heavy-long:
+    if: github.base_ref != 'agents' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 60
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+  macos-leg-dropped-for-agents:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        system: ${{ fromJSON(github.base_ref == 'agents' && '["x86_64-linux"]' || '["x86_64-linux", "aarch64-darwin"]') }}
+    runs-on: ${{ fromJSON(matrix.system == 'aarch64-darwin' && '["self-hosted", "macos", "arm64"]' || '["self-hosted", "linux", "x64"]') }}
+    steps:
+      - run: true
