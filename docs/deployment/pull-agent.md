@@ -216,11 +216,64 @@ need new arguments.
    listed file is missing; and reinstalling m1 with stock Nix. A missing file
    adds nothing to the command line, so the failure stays the substituter's own
    401 rather than a new error class.
+   Between the restore and the profile selection, before the pre-switch hook,
+   the agent runs the desired generation's activation checks only. A refusal
+   ends the attempt there; see
+   [Activation Checks Before The Switch](#activation-checks-before-the-switch-nix-darwin).
 4. Execute the desired generation's `activate` directly, without
    `systemd-run`.
 5. If activation fails, atomically restore the previous profile and execute
    the previous generation's `activate` before reporting failure. Automatic
    health-check rollback uses the same pair of operations.
+
+### Activation Checks Before The Switch (nix-darwin)
+
+**Requirement.** A nix-darwin generation whose activation is certain to be
+refused is never selected, activated or rolled back. After the closure restore
+and before the pre-switch hook, the agent runs
+`env checkActivation=1 <desired>/activate`. This is the check-only mode
+nix-darwin's own `darwin-rebuild check` uses: the generation's `preActivation`
+and `system.checks` run, then the script exits 0 and prints `ok`, before any
+other activation script.
+
+When the checks fail:
+
+- The system profile is not written, the generation is not activated, no
+  rollback runs and no generation is created. The pre-switch hook does not run,
+  so a host whose hook stops CI resources does not stop them for an attempt that
+  cannot succeed.
+- A `switch` event named `nix-darwin activation checks` records the failure,
+  with `metadata.lifecycleStage` `activation-checks`. It is followed by a
+  `complete` event, both `failed` with error code `activation_checks_refused`
+  and `retryable = false`. `error.details.stderrSummary` carries the checks'
+  stderr. `metadata.reason` names the refusal:
+  - `needs-full-disk-access:<user>[,<user>...]` when nix-darwin's users module
+    refused to create or delete accounts. It prints `users cannot be created`
+    (or deleted) `over SSH without Full Disk Access` and names each account in
+    `The user <name> could not be created` (or deleted). A launchd daemon
+    without Full Disk Access is never an `Aqua` session, so that module always
+    refuses there. Root alone does not help: the write it probes is guarded by
+    TCC.
+  - `checks-failed` for any other failure.
+- The durable state is `failed` with the reason in its message, and
+  `deploy-apply` exits 78.
+- `deploy-agent` reports `currentState` `non-retryable`, error code
+  `activation_checks_refused`, the reason in its message, and does not consume
+  the retry budget. It records the refused generation in
+  `<state-dir>/<target>.activation-checks-refused.json`. While the desired
+  generation is that one, later polls report the same status without restoring,
+  running hooks or re-running the checks. That is the back-off: it ends when the
+  desired generation changes, or when an operator removes the file after fixing
+  the cause (for example after creating the account at the Mac). A manual
+  `deploy-apply` does not read the file and always re-runs the checks.
+
+Reason: on two hosts, nix-darwin refused every activation that had to create a
+new service account, because the agent runs without Full Disk Access. The
+agent selected the generation, failed activation, rolled back, and tried again
+every poll for about two weeks. That left hundreds of generations, a CI cordon
+for every attempt on one host, and only "Deployment did not converge" as the
+reported cause. How such accounts should be created is a separate host
+decision. This check only makes the refusal immediate, named and quiet.
 
 This ordering was hardened after an m3 incident where a newly published
 revision and sequence retained the exact current system store path. Entering

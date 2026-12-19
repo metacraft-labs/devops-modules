@@ -19,7 +19,10 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
     currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
-    ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest;
+    ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest,
+    deployApplyActivationChecksRefusedExitCode, ActivationChecksRefusal,
+    activationChecksRefusalPath, loadActivationChecksRefusal,
+    removeActivationChecksRefusal, writeActivationChecksRefusal;
 import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
     manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
@@ -287,6 +290,13 @@ JSONValue writeAgentStatus(
         path.dirName.mkdirRecurse;
     path.write(status.toString(JSONOptions.doNotEscapeSlashes));
     return status;
+}
+
+string activationChecksRefusedMessage(string reason, string recordPath)
+{
+    return "nix-darwin activation checks refused the desired generation (" ~ reason
+        ~ "); it is not retried until the desired generation changes or "
+        ~ recordPath ~ " is removed.";
 }
 
 bool isUrlSource(string source)
@@ -595,6 +605,38 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         }
     }
 
+    // THE ACTIVATION-CHECKS BACK-OFF (pull-agent.md, "Activation Checks Before
+    // The Switch"): a nix-darwin generation whose activation checks refused is
+    // not restored, hooked or re-checked again while it is still the desired
+    // one. A host that reached it some other way (an operator's switch at the
+    // Mac) is let through to deploy-apply's already-current path.
+    if (args.activationMode == DeploymentActivationMode.nixDarwin && !args.dryRun)
+    {
+        auto refused = loadActivationChecksRefusal(args.stateDir, args.target);
+        if (!refused.isNull)
+        {
+            DeployApplyArgs generationArgs;
+            generationArgs.activationMode = args.activationMode;
+            generationArgs.systemProfile = args.systemProfile;
+            generationArgs.generationCommand = args.generationCommand;
+            auto desiredPath = manifestDesiredSystemPath(manifest);
+            auto generation = currentGeneration(generationArgs, deps.queryProcess);
+            auto alreadySelected = generation.succeeded
+                && generation.stdout.strip == desiredPath;
+            if (refused.get.generation == desiredPath && !alreadySelected)
+            {
+                auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+                    "non-retryable", previousAttempts, args.maxAttempts, false,
+                    activationChecksRefusedMessage(refused.get.reason,
+                        activationChecksRefusalPath(args.stateDir, args.target)),
+                    "activation_checks_refused");
+                writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+                return 1;
+            }
+            removeActivationChecksRefusal(args.stateDir, args.target);
+        }
+    }
+
     auto temp = tempDir.buildPath("mcl-deploy-agent-" ~ randomUUID.toString);
     temp.mkdir;
     auto manifestPath = temp.buildPath("manifest.json");
@@ -631,6 +673,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     bool incompleteSwitch;
     bool incompleteSwitchBackoff;
     bool retryableRestoreBackoff;
+    string activationChecksRefusal;
     auto result = deployApplyImpl(applyArgs, DeployApplyDependencies(
         runProcess: deps.runProcess,
         queryProcess: deps.queryProcess,
@@ -644,9 +687,32 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         onIncompleteSwitch: { incompleteSwitch = true; },
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
         onRetryableRestoreBackoff: { retryableRestoreBackoff = true; },
+        onActivationChecksRefused: (string reason) { activationChecksRefusal = reason; },
         now: deps.now,
         bootId: deps.bootId,
     ));
+
+    if (result == deployApplyActivationChecksRefusedExitCode)
+    {
+        // Nothing was selected, hooked or activated, so no attempt is spent;
+        // the refusal is recorded so later polls back off (see above).
+        import std.datetime.systime : Clock;
+
+        writeActivationChecksRefusal(args.stateDir, args.target, ActivationChecksRefusal(
+            generation: manifestDesiredSystemPath(manifest),
+            reason: activationChecksRefusal,
+            refusedAt: deps.now !is null ? deps.now() : Clock.currTime.toUnixTime,
+        ));
+        auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+            "non-retryable", previousAttempts, args.maxAttempts, false,
+            activationChecksRefusedMessage(activationChecksRefusal,
+                activationChecksRefusalPath(args.stateDir, args.target)),
+            "activation_checks_refused");
+        writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+        return 1;
+    }
+    if (result == 0)
+        removeActivationChecksRefusal(args.stateDir, args.target);
 
     if (result == deployApplyDeferredExitCode && incompleteSwitchBackoff)
     {
@@ -1924,6 +1990,139 @@ unittest
     assert(!manifestStatePath(stateDir, "converged", "deploy-deferred").exists);
 }
 
+@("test_deploy_agent_darwin_activation_checks_refusal_backs_off_until_the_generation_changes")
+unittest
+{
+    import std.algorithm : canFind, count;
+    import std.file : rmdirRecurse;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-darwin-checks");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto manifestPaths = [base ~ ".1.json", base ~ ".2.json", base ~ ".3.json"];
+    auto eventLog = base ~ ".events.jsonl";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", eventLog] ~ manifestPaths)
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto previous = "/nix/store/11111111111111111111111111111111-darwin-system";
+    auto refusedGeneration = "/nix/store/22222222222222222222222222222222-darwin-system";
+    auto nextGeneration = "/nix/store/33333333333333333333333333333333-darwin-system";
+    void writeManifest(string path, ulong sequence, string desired)
+    {
+        path.write(signManifest(buildManifest(ManifestBuildRequest(
+            deploymentId: "deploy-darwin-checks-" ~ sequence.to!string,
+            target: "m3",
+            system: "aarch64-darwin",
+            gitRevision: "0123456789abcdef0123456789abcdef01234567",
+            sequence: sequence,
+            desiredSystemPath: desired,
+        )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+            .toString(JSONOptions.doNotEscapeSlashes));
+    }
+    writeManifest(manifestPaths[0], 1, refusedGeneration);
+    // A new deployment identity for the SAME generation (CI republishes often).
+    writeManifest(manifestPaths[1], 2, refusedGeneration);
+    writeManifest(manifestPaths[2], 3, nextGeneration);
+
+    bool checksRefuse = true;
+    string current = previous;
+    string[][] commands;
+    ProcessResult fakeRun(string[] command)
+    {
+        commands ~= command.dup;
+        if (command.length >= 5 && command[0] == "nix-env")
+            current = command[$ - 1];
+        if (checksRefuse && command.length == 3 && command[0] == "env"
+            && command[1] == "checkActivation=1")
+            return ProcessResult(1, "", "error: users cannot be create over SSH without Full"
+                ~ " Disk Access, aborting activation\nThe user runquota could not be create as"
+                ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n");
+        return ProcessResult(0, "", "");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, current ~ "\n", "");
+        return ProcessResult(0, "{}", "");
+    }
+    auto checksRuns = () => commands.count!(c => c.length && c[0] == "env");
+
+    DeployAgentArgs args;
+    args.target = "m3";
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.maxAttempts = 1;
+    args.restoreCommand = "restore";
+    args.generationCommand = "current-generation";
+    args.activationMode = DeploymentActivationMode.nixDarwin;
+    args.systemProfile = base ~ ".profile";
+    args.preSwitchHook = "/hooks/readiness";
+    args.eventLog = eventLog;
+    int run(string manifestPath)
+    {
+        args.manifests = [manifestPath];
+        return deployAgentImpl(args, DeployAgentDependencies(
+            runProcess: &fakeRun,
+            queryProcess: &fakeQuery,
+        ));
+    }
+    JSONValue status() { return agentStatusPath(stateDir, "m3").readText.parseJSON; }
+    auto recordPath = activationChecksRefusalPath(stateDir, "m3");
+
+    // 1. Refused: non-retryable, named, no attempt spent, nothing selected.
+    assert(run(manifestPaths[0]) == 1);
+    assert(status["currentState"].str == "non-retryable", status.toString);
+    assert(status["errorCode"].str == "activation_checks_refused");
+    assert(status["retryable"].boolean is false);
+    assert(status["attempts"].integer == 0);
+    assert(status["message"].str.canFind("needs-full-disk-access:runquota"), status.toString);
+    assert(recordPath.exists);
+    assert(checksRuns() == 1);
+    assert(!commands.canFind!(c => c.canFind("/hooks/readiness")));
+    assert(current == previous);
+
+    // 2. The same deployment again, and 3. a new identity for the same
+    // generation: backed off, so no restore, hook or checks run.
+    auto before = commands.length;
+    assert(run(manifestPaths[0]) == 1);
+    assert(run(manifestPaths[1]) == 1);
+    assert(commands.length == before, commands.to!string);
+    assert(status["errorCode"].str == "activation_checks_refused");
+    assert(status["attempts"].integer == 0);
+
+    // 4. The operator fixed the cause and removed the record: re-checked.
+    checksRefuse = false;
+    recordPath.remove;
+    assert(run(manifestPaths[1]) == 0, status.toString);
+    assert(checksRuns() == 2);
+    assert(current == refusedGeneration);
+    assert(status["currentState"].str == "succeeded", status.toString);
+    assert(!recordPath.exists);
+
+    // 5. A refusal, then a new desired generation: the record is dropped and
+    // the new generation is checked and deployed.
+    current = previous;
+    checksRefuse = true;
+    writeManifest(manifestPaths[2], 4, refusedGeneration);
+    assert(run(manifestPaths[2]) == 1);
+    assert(recordPath.exists);
+    checksRefuse = false;
+    writeManifest(manifestPaths[2], 5, nextGeneration);
+    assert(run(manifestPaths[2]) == 0, status.toString);
+    assert(current == nextGeneration);
+    assert(!recordPath.exists);
+}
+
 @("test_deploy_agent_accepts_higher_already_current_manifest_without_activation_attempt")
 unittest
 {
@@ -2166,6 +2365,7 @@ unittest
     uint preRuns;
     uint profileSets;
     uint activations;
+    uint checksRuns;
     uint postRuns;
     uint recoveryRuns;
     ProcessResult fakeRun(string[] command)
@@ -2184,6 +2384,12 @@ unittest
         {
             profileSets++;
             current = desired;
+            return ProcessResult(0, "", "");
+        }
+        // The nix-darwin activation checks: check-only, not a mutation.
+        if (command == ["env", "checkActivation=1", desired ~ "/activate"])
+        {
+            checksRuns++;
             return ProcessResult(0, "", "");
         }
         if (command == [desired ~ "/activate"])
@@ -2258,6 +2464,7 @@ unittest
     assert(activations == 1);
     assert(postRuns == 1);
     assert(recoveryRuns == 0);
+    assert(checksRuns == 1);
 
     // The profile can change after the max-attempt preflight but before the
     // apply-side equality decision. That race must fail closed at the last
