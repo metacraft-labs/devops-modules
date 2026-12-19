@@ -829,10 +829,19 @@
           }
         ];
 
-        # launchd cannot open StandardOut/StandardError paths, nor can the daemon
-        # write the port file, unless these directories already exist. Create
-        # them before nix-darwin reconciles the launchd jobs.
-        system.activationScripts.preActivation.text = lib.mkAfter ''
+        # THE STATE MIGRATIONS run after nix-darwin's system.checks
+        # (extraActivation), never in preActivation, which runs before them. A
+        # generation whose checks refuse is rolled back to the previous one,
+        # which still expects its state at the old path; moving it in
+        # preActivation would leave that generation without it
+        # (docs/deployment/pull-agent.md: "preActivation must be safe to run
+        # for a generation that is then rolled back";
+        # checks/gosti-serve-darwin-migration-order.nix). extraActivation still
+        # runs before nix-darwin reconciles the launchd jobs, so the daemon
+        # starts on the moved state. The move never clobbers: an empty new
+        # directory (the one preActivation creates) is replaced, and anything
+        # else at the new path stops the activation.
+        system.activationScripts.extraActivation.text = lib.mkBefore ''
           ${lib.concatMapStrings (m: ''
             gosti_from=${lib.escapeShellArg m.from}
             gosti_to=${lib.escapeShellArg m.to}
@@ -849,6 +858,13 @@
               echo "gosti-serve: moved $gosti_from to $gosti_to"
             fi
           '') cfg.stateMigrations}
+        '';
+
+        # launchd cannot open StandardOut/StandardError paths, nor can the daemon
+        # write the port file, unless these directories already exist. Create
+        # them before nix-darwin reconciles the launchd jobs. Idempotent, and
+        # harmless for a generation that is then rolled back.
+        system.activationScripts.preActivation.text = lib.mkAfter ''
           ${lib.getExe' pkgs.coreutils "install"} -d -m 0750 -o root -g wheel \
             ${lib.escapeShellArg cfg.stateDir} \
             ${lib.escapeShellArg (builtins.dirOf cfg.standardOutLog)} \

@@ -72,6 +72,7 @@
     ./gosti-serve-linux-deploy.nix
     ./gosti-serve-inventory-textfile.nix
     ./gosti-serve-darwin-posture.nix
+    ./gosti-serve-darwin-migration-order.nix
     ./gosti-serve-identity.nix
     ./gosti-serve-runquota-classes.nix
     ./gosti-serve-migrate-state.nix
