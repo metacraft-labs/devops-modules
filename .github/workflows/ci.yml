@@ -22,6 +22,11 @@ jobs:
   # Pull requests can come from forks. A fork's code must not run on a
   # self-hosted runner, so every job that can run on one (and every reusable
   # workflow call, whose jobs may) is skipped for a fork pull request.
+  #
+  # PRs into agents get the light set: lint and the short single-runner
+  # tests. The heavy jobs (the flake-check matrix, test-act,
+  # test-mcl-secret-integration and the macOS verification leg) run for PRs
+  # into dev and main, where agents is promoted, and on every other trigger.
   # Policy: scripts/ci/check_pr_gating_branches.py.
   lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -188,12 +193,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - system: x86_64-linux
-            runner: [self-hosted, linux, x64]
-          - system: aarch64-darwin
-            runner: [self-hosted, macos, arm64]
-    runs-on: ${{ matrix.runner }}
+        # PRs into agents run the Linux leg only; the macOS leg runs for PRs
+        # into dev and main and on every other trigger.
+        system: ${{ fromJSON(github.base_ref == 'agents' && '["x86_64-linux"]' || '["x86_64-linux", "aarch64-darwin"]') }}
+    runs-on: ${{ fromJSON(matrix.system == 'aarch64-darwin' && '["self-hosted", "macos", "arm64"]' || '["self-hosted", "linux", "x64"]') }}
     steps:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
@@ -341,7 +344,7 @@ jobs:
         run: bash tests/test_runquota_bridge.sh --mutate
 
   test-mcl-secret-integration:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.base_ref != 'agents' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Successful runs: at most 20 minutes (last 100 CI runs).
     timeout-minutes: 45
     runs-on: [self-hosted, linux, x64]
@@ -364,7 +367,7 @@ jobs:
         run: nix run .#checks.x86_64-linux.secret-integration
 
   ci:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.base_ref != 'agents' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/reusable-flake-checks-ci-matrix.yml
     permissions:
       contents: read
@@ -416,7 +419,7 @@ jobs:
   # `eph-linux-x64-nested` class is a transitional alias for the same container
   # and carries no extra capability.
   test-act:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.base_ref != 'agents' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
     runs-on: [self-hosted, linux, x64]
