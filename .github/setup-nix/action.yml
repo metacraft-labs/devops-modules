@@ -375,7 +375,7 @@ runs:
 
     - name: Install Nix
       id: install-nix
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true'
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
@@ -390,7 +390,7 @@ runs:
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
@@ -727,7 +727,7 @@ runs:
         rm -rf "$cache_dir"/gitv3 "$cache_dir"/tarballs
 
     - name: Restore/Save Nix Store GHA Cache
-      uses: nix-community/cache-nix-action@v7
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
       if: ${{ fromJSON(inputs.use-nix-cache || 'false') }}
       with:
         primary-key: ${{ inputs.nix-cache-key }}
