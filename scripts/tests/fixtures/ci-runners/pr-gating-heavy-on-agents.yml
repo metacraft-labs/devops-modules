@@ -1,0 +1,42 @@
+# Fixture for check_pr_gating_branches.py (gate t_ci_pr_gating_branches):
+# a workflow that covers agents but runs heavy jobs there, skips a light job
+# there, and skips a job for dev. Every job is fork-guarded. Not a real workflow.
+name: pr-gating-heavy-on-agents
+on:
+  pull_request:
+    branches:
+      - dev
+      - agents
+jobs:
+  heavy-flake-matrix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/reusable-flake-checks-ci-matrix.yml
+  heavy-long:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 60
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+  heavy-macos-leg:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - runner: [self-hosted, linux, x64]
+          - runner: [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - run: true
+  light-skipped:
+    if: (${{ github.base_ref != 'agents' }}) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 10
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true
+  dev-skipped:
+    if: github.base_ref != 'dev' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 10
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - run: true

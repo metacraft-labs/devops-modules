@@ -3,9 +3,12 @@
   # t_ci_pr_gating_branches: the PR-gating linter
   # (scripts/ci/check_pr_gating_branches.py) FIRES on a PR-gating workflow
   # that omits `agents` and on every fork-reachable self-hosted or
-  # reusable-call job without a same-repository guard, names each one, PASSES
-  # a covered and guarded workflow, and passes this repository's own
-  # workflows. Why: the linter's docstring and issue #888.
+  # reusable-call job without a same-repository guard, on a heavy job (the
+  # flake-check matrix, a long self-hosted job, a macOS leg) that runs for
+  # PRs into agents, on a light job skipped for agents and on any job skipped
+  # for dev; names each one, PASSES a covered, guarded, light-on-agents
+  # workflow, and passes this repository's own workflows. Why: the linter's
+  # docstring and issue #888.
   perSystem =
     { pkgs, ... }:
     let
@@ -36,8 +39,23 @@
             [ "$(grep -c ' :: ' missing.err)" -eq 4 ] \
               || { cat missing.err >&2; fail "the linter flagged an unexpected number of items"; }
 
+            if python3 ${linter} ${fixtures}/pr-gating-heavy-on-agents.yml 2>heavy.err; then
+              cat heavy.err >&2
+              fail "heavy jobs on agents PRs were NOT flagged"
+            fi
+            for job in heavy-flake-matrix heavy-long heavy-macos-leg; do
+              grep -q "job '$job' :: heavy job (.*) runs for PRs into 'agents'" heavy.err \
+                || { cat heavy.err >&2; fail "the linter did not name heavy job $job"; }
+            done
+            grep -q "job 'light-skipped' :: light job is skipped for PRs into 'agents'" heavy.err \
+              || { cat heavy.err >&2; fail "a light job skipped on agents was not named"; }
+            grep -q "job 'dev-skipped' :: tests github.base_ref != 'dev'" heavy.err \
+              || { cat heavy.err >&2; fail "a job skipped for dev was not named"; }
+            [ "$(grep -c ' :: ' heavy.err)" -eq 5 ] \
+              || { cat heavy.err >&2; fail "the linter flagged an unexpected number of heavy-fixture items"; }
+
             python3 ${linter} ${fixtures}/pr-gating-ok.yml \
-              || fail "a covered and guarded workflow was wrongly flagged"
+              || fail "a covered, guarded, light-on-agents workflow was wrongly flagged"
 
             python3 ${linter} ${workflows} \
               || fail "this repository's own workflows fail the PR-gating policy"
