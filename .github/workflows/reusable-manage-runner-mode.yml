@@ -128,6 +128,14 @@ name: manage-runner-mode
 on:
   workflow_call:
     inputs:
+      environment_name:
+        description: >-
+          Optional GitHub Environment for the job. A caller that keeps this
+          workflow's secrets as ENVIRONMENT secrets names the environment
+          here; the job then reads them from it under the secret names
+          declared below. Empty (the default) runs without an environment.
+        type: string
+        default: ''
       org:
         description: 'The organization whose billing drives CI_RUNNER_MODE.'
         type: string
@@ -225,6 +233,7 @@ jobs:
     # spent, which would freeze the switch at github-hosted). An absent
     # visibility (e.g. a schedule payload without `repository`) -> self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.visibility == 'public' && '["ubuntu-latest"]' || inputs.runner) }}
+    environment: ${{ inputs.environment_name }}
     outputs:
       mode: ${{ steps.decide.outputs.mode }}
       failsafe: ${{ steps.decide.outputs.failsafe }}

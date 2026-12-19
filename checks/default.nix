@@ -2,6 +2,7 @@
 {
   imports = [
     ./ci-workflows.nix
+    ./ci-nix-diff-gc-roots.nix
     ./encrypted-s3-artifact.nix
     ./desktop-vms
     ./deployment-docs.nix
@@ -28,6 +29,9 @@
     ./garm-pools-cutover-complete.nix
     ./garm-capability-placement.nix
     ./fleet-alerting.nix
+    ./memory-protection-eval.nix
+    ./memory-protection-exporter.nix
+    ./memory-protection-oomd.nix
     ./alertmanager-routing.nix
     ./fit-monitoring.nix
     ./fit-exporter-repos-env.nix
@@ -38,6 +42,7 @@
     ./ci-self-hosted-timeouts.nix
     ./ci-nixos-runner-hazards.nix
     ./garm-reconcile.nix
+    ./garm-repo-entities.nix
     ./garm-job-cache-self-heal.nix
     ./garm-busy-runner-not-reaped.nix
     ./garm-deleting-capacity.nix
@@ -97,6 +102,7 @@
     ./terraform-ci-matrix.nix
     ./vm-automation-config-validation.nix
     ./vm-automation-darwin-builder-invocation.nix
+    ./vm-automation-windows-builder-invocation.nix
     ./vm-images-macos-release-mapping.nix
   ];
 }

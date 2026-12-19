@@ -6,26 +6,27 @@ SSH health check, as
 
     ${yaml-automation-runner}/bin/yaml-automation-runner \
       --config ${automationConfig} \
-      --vnc localhost:${toString vncPort} \
+      --vnc-host localhost \
+      --vnc-port ${toString vncPort} \
       --debug \
       || echo "Automation completed or VM rebooted"
 
 The runner (`packages/vm-automation/automation_engine.py`, `main`) defines
-`--vnc-host` and `--vnc-port` and no `--vnc`, so argparse refuses the
-abbreviation as ambiguous and exits 2; the `||` fallback then discards that
-status. `docs/virtualisation/vm-images.md` says the credentials there are
-"used by automation and health check", so the runner must run, and the
-health check's result must decide the build.
+`--vnc-host` and `--vnc-port` and no `--vnc`. Argparse treats a bare `--vnc`
+as an ambiguous prefix of both and exits 2, so the OOBE automation never
+runs. `docs/virtualisation/vm-images.md` says the credentials there are
+"used by automation and health check", so the runner must get past its
+command line.
 
 The invocation is read from the builder's source, so the test follows
 whatever the builder calls, and run through the runner's real command line.
 
-STATUS: expected failure. Both defect cases carry `unittest.expectedFailure`,
-which reports an unexpected success as a failure, so the suite turns red once
-the builder is fixed: remove the decorators then. Everything that is not the
-defect (finding the invocation, the runner starting at all, the control
-parse) is checked in `setUpClass`, where a failure is an error rather than
-an expected failure.
+The `|| echo` fallback still discards the runner's status. Whether the
+build must tolerate the VM rebooting mid-automation is an open design
+question, so that case keeps `unittest.expectedFailure`. Everything that is
+not that remaining defect (finding the invocation, the runner starting at
+all, the control parse) is checked in `setUpClass`, where a failure is an
+error rather than an expected failure.
 
 Not covered: that the health check reaches the guest through the port the
 builder forwards, with the builder's credentials (it needs a macOS guest).
@@ -124,7 +125,6 @@ class DarwinBuilderCallsTheRunner(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._temp.cleanup()
 
-    @unittest.expectedFailure
     def test_the_runner_accepts_the_builders_command_line(self) -> None:
         self.assertNotEqual(self.builder_run.returncode, ARGPARSE_REFUSAL, self.builder_run.stderr)
         self.assertNotIn("usage:", self.builder_run.stderr)

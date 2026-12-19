@@ -624,7 +624,8 @@ rec {
         if automationConfig != null && yaml-automation-runner != null then
           "${yaml-automation-runner}/bin/yaml-automation-runner"
           + " --config ${automationConfig}"
-          + " --vnc localhost:${toString vncPort}"
+          + " --vnc-host localhost"
+          + " --vnc-port ${toString vncPort}"
           + " --debug"
         else
           "";
