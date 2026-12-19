@@ -117,6 +117,34 @@
             inventory > "$TMPDIR/twice"
             cmp "$TMPDIR/once" "$TMPDIR/twice"
 
+            # A PYTHONPATH carrying another pre-commit (as a dev shell with
+            # pre-commit among its inputs exports) must not change the hook
+            # the installer writes: the guard compares it with nativeHooks
+            # byte for byte. The decoy is the declared package's module with a
+            # marked template.
+            decoy="$TMPDIR/decoy-site"
+            mkdir -p "$decoy"
+            cp -r ${preCommit.config.package}/${pkgs.python3.sitePackages}/pre_commit "$decoy/"
+            chmod -R u+w "$decoy"
+            printf '# decoy template\n' >> "$decoy/pre_commit/resources/hook-tmpl"
+            # Control: the decoy does reach a plain `pre-commit install`, so
+            # the case below would catch an installer that let it through.
+            mkdir "$TMPDIR/decoy-control"
+            (
+              cd "$TMPDIR/decoy-control"
+              git init -q
+              ln -s ${preCommit.config.configFile} .pre-commit-config.yaml
+              PYTHONPATH="$decoy" ${pkgs.lib.getExe preCommit.config.package} install -c .pre-commit-config.yaml -t pre-commit > /dev/null
+              grep -q '^# decoy template' .git/hooks/pre-commit
+            ) || fail "the decoy PYTHONPATH did not reach pre-commit; the case below proves nothing"
+            new_repo "$TMPDIR/foreign-pythonpath"
+            PYTHONPATH="$decoy" ${pureInstaller}/bin/mcl-install-own-hooks \
+              || fail "an ambient PYTHONPATH changed the native hook the installer writes"
+            if grep -q 'decoy template' .git/hooks/pre-commit; then fail "the decoy template was installed"; fi
+            : > "$HOOK_TEST_RAN"
+            echo one > f; git add f; git commit -qm one
+            test "$(cat "$HOOK_TEST_RAN")" = native
+
             new_repo "$TMPDIR/managed"
             export REPROBUILD_REPRO=${repro}/bin/repro
             "$REPROBUILD_REPRO" hooks ensure --vcs "$PWD"
