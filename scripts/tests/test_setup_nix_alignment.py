@@ -23,6 +23,7 @@ checker that passes everything cannot pass this suite.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -135,6 +136,49 @@ def main() -> int:
         lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("nix-installer-action@v22", "nix-installer-action@v99")),
         "installer action differs",
     )
+    # A ref pinned to a commit sha keeps its tag in a comment
+    # (`uses: <action>@<40-hex sha> # <tag>`). The tag is the version both
+    # actions must agree on; the sha must agree too when both sides pin.
+    sha_a, sha_b = "a" * 40, "b" * 40
+
+    def pin(d: Path, sha: str, tag: str) -> None:
+        text = (d / "action.yml").read_text()
+        assert text.count("nix-installer-action@v22\n") == 2, "fixture must carry two v22 installer refs"
+        (d / "action.yml").write_text(text.replace("nix-installer-action@v22\n", f"nix-installer-action@{sha} # {tag}\n"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pin(make_mga(root), sha_a, "v22")
+        result = run(root)
+        assert "expected two nix-installer-action steps" not in result.stdout, result.stdout
+        assert "metacraft-github-actions: the install and its retry" not in result.stdout, result.stdout
+        assert "installer action differs" not in result.stdout, result.stdout
+        print("ok   a sha-pinned installer ref with its tag in a comment counts as that tag")
+    expect_drift("pinned installer tag differs", lambda d: pin(d, sha_a, "v99"), "installer action differs")
+    expect_drift(
+        "install and retry pinned to different shas",
+        lambda d: edit(d / "action.yml", retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n",
+                       retry_if + f"      uses: DeterminateSystems/nix-installer-action@{sha_b} # v22\n"),
+        "the install and its retry use different installer actions",
+    )
+    expect_drift(
+        "a tag comment on a ref that is not a sha",
+        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("nix-installer-action@v22\n", "nix-installer-action@v22 # v22\n")),
+        "is followed by a comment but is not a 40-hex commit sha",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        # Both sides pinned to the same tag but different commits.
+        devops = Path(tmp) / "devops"
+        shutil.copytree(REPO_ROOT / ".github", devops / ".github")
+        shutil.copytree(REPO_ROOT / "scripts", devops / "scripts")
+        action = devops / ".github/setup-nix/action.yml"
+        text = re.sub(r"nix-installer-action@\S+( # \S+)?\n", f"nix-installer-action@{sha_a} # v22\n", action.read_text())
+        action.write_text(text)
+        mga = Path(tmp) / "mga"
+        pin(make_mga(mga), sha_b, "v22")
+        result = run(mga, devops)
+        assert result.returncode == 1 and "installer action pins differ" in result.stdout, result.stdout
+        print("ok   both sides pinned to one tag but different shas is drift")
     expect_drift(
         "install script diverged",
         lambda d: (d / "install-nix-resilience.sh").write_text((d / "install-nix-resilience.sh").read_text() + "# local tweak\n"),

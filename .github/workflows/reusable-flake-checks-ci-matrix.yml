@@ -240,7 +240,7 @@ jobs:
       pull-requests: write
     steps:
       - name: 'Post initial package status comment'
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -258,7 +258,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with: &setup-nix-no-push
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -293,7 +293,7 @@ jobs:
           grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Generate Shard Matrix
         id: generate-matrix
@@ -310,7 +310,7 @@ jobs:
 
       - name: Post CI matrix comment
         if: steps.generate-matrix.outputs.full_matrix
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -332,7 +332,7 @@ jobs:
       matrix: ${{fromJSON(needs.shard-matrix.outputs.eval_matrix)}}
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -367,7 +367,7 @@ jobs:
           grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Generate CI Matrix
         id: generate-matrix
@@ -388,7 +388,7 @@ jobs:
             --is-initial
 
       - name: Upload CI matrix shard
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         continue-on-error: true
         with:
           name: ${{ matrix.filename }}
@@ -420,10 +420,10 @@ jobs:
     if: needs.shard-matrix.outputs.eval_matrix != '{"include":[]}' &&
       needs.eval-matrix.result == 'success'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -459,7 +459,7 @@ jobs:
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
       - name: Download CI matrix shards
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.eval-matrix.result == 'success'
         continue-on-error: true
         with:
@@ -581,7 +581,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Post CI matrix comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -904,12 +904,12 @@ jobs:
         run: |
           echo "All evaluated outputs were already present in the configured caches."
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: ${{ !matrix.noop }}
 
       - name: Setup Nix
         if: ${{ !matrix.noop }}
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1476,7 +1476,7 @@ jobs:
             fi
           done
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ always() && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
         continue-on-error: true
         with:
@@ -1553,7 +1553,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1596,7 +1596,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Update GitHub Comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}

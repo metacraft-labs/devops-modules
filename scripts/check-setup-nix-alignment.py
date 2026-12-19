@@ -196,14 +196,30 @@ def preflight(action: str, label: str, problems: list[str]) -> str | None:
     return default
 
 
-INSTALLER_USES = re.compile(r"^      uses: (DeterminateSystems/nix-installer-action@\S+)\s*$", re.M)
+# A ref may be pinned to a commit sha with its tag kept in a comment
+# (`uses: <action>@<40-hex sha> # <tag>`). The tag is the version compared;
+# the sha is compared too when both sides pin.
+INSTALLER_USES = re.compile(r"^      uses: (DeterminateSystems/nix-installer-action)@(\S+?)(?:\s+#\s*(\S+))?\s*$", re.M)
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def installer_ref(step: str, label: str, problems: list[str]) -> tuple[str, str | None]:
+    """The installer's (action@version, pinned sha or None) for one step."""
+    m = INSTALLER_USES.search(step)
+    action, ref, tag = m.group(1), m.group(2), m.group(3)
+    if tag is None:
+        return f"{action}@{ref}", None
+    if not COMMIT_SHA.match(ref):
+        problems.append(f"{label}: installer ref {action}@{ref} is followed by a comment but is not a 40-hex commit sha")
+        return f"{action}@{ref}", None
+    return f"{action}@{tag}", ref
 
 
 def steps(action: str) -> list[str]:
     return ["    - name: " + s for s in action.split("\n    - name: ")[1:]]
 
 
-def install_retry(action: str, label: str, problems: list[str]) -> str | None:
+def install_retry(action: str, label: str, problems: list[str]) -> tuple[str, str | None] | None:
     """Check the wait / install / recover / install sequence; return the installer ref."""
     installs = [i for i, s in enumerate(steps(action)) if INSTALLER_USES.search(s)]
     all_steps = steps(action)
@@ -211,9 +227,10 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
         problems.append(f"{label}: expected two nix-installer-action steps (an install and its one retry), found {len(installs)}")
         return None
     first, second = (all_steps[i] for i in installs)
-    refs = {INSTALLER_USES.search(s).group(1) for s in (first, second)}
+    refs = {installer_ref(s, label, problems) for s in (first, second)}
     if len(refs) != 1:
-        problems.append(f"{label}: the install and its retry use different installer actions: {sorted(refs)}")
+        shown = sorted(f"{name} (pinned {sha})" if sha else name for name, sha in refs)
+        problems.append(f"{label}: the install and its retry use different installer actions: {shown}")
     if "continue-on-error: true" not in first:
         problems.append(f"{label}: the first install step lacks continue-on-error: true, so its retry never runs")
     id_match = re.search(r"^      id: (\S+)$", first, re.M)
@@ -233,7 +250,7 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
                 problems.append(f"{label}: the {name} step does not run only when the first install failed ({outcome})")
         if "continue-on-error" in second:
             problems.append(f"{label}: the retry must not continue-on-error: a second failure fails the job")
-    return min(refs)
+    return min(refs, key=lambda r: (r[0], r[1] or ""))
 
 
 def step_block(step: str, name: str) -> dict[str, str]:
@@ -335,8 +352,12 @@ def compare(devops_root: Path, mga_root: Path) -> list[str]:
 
     devops_installer = install_retry(devops_action, "devops-modules", problems)
     mga_installer = install_retry(mga_action, "metacraft-github-actions", problems)
-    if devops_installer and mga_installer and devops_installer != mga_installer:
-        problems.append(f"installer action differs: devops-modules {devops_installer}, metacraft-github-actions {mga_installer}")
+    if devops_installer and mga_installer:
+        (devops_name, devops_sha), (mga_name, mga_sha) = devops_installer, mga_installer
+        if devops_name != mga_name:
+            problems.append(f"installer action differs: devops-modules {devops_name}, metacraft-github-actions {mga_name}")
+        elif devops_sha and mga_sha and devops_sha != mga_sha:
+            problems.append(f"installer action pins differ for {devops_name}: devops-modules {devops_sha}, metacraft-github-actions {mga_sha}")
 
     devops_with = pinned_nix(devops_action, "devops-modules", problems)
     mga_with = pinned_nix(mga_action, "metacraft-github-actions", problems)
