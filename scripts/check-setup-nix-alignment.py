@@ -83,6 +83,10 @@ PIN_SOURCE_SCRIPT = {"devops-modules": "read-locked-nix-pin.sh"}
 
 # Installer `with:` inputs the two actions set differently on purpose.
 INTENTIONAL_WITH_DIFFERENCES = {
+    "source-tag": (
+        "devops-modules names the nix-installer release; metacraft-github-actions "
+        "still takes the `stable` channel until it adopts the same pin"
+    ),
     "extra-conf": (
         "devops-modules adds allow-symlinked-store when the runner's /nix is a "
         "symlink; metacraft-github-actions has no such case"
@@ -196,7 +200,20 @@ def preflight(action: str, label: str, problems: list[str]) -> str | None:
     return default
 
 
-INSTALLER_USES = re.compile(r"^      uses: (DeterminateSystems/nix-installer-action@\S+)\s*$", re.M)
+# `uses: OWNER/REPO@REF`, optionally `@<40-hex sha> # <tag>`. A sha-pinned
+# step is compared by the tag its comment names, so a side that pins by sha
+# and a side that still names the tag agree when they run the same release.
+INSTALLER_USES = re.compile(
+    r"^      uses: (DeterminateSystems/nix-installer-action)@(\S+)(?:[ \t]+#[ \t]*(\S+))?[ \t]*$", re.M
+)
+
+
+def installer_version(step: str) -> str:
+    match = INSTALLER_USES.search(step)
+    action, ref, tag = match.group(1), match.group(2), match.group(3)
+    if re.fullmatch(r"[0-9a-f]{40}", ref) and tag:
+        ref = tag
+    return f"{action}@{ref}"
 
 
 def steps(action: str) -> list[str]:
@@ -211,7 +228,7 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
         problems.append(f"{label}: expected two nix-installer-action steps (an install and its one retry), found {len(installs)}")
         return None
     first, second = (all_steps[i] for i in installs)
-    refs = {INSTALLER_USES.search(s).group(1) for s in (first, second)}
+    refs = {installer_version(s) for s in (first, second)}
     if len(refs) != 1:
         problems.append(f"{label}: the install and its retry use different installer actions: {sorted(refs)}")
     if "continue-on-error: true" not in first:

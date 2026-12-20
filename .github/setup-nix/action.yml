@@ -375,12 +375,16 @@ runs:
 
     - name: Install Nix
       id: install-nix
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true'
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
       with:
         determinate: false
+        # The installer binary, by release: without it the action downloads
+        # whatever `stable` names at run time. These are what `stable` served
+        # on 2026-12-20 (x86_64-darwin builds stopped at v3.12.2).
+        source-tag: ${{ (runner.os == 'macOS' && runner.arch == 'X64') && 'v3.12.2' || 'v3.25.0' }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
@@ -390,10 +394,14 @@ runs:
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        # The installer binary, by release: without it the action downloads
+        # whatever `stable` names at run time. These are what `stable` served
+        # on 2026-12-20 (x86_64-darwin builds stopped at v3.12.2).
+        source-tag: ${{ (runner.os == 'macOS' && runner.arch == 'X64') && 'v3.12.2' || 'v3.25.0' }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
@@ -425,8 +433,26 @@ runs:
 
         echo "::add-mask::$NETBIRD_SETUP_KEY"
 
+        # A fixed NetBird release, checked against the sha256 its release
+        # publishes (netbird_<version>_checksums.txt), rather than a remote
+        # install script that resolves `latest`.
         if ! command -v netbird >/dev/null 2>&1; then
-          curl -fsSL https://pkgs.netbird.io/install.sh | sh
+          netbird_version=0.85.2
+          case "$(uname -m)" in
+            x86_64) netbird_arch=amd64 netbird_sha256=1bc4c4c2349919c64a3686df5c92ce4dd562a1d612d43d2af55035c656d0bf00 ;;
+            aarch64 | arm64) netbird_arch=arm64 netbird_sha256=121dc48ff07169745eba05af2466d2fdb554266d347ea5a7fcfd72a9175968b9 ;;
+            *)
+              echo "::error::setup-nix: no pinned NetBird build for $(uname -m)"
+              exit 1
+              ;;
+          esac
+          netbird_tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$netbird_tmp/netbird.tar.gz" \
+            "https://github.com/netbirdio/netbird/releases/download/v${netbird_version}/netbird_${netbird_version}_linux_${netbird_arch}.tar.gz"
+          echo "${netbird_sha256}  $netbird_tmp/netbird.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$netbird_tmp/netbird.tar.gz" -C "$netbird_tmp" netbird
+          sudo install -m 0755 "$netbird_tmp/netbird" /usr/local/bin/netbird
+          rm -rf "$netbird_tmp"
         fi
 
         sudo netbird service install >/dev/null 2>&1 || true
@@ -695,7 +721,8 @@ runs:
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # nixpkgs at the revision this repository's flake.lock locks (nixos-26.05).
+        attic=(nix shell --accept-flake-config github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#attic-client -c attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend
@@ -727,7 +754,7 @@ runs:
         rm -rf "$cache_dir"/gitv3 "$cache_dir"/tarballs
 
     - name: Restore/Save Nix Store GHA Cache
-      uses: nix-community/cache-nix-action@v7
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
       if: ${{ fromJSON(inputs.use-nix-cache || 'false') }}
       with:
         primary-key: ${{ inputs.nix-cache-key }}
