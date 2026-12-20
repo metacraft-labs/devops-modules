@@ -1,7 +1,12 @@
 { ... }:
 {
   perSystem =
-    { pkgs, ... }:
+    {
+      pkgs,
+      lib,
+      self',
+      ...
+    }:
     let
       flakeChecksWorkflow = ../.github/workflows/reusable-flake-checks-ci-matrix.yml;
       terraformWorkflow = ../.github/workflows/reusable-terraform-ci.yml;
@@ -42,6 +47,34 @@
           }
           ''
             BASH_BIN=${pkgs.bash}/bin/bash python3 ${../scripts/tests/test_reusable_flake_cancellation.py} ${flakeChecksWorkflow}
+            touch "$out"
+          '';
+
+      # The jobs of reusable-lint.yml and this matrix keep to infra's
+      # deploy-pipeline lane reservation: each job's `if:`, its first step
+      # (with and without the lane runner's marker), the later steps that run
+      # after a failure, and a lane request carried in matrix-pre.json through
+      # the real `mcl-devops merge-ci-matrices`, plus the mutants the test
+      # carries. github_expressions.py is a local double of GitHub's hosted
+      # expression service; the steps run in real Bash.
+      checks.reusable-workflows-deploy-lane-guard =
+        pkgs.runCommand "reusable-workflows-deploy-lane-guard"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            export HOME="$TMPDIR"
+            cp ${../scripts/tests/github_expressions.py} github_expressions.py
+            cp ${../scripts/tests/test_deploy_lane_guard.py} test_deploy_lane_guard.py
+            BASH_BIN=${pkgs.bash}/bin/bash \
+            MCL_DEVOPS=${lib.getExe' self'.packages.mcl-devops "mcl-devops"} \
+            REQUIRE_MCL_DEVOPS=1 \
+              python3 test_deploy_lane_guard.py \
+              ${../.github/workflows/reusable-lint.yml} ${flakeChecksWorkflow} -v
             touch "$out"
           '';
 
