@@ -933,6 +933,13 @@
       # (emitted here); `labels` is the operator-declared advertised set the
       # reconcile LINTS ⊆ derived (fail-closed), and `policyLabels` are the
       # attested labels appended after derivation.
+      # The provider routes that deliver a pool's runner environment (see the
+      # services.garm.pools.<name>.runnerEnvironment assertions): Incus system
+      # containers, local or behind `vm-harness serve`.
+      runnerEnvironmentRoute =
+        p:
+        p != null && (p.backend == "incus" || (p.backend == "remote" && p.remote.targetBackend == "incus"));
+
       desiredPools = lib.mapAttrsToList (_: pl: {
         name = pl.poolName;
         org = pl.org;
@@ -1553,10 +1560,14 @@
             local lname="$1" oid="$2" prov="$3" tags="$4" image="$5" flavor="$6"
             local ostype="$7" osarch="$8" minr="$9" maxr="''${10}" prio="''${11}"
             local boot="''${12}" enabled="''${13}" group="''${14}" extras="''${15}"
-            local group_flag="" enabled_flag extras_flag="" tpl_flag="" pid out tmp errf
+            local group_flag="" enabled_flag tpl_flag="" pid out tmp errf
+            # The extra specs are JSON and may carry spaces or glob characters
+            # (a runner environment value), so they travel as one quoted argv
+            # word, never through word splitting.
+            local -a extras_args=()
             [ -n "$group" ] && [ "$group" != "null" ] && group_flag="--runner-group=$group"
             if [ "$enabled" = "true" ]; then enabled_flag="--enabled=true"; else enabled_flag="--enabled=false"; fi
-            [ -n "$extras" ] && [ "$extras" != "{}" ] && extras_flag="--extra-specs=$extras"
+            if [ -n "$extras" ] && [ "$extras" != "{}" ]; then extras_args=("--extra-specs=$extras"); fi
             # macOS needs an EXPLICIT runner-install template; nothing else does.
             # GARM seeds exactly four system templates (linux/windows ×
             # github/gitea, database/sql/sql.go `ensureTemplates`), and pool
@@ -1588,7 +1599,7 @@
               if ! garm-cli pool update "$pid" --image "$image" --flavor "$flavor" \
                 --tags "$tags" $enabled_flag --min-idle-runners "$minr" \
                 --max-runners "$maxr" --priority "$prio" \
-                --runner-bootstrap-timeout "$boot" $group_flag $extras_flag $tpl_flag \
+                --runner-bootstrap-timeout "$boot" $group_flag "''${extras_args[@]}" $tpl_flag \
                 >/dev/null 2>"$errf"; then
                 pool_failed "$lname" "update" "$(cat "$errf")"
                 rm -f "$errf"
@@ -1602,7 +1613,7 @@
                 --image "$image" --flavor "$flavor" --tags "$tags" $enabled_flag \
                 --min-idle-runners "$minr" --max-runners "$maxr" --priority "$prio" \
                 --os-type "$ostype" --os-arch "$osarch" \
-                --runner-bootstrap-timeout "$boot" $group_flag $extras_flag $tpl_flag 2>"$errf")"; then
+                --runner-bootstrap-timeout "$boot" $group_flag "''${extras_args[@]}" $tpl_flag 2>"$errf")"; then
                 pool_failed "$lname" "add" "$(cat "$errf")"
                 rm -f "$errf"
                 return 1
@@ -4844,6 +4855,12 @@
                       cannot (only Linux guests on GARM's upstream install
                       template carry them).
 
+                      Evaluation accepts it only for a Linux pool whose provider
+                      is `incus`, or `remote` with `remote.targetBackend =
+                      "incus"`, and only when no scale set, capability pool or
+                      burst pool shares the pool's runner group (they cannot
+                      carry it).
+
                       Names must match `[A-Z_][A-Z0-9_]*`; values must be
                       non-empty and free of control characters. Both are
                       asserted at evaluation and checked again by the provider.
@@ -5284,6 +5301,50 @@
                   message = "services.garm.pools.${n}.runnerEnvironment.${k}: the name must match [A-Z_][A-Z0-9_]* and the value must be non-empty with no control characters.";
                 }) pl.runnerEnvironment
               ) cfg.pools
+            )
+            # A runner environment only reaches the guest on the routes the
+            # provider is tested to deliver it on: a Linux pool whose provider
+            # runs Incus system containers, locally or behind `vm-harness serve`.
+            # Any other route (AWS, agentharbor, libvirt, the Apple-silicon
+            # backends, Windows, macOS) would start runners without it, so it
+            # is refused here.
+            ++ lib.mapAttrsToList (
+              n: pl:
+              let
+                p = cfg.providers.${pl.provider} or null;
+                route =
+                  if p == null then
+                    "undeclared"
+                  else if p.backend == "remote" then
+                    "remote -> ${p.remote.targetBackend}"
+                  else
+                    p.backend;
+              in
+              {
+                assertion = pl.runnerEnvironment == { } || (pl.osType == "linux" && runnerEnvironmentRoute p);
+                message = "services.garm.pools.${n}.runnerEnvironment: provider \"${pl.provider}\" (${route}) with osType \"${pl.osType}\" does not deliver a runner environment. Only Linux pools on an `incus` provider, or a `remote` provider with remote.targetBackend = \"incus\", carry one.";
+              }
+            ) cfg.pools
+            # A runner group whose pools export a runner environment admits no
+            # scale set, capability pool or burst pool: none of them can carry
+            # it, so a job routed to the group could run without it. Group
+            # names compare case-insensitively, and "" is the default group
+            # (the only one a burst pool can join).
+            ++ (
+              let
+                envPools = lib.filterAttrs (_: pl: pl.runnerEnvironment != { }) cfg.pools;
+                groupKey = g: lib.toLower g;
+                showGroup = g: if g == "" then "(the default group)" else "\"${g}\"";
+                envPoolsIn =
+                  g: lib.attrNames (lib.filterAttrs (_: pl: groupKey pl.runnerGroup == groupKey g) envPools);
+                check = kind: n: g: {
+                  assertion = envPoolsIn g == [ ];
+                  message = "services.garm.${kind}.${n}: runner group ${showGroup g} holds pools that export a runner environment (${lib.concatStringsSep ", " (envPoolsIn g)}), which a ${kind} entry cannot carry; move it to another runner group.";
+                };
+              in
+              lib.mapAttrsToList (n: ss: check "scaleSets" n ss.runnerGroup) cfg.scaleSets
+              ++ lib.mapAttrsToList (n: cp: check "capabilityPools" n cp.runnerGroup) cfg.capabilityPools
+              ++ lib.mapAttrsToList (n: _: check "burstPools" n "") cfg.burstPools
             )
             # RC2: a pool must reference a declared provider.
             ++ lib.mapAttrsToList (n: pl: {
