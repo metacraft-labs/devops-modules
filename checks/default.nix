@@ -71,6 +71,7 @@
     ./vmharness-serve-win-libvirt.nix
     ./runner-label-taxonomy.nix
     ./s3-artifact-store.nix
+    ./s3-artifact-store-dirs.nix
     ./repro-binary-cache-systemd.nix
     ./repro-binary-cache-cross-host.nix
     ./repro-cache-client-render.nix

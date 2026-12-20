@@ -396,6 +396,19 @@
           default = "${stateDir}/data";
           description = "Garage object data-block directory (the dedicated /storage dataset in prod).";
         };
+        dataDirMountpoint = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "/storage/s3-artifact-store";
+          description = ''
+            Mountpoint of the dataset that holds `dataDir`, when `dataDir` is
+            outside the StateDirectory on a dataset of its own.
+            garage-storage-dirs then refuses unless it is mounted, so the
+            directory is never created on the filesystem underneath, and the
+            directory directly above the mountpoint may be writable by other
+            accounts (a mounted mountpoint cannot be renamed or replaced).
+          '';
+        };
 
         networkAcl.allow = mkOption {
           type = types.listOf types.str;
@@ -551,29 +564,49 @@
             Type = "oneshot";
             RemainAfterExit = true;
           };
-          path = [ pkgs.coreutils ];
+          path = [
+            pkgs.coreutils
+            pkgs.util-linux
+          ];
           script = ''
             set -euo pipefail
 
-            # Every existing ancestor must be a real directory owned by root
-            # that garage cannot write: not world-writable, and group-writable
-            # only for a group garage is not in. Checked before the parents
-            # are created and again after.
-            garage_gids=" $(id -G garage) "
+            mp=${escapeShellArg (if cfg.dataDirMountpoint == null then "" else cfg.dataDirMountpoint)}
+            if [ -n "$mp" ] && ! mountpoint -q "$mp"; then
+              echo "garage-storage-dirs: $mp is not mounted; refusing to create anything under it" >&2
+              exit 1
+            fi
+
+            # True when an account other than root can write the directory:
+            # it is not owned by root, it is writable by others, or it is
+            # writable by a group other than root's.
+            others_can_write() {
+              local owner group mode
+              owner=$(stat -c %u "$1")
+              group=$(stat -c %g "$1")
+              mode=$(stat -c %a "$1")
+              [ "$owner" != 0 ] ||
+                [ $((8#$mode & 8#002)) -ne 0 ] ||
+                { [ $((8#$mode & 8#020)) -ne 0 ] && [ "$group" != 0 ]; }
+            }
+
+            # Every existing ancestor must be a real directory that no
+            # account but root can write. The one exception is the directory
+            # directly above a mounted dataDirMountpoint. Checked before the
+            # parents are created and again after.
             check_ancestors() {
-              local p=$1 owner group mode
+              local p=$1
               while p=$(dirname "$p"); [ "$p" != / ]; do
                 [ -e "$p" ] || [ -L "$p" ] || continue
                 if [ -L "$p" ] || [ ! -d "$p" ]; then
                   echo "garage-storage-dirs: $p is not a real directory; refusing to create $1 under it" >&2
                   return 1
                 fi
-                owner=$(stat -c %u "$p")
-                group=$(stat -c %g "$p")
-                mode=$(stat -c %a "$p")
-                if [ "$owner" != 0 ] || [ $((8#$mode & 8#002)) -ne 0 ] ||
-                  { [ $((8#$mode & 8#020)) -ne 0 ] && [[ $garage_gids == *" $group "* ]]; }; then
-                  echo "garage-storage-dirs: garage can write $p (uid $owner, gid $group, mode $mode); refusing to create $1 under it" >&2
+                if others_can_write "$p"; then
+                  if [ -n "$mp" ] && [ "$p" = "$(dirname "$mp")" ]; then
+                    continue
+                  fi
+                  echo "garage-storage-dirs: $p ($(stat -c '%U:%G %a' "$p")) is writable by an account other than root; refusing to create $1 under it" >&2
                   return 1
                 fi
               done
