@@ -373,6 +373,12 @@
           )
           script = script.replace("''${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }}", "mcl-devops")
 
+          # attic login must run attic-client from a nixpkgs revision pinned by
+          # full commit hash; a floating registry name or branch does not match.
+          ATTIC_LOGIN_PINNED = (
+              r"^nix shell github:NixOS/nixpkgs/[0-9a-f]{40}#attic-client -c attic login "
+          )
+
           with tempfile.TemporaryDirectory() as temp:
               temp_path = Path(temp)
               script_path = temp_path / "cache-policy.sh"
@@ -446,6 +452,7 @@
                   stderr_contains=(),
                   log_contains=(),
                   log_absent=(),
+                  log_patterns=(),
                   expect_artifact=None,
               ):
                   log_path.write_text("")
@@ -480,6 +487,8 @@
                       require(needle in log, f"{name}: command log missing {needle!r}: {log}")
                   for needle in log_absent:
                       require(needle not in log, f"{name}: command log unexpectedly contained {needle!r}: {log}")
+                  for pattern in log_patterns:
+                      require(re.search(pattern, log, re.MULTILINE), f"{name}: command log missing /{pattern}/: {log}")
                   if expect_artifact is not None:
                       artifact = case_dir / ".result" / "deployment-cache-push-events.jsonl"
                       has_artifact = artifact.exists() and artifact.read_text().strip()
@@ -515,7 +524,7 @@
                   },
                   0,
                   stdout_contains=("attic login failed with exit 19; continuing",),
-                  log_contains=("nix shell nixpkgs#attic-client -c attic login",),
+                  log_patterns=(ATTIC_LOGIN_PINNED,),
                   log_absent=("mcl-devops backend=attic",),
                   expect_artifact=False,
               )
@@ -528,7 +537,7 @@
                   },
                   19,
                   stderr_contains=("Required deployment cache backend attic failed during attic login",),
-                  log_contains=("nix shell nixpkgs#attic-client -c attic login",),
+                  log_patterns=(ATTIC_LOGIN_PINNED,),
                   expect_artifact=False,
               )
               run_case(
@@ -540,7 +549,8 @@
                   },
                   0,
                   stdout_contains=("cache push and substitute probe failed with exit 23; continuing",),
-                  log_contains=("nix shell nixpkgs#attic-client -c attic login", "mcl-devops backend=attic"),
+                  log_contains=("mcl-devops backend=attic",),
+                  log_patterns=(ATTIC_LOGIN_PINNED,),
                   expect_artifact=True,
               )
               run_case(
@@ -552,7 +562,8 @@
                   },
                   23,
                   stderr_contains=("Required deployment cache backend attic failed during cache push and substitute probe",),
-                  log_contains=("nix shell nixpkgs#attic-client -c attic login", "mcl-devops backend=attic"),
+                  log_contains=("mcl-devops backend=attic",),
+                  log_patterns=(ATTIC_LOGIN_PINNED,),
                   expect_artifact=True,
               )
               run_case(
