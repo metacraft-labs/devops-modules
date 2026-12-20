@@ -407,6 +407,8 @@
             directory is never created on the filesystem underneath, and the
             directory directly above the mountpoint may be writable by other
             accounts (a mounted mountpoint cannot be renamed or replaced).
+            Every Garage directory outside the StateDirectory (`dataDir`, and
+            `metadataDir` when it is outside too) must be below it.
           '';
         };
 
@@ -440,6 +442,14 @@
               cfg.dataDirMountpoint == null
               || lib.hasPrefix "${lib.removeSuffix "/" cfg.dataDirMountpoint}/" cfg.dataDir;
             message = "mcl.s3-artifact-store: dataDir (${cfg.dataDir}) must be below dataDirMountpoint (${toString cfg.dataDirMountpoint}).";
+          }
+          {
+            assertion =
+              cfg.dataDirMountpoint == null
+              || lib.all (
+                d: lib.hasPrefix "${lib.removeSuffix "/" cfg.dataDirMountpoint}/" d
+              ) stateDirsOutsideState;
+            message = "mcl.s3-artifact-store: every Garage directory outside ${stateDir} (${lib.concatStringsSep ", " stateDirsOutsideState}) must be below dataDirMountpoint (${toString cfg.dataDirMountpoint}).";
           }
         ];
 
@@ -610,8 +620,9 @@
 
             # Every existing ancestor must be a real directory that no
             # account but root can write. The one exception is the directory
-            # directly above a mounted dataDirMountpoint. Checked before the
-            # parents are created and again after.
+            # directly above a mounted dataDirMountpoint, and only for a
+            # directory below that mountpoint. Checked before the parents
+            # are created and again after.
             check_ancestors() {
               local p=$1
               while p=$(dirname "$p"); [ "$p" != / ]; do
@@ -622,7 +633,9 @@
                 fi
                 if others_can_write "$p"; then
                   if [ -n "$mp" ] && [ "$p" = "$(dirname "$mp")" ]; then
-                    continue
+                    case $1 in
+                      "$mp"/*) continue ;;
+                    esac
                   fi
                   echo "garage-storage-dirs: $p ($(stat -c '%U:%G %a' "$p")) is writable by an account other than root; refusing to create $1 under it" >&2
                   return 1
