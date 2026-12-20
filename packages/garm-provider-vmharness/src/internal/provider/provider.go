@@ -1045,6 +1045,15 @@ func bootstrapRendererBackend(cfg *config.Config) config.BackendKind {
 }
 
 func renderRunnerBootstrapForBackend(backendKind config.BackendKind, bootstrapParams commonParams.BootstrapInstance, tools commonParams.RunnerApplicationDownload, runnerName string) ([]byte, error) {
+	// The pool's runner environment (runner_environment.go): checked first, and
+	// refused on every route that cannot deliver it.
+	envVars, err := parseRunnerEnvironment(bootstrapParams.ExtraSpecs)
+	if err != nil {
+		return nil, err
+	}
+	if len(envVars) > 0 && !runnerEnvironmentRoute(backendKind, bootstrapParams.OSType) {
+		return nil, fmt.Errorf("extra_specs.%s is not supported for %s guests rendered for the %s backend", runnerEnvironmentSpecKey, bootstrapParams.OSType, backendKind)
+	}
 	if bootstrapParams.OSType == commonParams.OSType("macos") {
 		return renderMacOSRunnerInstallScript(bootstrapParams, tools, runnerName)
 	}
@@ -1060,7 +1069,11 @@ func renderRunnerBootstrapForBackend(backendKind config.BackendKind, bootstrapPa
 	}
 	// Upstream's default templates reuse any runner found at the runner home
 	// without checking its version; inject the cached-runner version guard.
-	return guardUpstreamRunnerInstallScript(bootstrapParams, tools, script)
+	script, err = guardUpstreamRunnerInstallScript(bootstrapParams, tools, script)
+	if err != nil {
+		return nil, err
+	}
+	return applyRunnerEnvironment(bootstrapParams, envVars, script)
 }
 
 func replaceURLInBytes(data []byte, oldURL, newURL string) []byte {
@@ -1168,8 +1181,18 @@ func (p *Provider) CreateInstance(ctx context.Context, bootstrapParams commonPar
 	// GARM's own template so the guest installs + JIT-registers the runner. The
 	// injection of this into the guest is the M3 config-drive path; we render it
 	// here and carry it through the backend seam.
+	envVars, err := parseRunnerEnvironment(bootstrapParams.ExtraSpecs)
+	if err != nil {
+		return commonParams.ProviderInstance{}, err
+	}
 	var bootstrap []byte
-	if tools, err := pickTools(bootstrapParams); err == nil {
+	tools, toolsErr := pickTools(bootstrapParams)
+	if toolsErr != nil && len(envVars) > 0 {
+		// Without tools no runner bootstrap is rendered, so nothing could carry
+		// the pool's runner environment.
+		return commonParams.ProviderInstance{}, fmt.Errorf("extra_specs.%s needs a runner bootstrap: %w", runnerEnvironmentSpecKey, toolsErr)
+	}
+	if toolsErr == nil {
 		rendererBackend := bootstrapRendererBackend(p.cfg)
 		script, serr := renderRunnerBootstrapForBackend(rendererBackend, bootstrapParams, tools, bootstrapParams.Name)
 		if serr != nil {
@@ -1314,6 +1337,9 @@ func (p *Provider) ValidatePoolInfo(ctx context.Context, image string, flavor st
 		var probe map[string]any
 		if err := json.Unmarshal([]byte(extraspecs), &probe); err != nil {
 			return fmt.Errorf("invalid extra_specs: %w", err)
+		}
+		if _, err := parseRunnerEnvironment(json.RawMessage(extraspecs)); err != nil {
+			return err
 		}
 	}
 	return nil

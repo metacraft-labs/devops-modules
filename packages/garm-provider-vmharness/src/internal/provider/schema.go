@@ -213,7 +213,8 @@ const configJSONSchema = `{
 // that CreateInstance does not currently consume. In particular, remote Incus
 // grants never flow through this object: they come only from trusted [remote]
 // provider configuration. Formalising the older pool-level surface belongs to
-// a separate compatibility milestone.
+// a separate compatibility milestone. runner_environment is consumed, and
+// checked strictly, by runner_environment.go.
 const extraSpecsJSONSchema = `{
 	"$schema": "http://json-schema.org/draft-07/schema#",
 	"title": "garm-provider-vmharness extra_specs",
@@ -230,6 +231,12 @@ const extraSpecsJSONSchema = `{
 		"incus_nested_kvm": {
 			"type": "boolean",
 			"description": "Expose the host /dev/kvm into this pool's per-job incus containers with a guest-local mode that lets the unprivileged runner use it, and set security.nesting=true so qemu-system-* -enable-kvm gets hardware-accelerated virtualisation. Backs the runs-on:incus nested-VM path (HR2)."
+		},
+		"runner_environment": {
+			"type": "object",
+			"propertyNames": {"pattern": "^[A-Z_][A-Z0-9_]*$"},
+			"additionalProperties": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},
+			"description": "Variables the runner exports to every job of this pool, written to the runner's .env before it is configured. Linux guests on GARM's upstream install template only; any other route refuses the create. Names match [A-Z_][A-Z0-9_]*; values are non-empty with no control characters. Not for secrets: values reach the guest in plain text."
 		}
 	},
 	"additionalProperties": true

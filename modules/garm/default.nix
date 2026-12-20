@@ -953,7 +953,13 @@
         runnerBootstrapTimeout = pl.runnerBootstrapTimeout;
         runnerGroup = pl.runnerGroup;
         enabled = pl.enabled;
-        extraSpecs = "{}";
+        # A JSON string, as `garm-cli pool add/update --extra-specs` takes it.
+        # "{}" (no extra specs) unless the pool declares a runner environment.
+        extraSpecs =
+          if pl.runnerEnvironment == { } then
+            "{}"
+          else
+            builtins.toJSON { runner_environment = pl.runnerEnvironment; };
       }) cfg.pools;
 
       # RB3: DESIRED capability pools — one per capabilityPools.<name>, each
@@ -4823,6 +4829,34 @@
                       `terraform/github/governance.nix` engine renders it.
                     '';
                   };
+                  runnerEnvironment = mkOption {
+                    type = types.attrsOf types.str;
+                    default = { };
+                    example = {
+                      EXAMPLE_POOL_MARKER = "1";
+                    };
+                    description = ''
+                      Variables the runner of every instance in this pool exports
+                      to the jobs it runs. Rendered into the pool's provider
+                      `extra_specs` as `runner_environment`; garm-provider-vmharness
+                      writes them to the runner's `.env` before the runner is
+                      configured, and refuses the create on any route where it
+                      cannot (only Linux guests on GARM's upstream install
+                      template carry them).
+
+                      Names must match `[A-Z_][A-Z0-9_]*`; values must be
+                      non-empty and free of control characters. Both are
+                      asserted at evaluation and checked again by the provider.
+                      Values are not secret: they reach the guest in plain text.
+
+                      Empty (the default) renders the pool's extra specs exactly
+                      as before. An older provider ignores the key, so its
+                      runners start without the variables. Removing every
+                      variable from an existing pool does not clear the stored
+                      extra specs (the reconcile passes `--extra-specs` only
+                      when they are non-empty); recreate the pool for that.
+                    '';
+                  };
                   enabled = mkOption {
                     type = types.bool;
                     default = true;
@@ -5238,6 +5272,19 @@
               assertion = pl.minIdleRunners <= pl.maxRunners;
               message = "services.garm.pools.${n}: minIdleRunners (${toString pl.minIdleRunners}) must be <= maxRunners (${toString pl.maxRunners}).";
             }) cfg.pools
+            # A pool's runner environment: names the runner's `.env` and a
+            # shell can carry, values on one line. The provider checks the
+            # same rules and refuses the create; this fails the build first.
+            ++ lib.concatLists (
+              lib.mapAttrsToList (
+                n: pl:
+                lib.mapAttrsToList (k: v: {
+                  assertion =
+                    builtins.match "[A-Z_][A-Z0-9_]*" k != null && v != "" && builtins.match "[^[:cntrl:]]*" v != null;
+                  message = "services.garm.pools.${n}.runnerEnvironment.${k}: the name must match [A-Z_][A-Z0-9_]* and the value must be non-empty with no control characters.";
+                }) pl.runnerEnvironment
+              ) cfg.pools
+            )
             # RC2: a pool must reference a declared provider.
             ++ lib.mapAttrsToList (n: pl: {
               assertion = cfg.providers ? ${pl.provider};
@@ -5345,8 +5392,7 @@
               message = "services.garm.providers.${n}.remote.incusShareHostNixStore/incusReprobuildStore/incusReprobuildStoreGuestPath require backend = \"remote\" and remote.targetBackend = \"incus\"; they map only to gosti --incus-share-host-nix-store/--incus-reprobuild-store* on the Incus ephemeral path.";
             }) cfg.providers
             ++ lib.mapAttrsToList (n: p: {
-              assertion =
-                p.remote.incusReprobuildStoreGuestPath == "" || p.remote.incusReprobuildStore != "";
+              assertion = p.remote.incusReprobuildStoreGuestPath == "" || p.remote.incusReprobuildStore != "";
               message = "services.garm.providers.${n}.remote.incusReprobuildStoreGuestPath requires remote.incusReprobuildStore.";
             }) cfg.providers
             ++ lib.mapAttrsToList (n: p: {

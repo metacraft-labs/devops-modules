@@ -212,6 +212,14 @@ func (p *Provider) renderInstallScript(bootstrap commonParams.BootstrapInstance,
 	}
 	switch template {
 	case TemplateSandbox:
+		// The sandbox payload launches the runner itself and has no step that
+		// writes a pool's runner_environment, so a pool that asks for one is
+		// refused rather than started without it.
+		if names, err := provider.RunnerEnvironmentNames(bootstrap.ExtraSpecs); err != nil {
+			return nil, err
+		} else if len(names) > 0 {
+			return nil, fmt.Errorf("extra_specs.runner_environment (%s) is not supported by the sandbox runner template", strings.Join(names, " "))
+		}
 		if err := p.cfg.Runner.validate(); err != nil {
 			return nil, fmt.Errorf("the sandbox payload needs [runner]: %w", err)
 		}

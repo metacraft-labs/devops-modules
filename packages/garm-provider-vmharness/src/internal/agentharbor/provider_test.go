@@ -1149,3 +1149,25 @@ func TestPayloadPointsRunnerWorkFolderAtWorkDir(t *testing.T) {
 		}
 	}
 }
+
+// The sandbox payload has no step that writes a pool's runner_environment, so
+// a pool that asks for one is refused before anything is launched; the same
+// pool without it still launches.
+func TestSandboxRefusesPoolRunnerEnvironment(t *testing.T) {
+	m := startMock(t, nil)
+	p := newProvider(t, m, "")
+	b := bootstrap("runner-env")
+	b.ExtraSpecs = json.RawMessage(`{"runner_environment":{"EXAMPLE_POOL_MARKER":"1"}}`)
+	if _, err := p.CreateInstance(context.Background(), b); err == nil || !strings.Contains(err.Error(), "runner_environment") {
+		t.Fatalf("sandbox create with a runner environment: err=%v, want a refusal naming runner_environment", err)
+	}
+	for _, r := range m.Requests() {
+		if r.Method == "POST" && r.Path == "/sandbox-jobs" {
+			t.Fatal("a refused create reached the launch API")
+		}
+	}
+	b.ExtraSpecs = json.RawMessage(`{}`)
+	if _, err := p.CreateInstance(context.Background(), b); err != nil {
+		t.Fatalf("sandbox create without a runner environment: %v", err)
+	}
+}

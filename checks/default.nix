@@ -25,6 +25,7 @@
     ./garm-webhook-delivery.nix
     ./garm-webhook-public-paths.nix
     ./garm-pools-labels.nix
+    ./garm-pool-runner-environment.nix
     ./garm-pools-cutover-complete.nix
     ./garm-capability-placement.nix
     ./fleet-alerting.nix

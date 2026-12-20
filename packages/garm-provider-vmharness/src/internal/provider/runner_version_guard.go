@@ -447,6 +447,23 @@ func guardGarmInstallScriptWrapper(osType commonParams.OSType, guard string, scr
 	return script, nil
 }
 
+// bashSpliceBeforeAnchorAwk is the awk program the wrapper's splice steps run
+// in the guest. With -v snippet=<file> and -v anchor=<line>, it prints its
+// input with the snippet's lines (re-indented to the anchor's indentation)
+// inserted before the single line whose trimmed content is the anchor, and
+// exits 3 without the insertion when that line occurs other than once.
+const bashSpliceBeforeAnchorAwk = `
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+{ line[NR] = $0; if (trim($0) == anchor) { hits++; at = NR } }
+END {
+	if (hits != 1) exit 3
+	indent = line[at]; sub(/[^ \t].*$/, "", indent)
+	for (i = 1; i <= NR; i++) {
+		if (i == at) { while ((getline l < snippet) > 0) print ((l ~ /[^ \t]/) ? indent l : l) }
+		print line[i]
+	}
+}`
+
 // bashWrapperGuardSplice renders the Linux wrapper's splice step. It runs under
 // the wrapper's `set -ex` + pipefail and never fails the bootstrap: on any
 // splice problem the fetched script runs as served, and the reason is posted
@@ -463,17 +480,7 @@ func bashWrapperGuardSplice(guard string) (string, error) {
 GARM_GUARD_SNIPPET=/tmp/garm-runner-version-guard.sh
 cat > "$GARM_GUARD_SNIPPET" <<'` + bashGuardHeredocEOF + `'
 ` + guard + bashGuardHeredocEOF + `
-if awk -v snippet="$GARM_GUARD_SNIPPET" -v anchor=` + shellQuote(upstreamLinuxGuardAnchor) + ` '
-function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
-{ line[NR] = $0; if (trim($0) == anchor) { hits++; at = NR } }
-END {
-	if (hits != 1) exit 3
-	indent = line[at]; sub(/[^ \t].*$/, "", indent)
-	for (i = 1; i <= NR; i++) {
-		if (i == at) { while ((getline l < snippet) > 0) print ((l ~ /[^ \t]/) ? indent l : l) }
-		print line[i]
-	}
-}' /tmp/real-install.sh > /tmp/real-install.sh.guarded; then
+if awk -v snippet="$GARM_GUARD_SNIPPET" -v anchor=` + shellQuote(upstreamLinuxGuardAnchor) + ` '` + bashSpliceBeforeAnchorAwk + `' /tmp/real-install.sh > /tmp/real-install.sh.guarded; then
 	mv -f /tmp/real-install.sh.guarded /tmp/real-install.sh
 	echo "cached-runner version guard spliced into the served install script"
 else
