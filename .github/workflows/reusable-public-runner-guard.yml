@@ -11,7 +11,12 @@
 #
 #   jobs:
 #     runner-policy:
-#       uses: metacraft-labs/devops-modules/.github/workflows/reusable-public-runner-guard.yml@dev
+#       uses: metacraft-labs/devops-modules/.github/workflows/reusable-public-runner-guard.yml@<40-hex commit> # <ref it was resolved from>
+#
+# The checker runs from devops-modules at an immutable commit: `ref` when the
+# caller passes one (a 40-hex sha, checked before the checkout), otherwise the
+# commit this file was called at (`job.workflow_sha`). PyYAML is installed by
+# hash from scripts/ci/requirements-public-runner-guard.txt in that checkout.
 
 name: public-runner-guard
 
@@ -19,9 +24,11 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: 'nixos-modules ref to fetch the checker from.'
+        description: >-
+          devops-modules commit (40 hex) to take the checker from. Empty: the
+          commit of this workflow file. A branch or tag is refused.
         type: string
-        default: 'dev'
+        default: ''
       billed_labels:
         description: 'Extra runner labels to treat as billed, space-separated.'
         type: string
@@ -31,21 +38,38 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve the checker commit
+        id: checker-ref
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          checker_ref="${REQUESTED_REF:-$WORKFLOW_SHA}"
+          if ! [[ "$checker_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=ref::ref must be empty or a 40-hex commit sha, got '$checker_ref'"
+            exit 1
+          fi
+          echo "sha=$checker_ref" >> "$GITHUB_OUTPUT"
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Checkout nixos-modules (checker source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.checker-ref.outputs.sha }}
           path: _ci-guard
+          persist-credentials: false
       - name: Run the public-repo billed-runner guard
         env:
           GH_REPO_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
           BILLED_LABELS: ${{ inputs.billed_labels }}
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --disable-pip-version-check pyyaml
+          python3 -m pip install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary=:all: \
+            -r _ci-guard/scripts/ci/requirements-public-runner-guard.txt
           args=(--visibility "$GH_REPO_VISIBILITY")
           for label in $BILLED_LABELS; do
             args+=(--billed-label "$label")

@@ -51,8 +51,12 @@ Wire it into a consumer repo:
 ```yaml
 jobs:
   runner-policy:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-public-runner-guard.yml@dev
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-public-runner-guard.yml@<40-hex commit> # <ref it was resolved from>
 ```
+
+Pin the call to a commit: the guard checks out its checker from that same
+commit (`job.workflow_sha`) unless `ref:` names another 40-hex commit, and
+refuses a branch or tag there.
 
 The reusable workflow derives visibility from `github.event.repository.private`
 and fails **closed** (assumes public) if that is ever unset.

@@ -818,7 +818,7 @@
       checks.workflows-immutable-refs =
         pkgs.runCommand "workflows-immutable-refs"
           {
-            nativeBuildInputs = [ pkgs.python3 ];
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
           }
           ''
             cd ${../.}

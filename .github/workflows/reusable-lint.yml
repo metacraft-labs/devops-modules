@@ -178,7 +178,7 @@ jobs:
           permission-contents: read
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's

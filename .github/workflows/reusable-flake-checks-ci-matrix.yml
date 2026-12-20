@@ -208,9 +208,11 @@ jobs:
           }
 
           # mcl-devops always comes from a commit: devops-modules-ref, which
-          # defaults to the commit the composites are pinned to. GitHub gives a
-          # called workflow no reliable way to read its own sha: the workflow
-          # ref and sha in the environment name the CALLER's workflow.
+          # defaults to the commit the composites are pinned to. The workflow
+          # ref and sha the runner exports name the CALLER's workflow;
+          # `job.workflow_sha` would name this file's commit, but the run uses
+          # the input, so the commit is the one the caller names (and pins)
+          # explicitly.
           if ! is_commit_sha "${DEVOPS_MODULES_REF:-}"; then
             echo "::error title=devops-modules-ref::devops-modules-ref must be a 40-hex commit sha, got '${DEVOPS_MODULES_REF:-}'"
             exit 1
@@ -238,7 +240,7 @@ jobs:
       pull-requests: write
     steps:
       - name: 'Post initial package status comment'
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -256,7 +258,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with: &setup-nix-no-push
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -308,7 +310,7 @@ jobs:
 
       - name: Post CI matrix comment
         if: steps.generate-matrix.outputs.full_matrix
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -330,7 +332,7 @@ jobs:
       matrix: ${{fromJSON(needs.shard-matrix.outputs.eval_matrix)}}
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -421,7 +423,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -579,7 +581,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Post CI matrix comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -907,7 +909,7 @@ jobs:
 
       - name: Setup Nix
         if: ${{ !matrix.noop }}
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1551,7 +1553,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1594,7 +1596,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Update GitHub Comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}

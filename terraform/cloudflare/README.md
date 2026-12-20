@@ -222,7 +222,7 @@ on:
       confirm_apply: { type: string, required: false }
 jobs:
   import:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-cloudflare-import.yml@dev
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-cloudflare-import.yml@<40-hex commit> # <ref it was resolved from>
     with:
       root_config: cloudflare/<name>-prod
       backend_config_file: backends/cloudflare-<name>-prod.hcl
@@ -235,6 +235,12 @@ jobs:
       AGENIX_CI_PRIVATE_KEY: ${{ secrets.AGENIX_CI_PRIVATE_KEY }}
       NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
 ```
+
+The import tooling (`cloudflare-import-blocks`, `cloudflare-import-ci`) runs
+with the Cloudflare tokens and the agenix CI key, so the workflow checks it out
+at the commit the call is pinned to (`job.workflow_sha`), or at
+`nixos_modules_ref` when the caller passes a 40-hex commit; a branch or tag
+there is refused before the checkout.
 
 Prerequisites in the consumer repo: a Terranix root at
 `terraform/<name>-prod/default.nix` (hand-authored `for_each` over the reviewed

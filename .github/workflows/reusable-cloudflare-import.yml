@@ -7,6 +7,11 @@ name: 'Cloudflare Import (reusable)'
 # <config>` target that renders terraform/<config>/default.nix into
 # .result/terraform/<config>/config.tf.json, plus a committed
 # terraform/<config>/import-ids.json and .terraform.lock.hcl.
+#
+# The import tooling runs with the Cloudflare tokens and the agenix CI key, so
+# every job checks it out at an immutable commit: `nixos_modules_ref` when the
+# caller passes one (a 40-hex sha, checked before the checkout), otherwise the
+# commit this file was called at (`job.workflow_sha`).
 
 on:
   workflow_call:
@@ -33,10 +38,13 @@ on:
         type: string
         required: true
       nixos_modules_ref:
-        description: 'nixos-modules ref providing the shared import tooling'
+        description: >-
+          devops-modules commit (40 hex) providing the shared import tooling.
+          Empty: the commit of this workflow file, so the tooling is the code
+          reviewed with it. A branch or tag is refused.
         type: string
         required: false
-        default: 'dev'
+        default: ''
       runner:
         description: 'JSON-encoded runner labels (infra exemption)'
         type: string
@@ -86,15 +94,30 @@ jobs:
   offline:
     runs-on: ${{ fromJSON(inputs.runner) }}
     steps:
+      - name: Resolve the import tooling commit
+        id: tooling-ref
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.nixos_modules_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          tooling_ref="${REQUESTED_REF:-$WORKFLOW_SHA}"
+          if ! [[ "$tooling_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=nixos_modules_ref::nixos_modules_ref must be empty or a 40-hex commit sha, got '$tooling_ref'"
+            exit 1
+          fi
+          echo "sha=$tooling_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ steps.tooling-ref.outputs.sha }}
           path: .ci/nixos-modules
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -145,15 +168,30 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.mode == 'plan')
     runs-on: ${{ fromJSON(inputs.runner) }}
     steps:
+      - name: Resolve the import tooling commit
+        id: tooling-ref
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.nixos_modules_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          tooling_ref="${REQUESTED_REF:-$WORKFLOW_SHA}"
+          if ! [[ "$tooling_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=nixos_modules_ref::nixos_modules_ref must be empty or a 40-hex commit sha, got '$tooling_ref'"
+            exit 1
+          fi
+          echo "sha=$tooling_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ steps.tooling-ref.outputs.sha }}
           path: .ci/nixos-modules
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -309,15 +347,30 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner) }}
     environment: production
     steps:
+      - name: Resolve the import tooling commit
+        id: tooling-ref
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.nixos_modules_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          tooling_ref="${REQUESTED_REF:-$WORKFLOW_SHA}"
+          if ! [[ "$tooling_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=nixos_modules_ref::nixos_modules_ref must be empty or a 40-hex commit sha, got '$tooling_ref'"
+            exit 1
+          fi
+          echo "sha=$tooling_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ steps.tooling-ref.outputs.sha }}
           path: .ci/nixos-modules
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # composites pinned to immutable refs
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
