@@ -435,6 +435,12 @@
             assertion = cfg.networkAcl.allow != [ ];
             message = "mcl.s3-artifact-store: networkAcl.allow must not be empty — the store must never be publicly routable.";
           }
+          {
+            assertion =
+              cfg.dataDirMountpoint == null
+              || lib.hasPrefix "${lib.removeSuffix "/" cfg.dataDirMountpoint}/" cfg.dataDir;
+            message = "mcl.s3-artifact-store: dataDir (${cfg.dataDir}) must be below dataDirMountpoint (${toString cfg.dataDirMountpoint}).";
+          }
         ];
 
         environment.systemPackages = [
@@ -563,7 +569,19 @@
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
+          }
+          # With the data directory on a dataset of its own, a start before
+          # that dataset is mounted is refused. Try again every 30 s, without
+          # a start limit. garage's own start job has already failed on this
+          # dependency by then, so a successful run queues a start of garage
+          # (--no-block: garage is ordered after this unit, so a blocking
+          # start would wait on this very start job).
+          // lib.optionalAttrs (cfg.dataDirMountpoint != null) {
+            Restart = "on-failure";
+            RestartSec = "30s";
+            ExecStartPost = "${config.systemd.package}/bin/systemctl --no-block start garage.service";
           };
+          startLimitIntervalSec = lib.mkIf (cfg.dataDirMountpoint != null) 0;
           path = [
             pkgs.coreutils
             pkgs.util-linux
@@ -572,7 +590,7 @@
             set -euo pipefail
 
             mp=${escapeShellArg (if cfg.dataDirMountpoint == null then "" else cfg.dataDirMountpoint)}
-            if [ -n "$mp" ] && ! mountpoint -q "$mp"; then
+            if [ -n "$mp" ] && ! mountpoint -q --nofollow "$mp"; then
               echo "garage-storage-dirs: $mp is not mounted; refusing to create anything under it" >&2
               exit 1
             fi

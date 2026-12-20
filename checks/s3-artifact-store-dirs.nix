@@ -77,7 +77,8 @@ top@{ ... }:
         let
           cfg = evalWith layout.dirs;
           rules = cfg.systemd.tmpfiles.rules;
-          script = cfg.systemd.services.garage-storage-dirs.script;
+          unit = cfg.systemd.services.garage-storage-dirs;
+          script = unit.script;
           checks = [
             {
               ok = lib.elem "d ${stateDir} 0755 garage garage -" rules;
@@ -96,6 +97,10 @@ top@{ ... }:
             ok = !(lib.hasInfix d script);
             msg = "${name}: the root oneshot still names ${d}, whose parent garage owns";
           }) layout.underState
+          ++ lib.optional (!(layout.dirs ? dataDirMountpoint)) {
+            ok = (unit.serviceConfig.Restart or "no") == "no" && !(unit.serviceConfig ? ExecStartPost);
+            msg = "${name}: without dataDirMountpoint the oneshot should not retry or start garage itself";
+          }
           ++ map (d: {
             ok = lib.hasInfix d script && lib.hasInfix "check_ancestors \"$d\"" script;
             msg = "${name}: ${d} is not created by the oneshot behind its ancestor check";
@@ -104,8 +109,19 @@ top@{ ... }:
             {
               ok =
                 lib.hasInfix "mp=${layout.dirs.dataDirMountpoint}" script
-                && lib.hasInfix "mountpoint -q \"$mp\"" script;
-              msg = "${name}: the oneshot does not refuse an unmounted ${layout.dirs.dataDirMountpoint}";
+                && lib.hasInfix "mountpoint -q --nofollow \"$mp\"" script;
+              msg = "${name}: the oneshot does not refuse an unmounted ${layout.dirs.dataDirMountpoint} (with --nofollow)";
+            }
+            {
+              ok =
+                (unit.serviceConfig.Restart or null) == "on-failure"
+                && (unit.serviceConfig ? RestartSec)
+                && (unit.startLimitIntervalSec or null) == 0
+                && lib.hasSuffix "/bin/systemctl --no-block start garage.service" (
+                  toString (unit.serviceConfig.ExecStartPost or "")
+                )
+                && (unit.onSuccess or [ ]) == [ ];
+              msg = "${name}: a refused start is not retried, or a successful run does not start garage (ExecStartPost, --no-block)";
             }
             {
               ok = lib.hasInfix "others_can_write" script && !(lib.hasInfix "garage_gids" script);
@@ -115,7 +131,19 @@ top@{ ... }:
         in
         map (c: c.msg) (lib.filter (c: !c.ok) checks);
 
-      failures = lib.concatLists (lib.mapAttrsToList checkLayout layouts);
+      # A dataDir outside its dataDirMountpoint is refused at evaluation.
+      mismatched =
+        (evalWith {
+          dataDir = "/storage/s3-artifact-store/data";
+          dataDirMountpoint = "/storage/elsewhere";
+        }).assertions;
+      # Only this module's assertion counts: the bare test system fails
+      # unrelated NixOS assertions of its own.
+      mismatchFailures = lib.optional (
+        !(lib.any (a: !a.assertion && lib.hasInfix "must be below dataDirMountpoint" a.message) mismatched)
+      ) "a dataDir outside dataDirMountpoint is not refused by an assertion";
+
+      failures = lib.concatLists (lib.mapAttrsToList checkLayout layouts) ++ mismatchFailures;
     in
     {
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -123,7 +151,16 @@ top@{ ... }:
           assert lib.assertMsg (failures == [ ]) (
             "t_s3_artifact_store_dirs:\n  " + lib.concatStringsSep "\n  " failures
           );
-          pkgs.runCommand "t_s3_artifact_store_dirs" { } ''
+          pkgs.runCommand "t_s3_artifact_store_dirs" { nativeBuildInputs = [ pkgs.util-linux ]; } ''
+            # What --nofollow is for: a symlink to a real mountpoint passes a
+            # plain `mountpoint -q`, and must not pass the oneshot's test.
+            ln -s /proc proc-link
+            mountpoint -q /proc || { echo "/proc is not a mountpoint here; the test below would prove nothing" >&2; exit 1; }
+            mountpoint -q proc-link || { echo "plain mountpoint does not follow the link; the control does not hold" >&2; exit 1; }
+            if mountpoint -q --nofollow proc-link; then
+              echo "mountpoint --nofollow accepts a symlink to a mountpoint" >&2
+              exit 1
+            fi
             echo "GATE PASS: Garage directories under ${stateDir} are tmpfiles rules; the root oneshot creates only directories outside it" >"$out"
           '';
       };
