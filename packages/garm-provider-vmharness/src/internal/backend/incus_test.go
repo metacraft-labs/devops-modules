@@ -1045,14 +1045,24 @@ func TestIncusDeleteFallsBackToForce(t *testing.T) {
 // teardown must still end with the container gone and `delete --force` issued.
 // GARM's external-provider wrapper applies `exec_timeout_seconds` to this
 // process, so the deadline is one config key away from being real.
+//
+// The deadline passes at a POINT IN THE TEARDOWN, not at a wall-clock instant.
+// An earlier version gave Delete a 400 ms budget and relied on the ordered path
+// consuming it. On a loaded host the budget was instead consumed by the initial
+// `incus list` read probe, which runs before the ordered path and which the old
+// one-shot code ran on the same context too. Delete then correctly returned the
+// probe's error without reaching the force delete, and the test failed on
+// behaviour it does not cover. Here the deadline passes only once `stop` has
+// been issued, which Delete does only after the probe has succeeded, and the
+// stop never settles, so waitStopped can leave only through the expiry.
 func TestIncusDeleteReclaimsEvenWhenTheCallerContextExpires(t *testing.T) {
 	cmd, _ := writeMockIncus(t)
-	// Make the stop settle slowly enough that the caller's budget is consumed
-	// inside the ordered path rather than before it starts.
-	t.Setenv("MOCK_INCUS_STOP_SETTLE_POLLS", "200")
+	// The stop never settles within the test, and waitStopped's own budget is
+	// far longer than the test. The only way out of step 1 is the expiry.
+	t.Setenv("MOCK_INCUS_STOP_SETTLE_POLLS", "1000000")
 	log := withCmdLog(t)
 	b := newTestIncusBackend(cmd)
-	b.StopSettleTimeout = 10 * time.Second
+	b.StopSettleTimeout = time.Hour
 	b.DeleteRetryBackoff = 5 * time.Millisecond
 
 	if _, err := b.Create(context.Background(), CreateArgs{
@@ -1061,15 +1071,42 @@ func TestIncusDeleteReclaimsEvenWhenTheCallerContextExpires(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// A budget the old one-shot force delete would have met comfortably.
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-	defer cancel()
-	derr := b.Delete(ctx, "garm-ctxexpiry")
+	ctx := newExpiringContext()
+	defer ctx.expire()
+	result := make(chan error, 1)
+	go func() { result <- b.Delete(ctx, "garm-ctxexpiry") }()
+
+	// Expire the caller's deadline once the ordered teardown has issued `stop`.
+	var derr error
+	expired := false
+	for !expired {
+		select {
+		case derr = <-result:
+			t.Fatalf("Delete returned before the ordered teardown issued `stop`, so the expiry was never exercised (Delete err: %v)\n%s",
+				derr, strings.Join(readCmdLog(t, log), "\n"))
+		case <-time.After(10 * time.Millisecond):
+			if indexOfLine(readCmdLog(t, log), "stop", "garm-ctxexpiry") >= 0 {
+				ctx.expire()
+				expired = true
+			}
+		}
+	}
+	select {
+	case derr = <-result:
+	case <-time.After(5 * time.Minute):
+		t.Fatalf("Delete did not return within 5 minutes of the caller's deadline passing\n%s",
+			strings.Join(readCmdLog(t, log), "\n"))
+	}
 
 	lines := readCmdLog(t, log)
-	if i := indexOfLine(lines, "delete", "--force", "garm-ctxexpiry"); i < 0 {
+	stop := indexOfLine(lines, "stop", "garm-ctxexpiry")
+	force := indexOfLine(lines, "delete", "--force", "garm-ctxexpiry")
+	if force < 0 {
 		t.Fatalf("the caller's context expired and the last-resort force delete was SKIPPED, so this teardown reclaimed less than the one-shot force delete it replaces (Delete err: %v)\n%s",
 			derr, strings.Join(lines, "\n"))
+	}
+	if force < stop {
+		t.Fatalf("force delete ran before the ordered stop\n%s", strings.Join(lines, "\n"))
 	}
 	if _, err := b.Get(context.Background(), "garm-ctxexpiry"); err != garmErrors.ErrNotFound {
 		t.Fatalf("container SURVIVED a teardown the pre-fix code would have completed: %v", err)
@@ -1078,6 +1115,32 @@ func TestIncusDeleteReclaimsEvenWhenTheCallerContextExpires(t *testing.T) {
 		t.Fatalf("container was reclaimed but Delete reported failure: %v", derr)
 	}
 }
+
+// expiringContext is a caller context whose deadline passes when the test calls
+// expire, instead of at a wall-clock instant. Err reports DeadlineExceeded, as
+// for a real deadline.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newExpiringContext() *expiringContext {
+	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
 
 // TestIncusDeleteSurfacesPersistentFailure is the counterpart negative control:
 // when NOTHING can delete the container, Delete must report an error rather
