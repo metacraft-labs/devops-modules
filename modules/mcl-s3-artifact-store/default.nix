@@ -48,6 +48,17 @@
 
       stateDir = "/var/lib/garage";
       bootstrapDir = "/var/lib/s3-artifact-store-bootstrap";
+      # Garage's directories, split by whether garage owns their parent
+      # (see garage-storage-dirs below).
+      underStateDir = d: lib.hasPrefix "${stateDir}/" d;
+      stateDirsUnderState = lib.filter underStateDir [
+        cfg.metadataDir
+        cfg.dataDir
+      ];
+      stateDirsOutsideState = lib.filter (d: !(underStateDir d)) [
+        cfg.metadataDir
+        cfg.dataDir
+      ];
       bootstrapMarker = "${bootstrapDir}/.store-bootstrapped";
       # Key IDs of buckets/keys already created are recorded here so the
       # bootstrap is idempotent across reboots and redeploys.
@@ -506,20 +517,32 @@
         systemd.services.garage.restartTriggers = [ cfg.environmentFile ];
 
         # THE FIX for the `status=226/NAMESPACE` boot failure: create BOTH
-        # Garage state directories (idempotently, with the right owner) BEFORE
-        # garage.service starts. `mkdir -p` (not a tmpfiles `d` rule, which does
-        # NOT create missing PARENT components) so an arbitrarily nested,
-        # not-yet-existing leaf like `/storage/s3-artifact-store/data` is
-        # materialized. In prod the DATA dir's parent is a dedicated ZFS dataset
-        # provisioned (with a refquota) by the infra layer ordered before this
-        # oneshot; here we only guarantee the leaf exists + is garage-owned so
-        # the systemd sandbox's `ReadWritePaths=`/StateDirectory bind succeeds.
+        # Garage state directories, with the right owner, BEFORE garage.service
+        # starts.
+        #
+        # A directory under the StateDirectory (`/var/lib/garage`) is a
+        # tmpfiles `d` rule. The rule also sets the owner of the
+        # StateDirectory root, which the DynamicUser=true -> static-`garage`
+        # switch left with the old dynamic uid (observed: `/var/lib/garage`
+        # owned `nobody:nogroup`).
+        #
+        # A directory outside it (the prod data dir,
+        # `/storage/s3-artifact-store/data`) stays with the pre-start oneshot
+        # below: its parent is a dedicated ZFS dataset that the infra layer
+        # provisions with a unit ordered before that oneshot, and a boot-time
+        # tmpfiles rule would run before the dataset is mounted. The oneshot
+        # refuses unless every ancestor of such a directory is a root-owned
+        # real directory that only root can write.
         systemd.tmpfiles.rules = [
           "d ${bootstrapDir} 0750 root root -"
-        ];
+          # Mode 0755, as systemd's StateDirectory= creates it, so the two
+          # never fight over it.
+          "d ${stateDir} 0755 garage garage -"
+        ]
+        ++ map (d: "d ${d} 0700 garage garage -") stateDirsUnderState;
 
         systemd.services.garage-storage-dirs = {
-          description = "Create + own the Garage metadata/data directories (pre-start)";
+          description = "Create + own the Garage directories outside its StateDirectory (pre-start)";
           after = [ "local-fs.target" ];
           before = [ "garage.service" ];
           requiredBy = [ "garage.service" ];
@@ -532,22 +555,38 @@
           script = ''
             set -euo pipefail
 
-            # Repair the StateDirectory ownership left stale by the
-            # DynamicUser=true → static-`garage` switch. systemd logs
-            # "Apparently, service previously had DynamicUser= turned on, and has
-            # now turned it off" and migrates `/var/lib/private/garage` →
-            # `/var/lib/garage`, but the migrated prefix keeps the OLD dynamic
-            # uid (observed live: `/var/lib/garage` owned `nobody:nogroup`/65534)
-            # while our static `garage` is uid 972. The 0755 prefix is still
-            # traversable so garage can reach its 0700 meta LEAF, but leaving the
-            # StateDirectory root owned by a stale dynamic uid is wrong on a
-            # credential-bearing store; chown it to the static user so the whole
-            # state tree has a single deterministic owner (idempotent).
-            if [ -d ${escapeShellArg stateDir} ]; then
-              chown garage:garage ${escapeShellArg stateDir}
-            fi
+            # Every existing ancestor must be a real directory owned by root
+            # that garage cannot write: not world-writable, and group-writable
+            # only for a group garage is not in. Checked before the parents
+            # are created and again after.
+            garage_gids=" $(id -G garage) "
+            check_ancestors() {
+              local p=$1 owner group mode
+              while p=$(dirname "$p"); [ "$p" != / ]; do
+                [ -e "$p" ] || [ -L "$p" ] || continue
+                if [ -L "$p" ] || [ ! -d "$p" ]; then
+                  echo "garage-storage-dirs: $p is not a real directory; refusing to create $1 under it" >&2
+                  return 1
+                fi
+                owner=$(stat -c %u "$p")
+                group=$(stat -c %g "$p")
+                mode=$(stat -c %a "$p")
+                if [ "$owner" != 0 ] || [ $((8#$mode & 8#002)) -ne 0 ] ||
+                  { [ $((8#$mode & 8#020)) -ne 0 ] && [[ $garage_gids == *" $group "* ]]; }; then
+                  echo "garage-storage-dirs: garage can write $p (uid $owner, gid $group, mode $mode); refusing to create $1 under it" >&2
+                  return 1
+                fi
+              done
+            }
 
-            for d in ${escapeShellArg cfg.metadataDir} ${escapeShellArg cfg.dataDir}; do
+            for d in ${lib.concatMapStringsSep " " escapeShellArg stateDirsOutsideState}; do
+              check_ancestors "$d"
+              mkdir -p "$(dirname "$d")"
+              check_ancestors "$d"
+              if [ -L "$d" ]; then
+                echo "garage-storage-dirs: $d is a symlink; refusing" >&2
+                exit 1
+              fi
               mkdir -p "$d"
               chown garage:garage "$d"
               chmod 0700 "$d"
