@@ -87,6 +87,11 @@
       # (default) keeps the forge-less/provider-less M0 boot intact.
       enabledProviders = lib.filterAttrs (_: p: p.enable) cfg.providers;
       enabledGithub = lib.filterAttrs (_: g: g.enable) cfg.github;
+      # Split by auth type: an App credential is a `[[github]]` block plus a
+      # staged PEM; a PAT credential is only a staged token the reconcile
+      # registers through the API (see `mkGithubBlock`).
+      enabledGithubApps = lib.filterAttrs (_: g: g.authType == "app") enabledGithub;
+      enabledGithubPats = lib.filterAttrs (_: g: g.authType == "pat") enabledGithub;
 
       # Shell-safe token for a name (for sentinels / filenames).
       sanitizeName = name: lib.replaceStrings [ "-" "." "/" " " ":" ] [ "_" "_" "_" "_" "_" ] name;
@@ -103,6 +108,9 @@
       # systemd LoadCredential id + on-disk staged path for a credential's PEM.
       appKeyCredName = name: "app-key-${name}";
       stagedPemPath = name: "${stateDir}/app-key-${sanitizeName name}.pem";
+      # The same pair for a PAT credential's token (`authType = "pat"`).
+      patTokenCredName = name: "pat-token-${name}";
+      stagedPatPath = name: "${stateDir}/pat-token-${sanitizeName name}.secret";
 
       # RB2: systemd LoadCredential id + on-disk staged path for a REMOTE
       # provider's `gosti serve` bearer token. Mirrors the App-PEM staging
@@ -615,7 +623,12 @@
           installation_id = ${toString g.installationId}
           private_key_path = "${stagedPemPath name}"
       '';
-      githubBlock = lib.concatStrings (lib.mapAttrsToList mkGithubBlock enabledGithub);
+      # App credentials only. A PAT `[[github]]` block would have to carry the
+      # token itself (`[github.pat].oauth2_token` has no file form), i.e. a
+      # secret in config.toml; and the block is only read by GARM's one-shot
+      # legacy import anyway (see above). PAT credentials are registered by the
+      # reconcile through the API instead.
+      githubBlock = lib.concatStrings (lib.mapAttrsToList mkGithubBlock enabledGithubApps);
 
       # M6 controller URLs. GARM's guest-facing metadata/callback base URLs must
       # be reachable BY THE GUEST — on the libvirt NAT network that is the host's
@@ -689,7 +702,21 @@
             echo "garm-render-config: services.garm.github.${name}.enable is set but the App key credential '${appKeyCredName name}' was not staged (set services.garm.github.${name}.appKeyFile)" >&2
             exit 1
           fi
-        '') enabledGithub
+        '') enabledGithubApps
+      );
+
+      # PAT credentials: the token is staged the same way, whitespace-stripped,
+      # to a stable 0600 path the reconcile reads into a request body.
+      stageGithubPats = lib.concatStrings (
+        lib.mapAttrsToList (name: _g: ''
+          if [ -n "$cred_dir" ] && [ -f "$cred_dir/${patTokenCredName name}" ]; then
+            install -m 0600 /dev/null "${stagedPatPath name}"
+            tr -d '[:space:]' < "$cred_dir/${patTokenCredName name}" > "${stagedPatPath name}"
+          else
+            echo "garm-render-config: services.garm.github.${name} is a PAT credential but its token credential '${patTokenCredName name}' was not staged (set services.garm.github.${name}.tokenFile)" >&2
+            exit 1
+          fi
+        '') enabledGithubPats
       );
 
       # RB2: stage each remote provider's `gosti serve` bearer token from
@@ -803,7 +830,7 @@
           # stable across the render → daemon boundary, and GARM re-reads the key
           # when it re-authenticates. So copy each to a STABLE 0600 path under
           # stateDir (owned by the service user, outside the store).
-          ${stageGithubPems}
+          ${stageGithubPems}${stageGithubPats}
 
           # RB2: stage the remote providers' serve bearer tokens (central GARM).
           ${stageServeTokens}${stageAhTokens}
@@ -829,13 +856,25 @@
 
       # DESIRED credentials — one per ENABLED github.<name>. `credentialsName`
       # is the GARM `[[github]].name`; `pemPath` is the module-staged 0600 copy.
-      desiredCreds = lib.mapAttrsToList (name: g: {
-        name = g.credentialsName;
-        description = g.description;
-        appId = g.appId;
-        installationId = g.installationId;
-        pemPath = stagedPemPath name;
-      }) enabledGithub;
+      desiredCreds = lib.mapAttrsToList (
+        name: g:
+        {
+          name = g.credentialsName;
+          description = g.description;
+          inherit (g) authType;
+        }
+        // (
+          if g.authType == "pat" then
+            # The token's PATH (a 0600 file under stateDir), not the token.
+            { tokenPath = stagedPatPath name; }
+          else
+            {
+              appId = g.appId;
+              installationId = g.installationId;
+              pemPath = stagedPemPath name;
+            }
+        )
+      ) enabledGithub;
 
       # DESIRED scale sets — one per scaleSets.<name> (the GARM-side NAME is
       # `scaleSetName`, decoupled from the attr key). Each carries its org +
@@ -843,6 +882,7 @@
       desiredScaleSets = lib.mapAttrsToList (_: ss: {
         name = ss.scaleSetName;
         org = ss.org;
+        repo = ss.repo;
         credentials = ss.credentials;
         provider = ss.provider;
         image = ss.image;
@@ -941,6 +981,7 @@
         {
           name = bp.poolName;
           org = bp.org;
+          repo = bp.repo;
           credentials = bp.credentials;
           provider = bp.provider;
           image = bp.image;
@@ -982,6 +1023,7 @@
       desiredPools = lib.mapAttrsToList (_: pl: {
         name = pl.poolName;
         org = pl.org;
+        repo = pl.repo;
         credentials = pl.credentials;
         provider = pl.provider;
         manifestFile = providerManifestOf pl.provider;
@@ -1022,6 +1064,7 @@
           balance = cp.balance;
           basePriority = cp.basePriority;
           org = cp.org;
+          repo = cp.repo;
           credentials = cp.credentials;
           image = cp.image;
           flavor = cp.flavor;
@@ -1059,16 +1102,26 @@
       # DESIRED orgs — the DISTINCT (org, credentials) pairs referenced by the
       # declared scale sets, burst pools, capability pools AND on-prem pools.
       # Each managed org is created against its credential.
+      desiredEntityRefs = desiredScaleSets ++ desiredBurstPools ++ desiredPools ++ desiredCapabilityPools;
       desiredOrgs =
         let
           pairs = lib.filter (o: o.name != "") (
             map (ss: {
               name = ss.org;
               credentials = ss.credentials;
-            }) (desiredScaleSets ++ desiredBurstPools ++ desiredPools ++ desiredCapabilityPools)
+            }) (lib.filter (ss: ss.repo == "") desiredEntityRefs)
           );
         in
         lib.unique pairs;
+
+      # DESIRED repositories — the DISTINCT (owner/name, credentials) pairs, the
+      # same derivation as `desiredOrgs` for entries that name a `repo`.
+      desiredRepos = lib.unique (
+        map (ss: {
+          name = ss.repo;
+          credentials = ss.credentials;
+        }) (lib.filter (ss: ss.repo != "") desiredEntityRefs)
+      );
 
       # Controller URLs the reconcile must set BEFORE any org/scale-set op:
       # GARM guards the `/api/v1` router with `urlsRequired` (409 until
@@ -1098,6 +1151,7 @@
           };
           credentials = desiredCreds;
           orgs = desiredOrgs;
+          repos = desiredRepos;
           scaleSets = desiredScaleSets;
           # RE3/RE4: the desired AWS burst pools, consumed by the RC2/RB3
           # pool-reconcile wiring via `garm-cli pool`.
@@ -1308,13 +1362,74 @@
           # ---- (2) Credentials: create-missing / update-drifted ---------------
           existing_creds="$(gcli github credentials list --long 2>/dev/null || echo '[]')"
           declared_cred_names="$(jq -r '.credentials[].name' "$manifest")"
+          # Credentials and entities that could not be converged. Merged into
+          # the pool ledger by the epilogue, so they decide the exit code the
+          # same way (a file: the loops below run in pipe subshells).
+          failed_entities="$(mktemp)"
+          entity_failed() {
+            printf '%s\t%s\t%s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\n' ' ')" >> "$failed_entities"
+            log "ERROR: $1 NOT converged at stage '$2': $3"
+          }
+
+          # garm_api METHOD PATH — an authenticated API call with the JSON body
+          # on STDIN, for what garm-cli can only take on argv (a PAT). The
+          # bearer token comes from the reconcile profile through a /dev/fd
+          # header file, so neither secret ever appears in an argv.
+          garm_api() {
+            local method="$1" path="$2" tok
+            tok="$(toml2json "$cli_cfg" | jq -r '[.manager[]? | select(.name == "reconcile")][0].bearer_token // empty')"
+            curl -sS --fail-with-body --connect-timeout 5 --max-time 30 \
+              -X "$method" "$api_url/api/v1$path" \
+              -H 'Content-Type: application/json' \
+              -H @<(printf 'Authorization: Bearer %s\n' "$tok") \
+              --data-binary @-
+          }
+
           jq -c '.credentials[]' "$manifest" | while read -r c; do
             cname="$(echo "$c" | jq -r '.name')"
             cdesc="$(echo "$c" | jq -r '.description')"
+            ctype="$(echo "$c" | jq -r '.authType // "app"')"
+            have_type="$(echo "$existing_creds" | jq -r --arg n "$cname" 'first(.[]?|select(.name==$n)|.["auth-type"]) // empty')"
+            if [ -n "$have_type" ] && [ "$have_type" != "$ctype" ]; then
+              # GARM cannot change a credential's auth type in place, and
+              # deleting it here would orphan every entity bound to it.
+              entity_failed "credential '$cname'" "auth-type" \
+                "declared auth-type=$ctype but GARM holds it as auth-type=$have_type; delete it (garm-cli github credentials delete) or rename the declaration [declaration error]"
+              continue
+            fi
+            if [ "$ctype" = "pat" ]; then
+              ctok="$(echo "$c" | jq -r '.tokenPath')"
+              if [ ! -s "$ctok" ]; then
+                entity_failed "credential '$cname'" "pat" "staged token '$ctok' is missing or empty"
+                continue
+              fi
+              cid="$(echo "$existing_creds" | jq -r --arg n "$cname" 'first(.[]?|select(.name==$n)|.id) // empty')"
+              errf="$(mktemp)"
+              if [ -n "$cid" ]; then
+                # Re-send the token every run: GARM never returns it, so a
+                # rotated file cannot be detected, only re-applied.
+                if jq -cn --rawfile t "$ctok" --arg d "$cdesc" '{description: $d, pat: {oauth2_token: ($t | rtrimstr("\n"))}}' \
+                  | garm_api PUT "/github/credentials/$cid" >/dev/null 2>"$errf"; then
+                  log "credential '$cname' present (updated, auth-type=pat)"
+                else
+                  entity_failed "credential '$cname'" "update" "$(cat "$errf")"
+                fi
+              else
+                if jq -cn --rawfile t "$ctok" --arg n "$cname" --arg d "$cdesc" --arg e "$endpoint_name" \
+                  '{name: $n, description: $d, endpoint: $e, auth_type: "pat", pat: {oauth2_token: ($t | rtrimstr("\n"))}}' \
+                  | garm_api POST "/github/credentials" >/dev/null 2>"$errf"; then
+                  log "credential '$cname' created (auth-type=pat)"
+                else
+                  entity_failed "credential '$cname'" "add" "$(cat "$errf")"
+                fi
+              fi
+              rm -f "$errf"
+              continue
+            fi
             capp="$(echo "$c" | jq -r '.appId')"
             cinst="$(echo "$c" | jq -r '.installationId')"
             cpem="$(echo "$c" | jq -r '.pemPath')"
-            if echo "$existing_creds" | jq -e --arg n "$cname" '.[]?|select(.name==$n)' >/dev/null; then
+            if [ -n "$have_type" ]; then
               # Present — reconcile app/installation ids + description + key.
               garm-cli github credentials update --name "$cname" \
                 --description "$cdesc" --app-id "$capp" \
@@ -1366,10 +1481,67 @@
             fi
           done
 
+          # ---- (3b) Repositories: create-missing (idempotent) -----------------
+          # The same shape as (3) for entities declared with `repo =
+          # "owner/name"` — a repository no org App covers (e.g. one owned by a
+          # personal account) registered against its own credential. Like
+          # org-add, repository-add is a DB operation that does not call GitHub.
+          repo_id_for() {
+            local owner="''${1%%/*}" rname="''${1#*/}"
+            gcli repository list --owner "$owner" --name "$rname" 2>/dev/null \
+              | jq -r --arg o "$owner" --arg n "$rname" 'first(.[]?|select(.owner==$o and .name==$n)|.id) // empty'
+          }
+          declared_repo_names="$(jq -r '.repos[]?.name' "$manifest" | sort -u)"
+          jq -c '.repos[]?' "$manifest" | while read -r r; do
+            rfull="$(echo "$r" | jq -r '.name')"
+            rcreds="$(echo "$r" | jq -r '.credentials')"
+            rid="$(repo_id_for "$rfull")"
+            errf="$(mktemp)"
+            if [ -n "$rid" ]; then
+              log "repo '$rfull' present"
+              if [ -n "$webhook_secret" ]; then
+                garm-cli repository update "$rid" --webhook-secret "$webhook_secret" >/dev/null 2>&1 \
+                  && log "repo '$rfull' webhook secret aligned to the shared value"
+              fi
+            else
+              if [ -n "$webhook_secret" ]; then
+                secret_flag="--webhook-secret=$webhook_secret"
+              else
+                secret_flag="--random-webhook-secret"
+              fi
+              if garm-cli repository add --owner "''${rfull%%/*}" --name "''${rfull#*/}" \
+                --credentials "$rcreds" "$secret_flag" >/dev/null 2>"$errf"; then
+                log "repo '$rfull' created (credentials=$rcreds)"
+              else
+                entity_failed "repo '$rfull'" "add" "$(cat "$errf")"
+              fi
+            fi
+            rm -f "$errf"
+          done
+
           # Map org NAME -> id for scale-set operations.
           org_id_for() {
             gcli organization list --name "$1" 2>/dev/null \
               | jq -r --arg n "$1" '.[]?|select(.name==$n)|.id' | head -n1
+          }
+
+          # entity_for ORG REPO — the garm-cli entity selector of a declared
+          # scale set or pool: `org:<id>` or `repo:<id>`, empty when the entity
+          # is not (yet) in this controller. The caller passes `--<kind> <id>`.
+          entity_for() {
+            local id
+            if [ -n "$2" ] && [ "$2" != "null" ]; then
+              id="$(repo_id_for "$2")"
+              [ -n "$id" ] && printf 'repo:%s' "$id"
+            else
+              id="$(org_id_for "$1")"
+              [ -n "$id" ] && printf 'org:%s' "$id"
+            fi
+            return 0
+          }
+          # entity_desc ORG REPO — human-readable name for log lines.
+          entity_desc() {
+            if [ -n "$2" ] && [ "$2" != "null" ]; then printf "repo '%s'" "$2"; else printf "org '%s'" "$1"; fi
           }
 
           # ---- (4) Scale sets: create-missing / update-drifted ----------------
@@ -1396,12 +1568,14 @@
               group_flag=""
               sgroup_log="Default"
             fi
-            oid="$(org_id_for "$sorg")"
-            if [ -z "$oid" ]; then
-              log "WARNING: scale set '$sname' org '$sorg' has no id; skipping"
+            srepo="$(echo "$s" | jq -r '.repo // ""')"
+            ent="$(entity_for "$sorg" "$srepo")"
+            if [ -z "$ent" ]; then
+              log "WARNING: scale set '$sname' $(entity_desc "$sorg" "$srepo") has no id; skipping"
               continue
             fi
-            cur="$(gcli scaleset list --org "$oid" 2>/dev/null \
+            ekind="''${ent%%:*}"; oid="''${ent#*:}"
+            cur="$(gcli scaleset list "--$ekind" "$oid" 2>/dev/null \
               | jq -c --arg n "$sname" '.[]?|select(.name==$n)' | head -n1 || true)"
             # `--enabled` is a cobra BOOL flag: pass `--enabled=true` /
             # `--enabled=false` explicitly so a declared `enabled=false` scale
@@ -1414,12 +1588,12 @@
             fi
             if [ -z "$cur" ]; then
               # shellcheck disable=SC2086
-              garm-cli scaleset add --org "$oid" --provider-name "$sprov" \
+              garm-cli scaleset add "--$ekind" "$oid" --provider-name "$sprov" \
                 --image "$simage" --name "$sname" --flavor default $enabled_flag \
                 --min-idle-runners "$smin" --max-runners "$smax" \
                 --os-type "$sos" --os-arch "$sarch" $group_flag \
                 --runner-bootstrap-timeout "$sboot" >/dev/null
-              log "scale set '$sname' created in org '$sorg' (max=$smax min=$smin group=$sgroup_log)"
+              log "scale set '$sname' created in $(entity_desc "$sorg" "$srepo") (max=$smax min=$smin group=$sgroup_log)"
             else
               sid="$(echo "$cur" | jq -r '.id')"
               # Drift check: max/min/image/bootstrap/enabled.
@@ -1588,7 +1762,8 @@
             return 0
           }
 
-          # pool_apply LNAME OID PROVIDER TAGS IMAGE FLAVOR OSTYPE OSARCH MIN MAX PRIO BOOT ENABLED GROUP EXTRAS
+          # pool_apply LNAME ENTITY PROVIDER TAGS IMAGE FLAVOR OSTYPE OSARCH MIN MAX PRIO BOOT ENABLED GROUP EXTRAS
+          #   ENTITY is `org:<id>` or `repo:<id>` (see entity_for).
           pool_apply() {
             local lname="$1" oid="$2" prov="$3" tags="$4" image="$5" flavor="$6"
             local ostype="$7" osarch="$8" minr="$9" maxr="''${10}" prio="''${11}"
@@ -1638,7 +1813,7 @@
               log "pool '$lname' (id=$pid) reconciled (provider=$prov tags=[$tags] prio=$prio max=$maxr min=$minr)"
             else
               # shellcheck disable=SC2086
-              if ! out="$(garm-cli --format json pool add --org "$oid" --provider-name "$prov" \
+              if ! out="$(garm-cli --format json pool add "--''${oid%%:*}" "''${oid#*:}" --provider-name "$prov" \
                 --image "$image" --flavor "$flavor" --tags "$tags" $enabled_flag \
                 --min-idle-runners "$minr" --max-runners "$maxr" --priority "$prio" \
                 --os-type "$ostype" --os-arch "$osarch" \
@@ -1663,9 +1838,10 @@
           jq -c '.pools[]?' "$manifest" | while read -r pl; do
             plname="$(echo "$pl" | jq -r '.name')"
             plorg="$(echo "$pl" | jq -r '.org')"
-            oid="$(org_id_for "$plorg")"
+            plrepo="$(echo "$pl" | jq -r '.repo // ""')"
+            oid="$(entity_for "$plorg" "$plrepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$plname" "org" "org '$plorg' has no id in this controller"
+              pool_failed "$plname" "entity" "$(entity_desc "$plorg" "$plrepo") has no id in this controller"
               continue
             fi
             mf="$(echo "$pl" | jq -r '.manifestFile // ""')"
@@ -1704,9 +1880,10 @@
           jq -c '.capabilityPools[]?' "$manifest" | while read -r cp; do
             cpname="$(echo "$cp" | jq -r '.name')"
             cporg="$(echo "$cp" | jq -r '.org')"
-            oid="$(org_id_for "$cporg")"
+            cprepo="$(echo "$cp" | jq -r '.repo // ""')"
+            oid="$(entity_for "$cporg" "$cprepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$cpname" "org" "org '$cporg' has no id in this controller"
+              pool_failed "$cpname" "entity" "$(entity_desc "$cporg" "$cprepo") has no id in this controller"
               continue
             fi
             req="$(echo "$cp" | jq -r '.requires | join(",")')"
@@ -1759,9 +1936,10 @@
           jq -c '.burstPools[]?' "$manifest" | while read -r bp; do
             bpname="$(echo "$bp" | jq -r '.name')"
             bporg="$(echo "$bp" | jq -r '.org')"
-            oid="$(org_id_for "$bporg")"
+            bprepo="$(echo "$bp" | jq -r '.repo // ""')"
+            oid="$(entity_for "$bporg" "$bprepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$bpname" "org" "org '$bporg' has no id in this controller"
+              pool_failed "$bpname" "entity" "$(entity_desc "$bporg" "$bprepo") has no id in this controller"
               continue
             fi
             tags="$(echo "$bp" | jq -r '.labels | join(",")')"
@@ -1786,7 +1964,7 @@
               oid="$(org_id_for "$oname")"
               [ -n "$oid" ] || continue
               # Scale sets that DO exist in this managed org but are not declared.
-              declared_in_org="$(jq -r --arg o "$oname" '.scaleSets[]|select(.org==$o)|.name' "$manifest")"
+              declared_in_org="$(jq -r --arg o "$oname" '.scaleSets[]|select(.org==$o and (.repo // "") == "")|.name' "$manifest")"
               gcli scaleset list --org "$oid" 2>/dev/null | jq -c '.[]?' | while read -r ex; do
                 exname="$(echo "$ex" | jq -r '.name')"
                 exid="$(echo "$ex" | jq -r '.id')"
@@ -1802,6 +1980,25 @@
                     log "pruned undeclared scale set '$exname' (id=$exid) from org '$oname'"
                   else
                     log "ERROR: failed to delete undeclared scale set '$exname' (id=$exid) in org '$oname'"
+                    exit 1
+                  fi
+                fi
+              done
+            done
+            # The same for scale sets in MANAGED repositories.
+            for rfull in $declared_repo_names; do
+              rid="$(repo_id_for "$rfull")"
+              [ -n "$rid" ] || continue
+              declared_in_repo="$(jq -r --arg r "$rfull" '.scaleSets[]|select(.repo==$r)|.name' "$manifest")"
+              gcli scaleset list --repo "$rid" 2>/dev/null | jq -c '.[]?' | while read -r ex; do
+                exname="$(echo "$ex" | jq -r '.name')"
+                exid="$(echo "$ex" | jq -r '.id')"
+                if ! echo "$declared_in_repo" | grep -qxF "$exname"; then
+                  garm-cli scaleset update "$exid" --enabled=false >/dev/null 2>&1 || true
+                  if garm-cli scaleset delete "$exid" >/dev/null; then
+                    log "pruned undeclared scale set '$exname' (id=$exid) from repo '$rfull'"
+                  else
+                    log "ERROR: failed to delete undeclared scale set '$exname' (id=$exid) in repo '$rfull'"
                     exit 1
                   fi
                 fi
@@ -1865,6 +2062,8 @@
           # UNSURE ⇒ TRANSIENT. Misreading a permanent error as transient costs
           # a bounded handful of retries; the other direction would silently
           # stop retrying something a retry would have fixed.
+          # Credentials and repositories that did not converge join the ledger.
+          cat "$failed_entities" >> "$failed_pools"
           if [ -s "$failed_pools" ]; then
             nfail="$(wc -l < "$failed_pools" | tr -d ' ')"
             permanent=1
@@ -3536,16 +3735,51 @@
               description = "Human-readable `[[github]].description`.";
             };
 
+            authType = mkOption {
+              type = types.enum [
+                "app"
+                "pat"
+              ];
+              default = "app";
+              description = ''
+                How GARM authenticates to GitHub with this credential
+                (`auth_type`). `app` (the default): a GitHub App installation
+                — `appId`, `installationId` and `appKeyFile` are required. `pat`:
+                a personal access token read from `tokenFile` — the form a
+                repository owned by a PERSONAL account needs, since no org App
+                installation covers it. A credential's type cannot change in
+                place: GARM keeps it, and the reconcile fails naming the
+                credential until the old one is deleted.
+              '';
+            };
+
             appId = mkOption {
-              type = types.ints.positive;
+              type = types.nullOr types.ints.positive;
+              default = null;
               example = 123456;
-              description = "GitHub App ID (`[github.app].app_id`).";
+              description = "GitHub App ID (`[github.app].app_id`). Required when `authType = \"app\"`.";
             };
 
             installationId = mkOption {
-              type = types.ints.positive;
+              type = types.nullOr types.ints.positive;
+              default = null;
               example = 7654321;
-              description = "GitHub App installation ID (`[github.app].installation_id`).";
+              description = "GitHub App installation ID (`[github.app].installation_id`). Required when `authType = \"app\"`.";
+            };
+
+            tokenFile = mkOption {
+              type = types.nullOr types.path;
+              default = null;
+              example = "/run/agenix/github-runners/zah-dotfiles-credential";
+              description = ''
+                Path to the personal access token (`authType = "pat"`), staged
+                via LoadCredential like `appKeyFile` and never in the Nix store.
+                Surrounding whitespace is stripped. The reconcile registers it
+                through GARM's API with the token in the request BODY (never on
+                a command line) and re-sends it on every run, so rotating the
+                file and restarting `garm.service` is the whole rotation.
+                Required when `authType = "pat"`.
+              '';
             };
 
             appKeyFile = mkOption {
@@ -4328,6 +4562,18 @@
                       for the runtime/reconcile `garm-cli scaleset add --org`.
                     '';
                   };
+                  repo = mkOption {
+                    type = types.str;
+                    default = "";
+                    example = "owner/name";
+                    description = ''
+                      The GitHub REPOSITORY this belongs to, as `owner/name`, instead of
+                      an organization: the reconcile registers it with
+                      `garm-cli repository add` against `credentials` and creates this
+                      under it (`--repo`). For repositories no org App covers, such as
+                      one owned by a personal account. Mutually exclusive with `org`.
+                    '';
+                  };
                   credentials = mkOption {
                     type = types.str;
                     default = "";
@@ -4501,6 +4747,18 @@
                     default = "";
                     example = "my-org";
                     description = "The GitHub organization the pool belongs to (the `garm-cli pool add --org` target).";
+                  };
+                  repo = mkOption {
+                    type = types.str;
+                    default = "";
+                    example = "owner/name";
+                    description = ''
+                      The GitHub REPOSITORY this belongs to, as `owner/name`, instead of
+                      an organization: the reconcile registers it with
+                      `garm-cli repository add` against `credentials` and creates this
+                      under it (`--repo`). For repositories no org App covers, such as
+                      one owned by a personal account. Mutually exclusive with `org`.
+                    '';
                   };
                   credentials = mkOption {
                     type = types.str;
@@ -4820,6 +5078,18 @@
                     example = "my-org";
                     description = "The GitHub organization the pool belongs to (the `garm-cli pool add --org` target).";
                   };
+                  repo = mkOption {
+                    type = types.str;
+                    default = "";
+                    example = "owner/name";
+                    description = ''
+                      The GitHub REPOSITORY this belongs to, as `owner/name`, instead of
+                      an organization: the reconcile registers it with
+                      `garm-cli repository add` against `credentials` and creates this
+                      under it (`--repo`). For repositories no org App covers, such as
+                      one owned by a personal account. Mutually exclusive with `org`.
+                    '';
+                  };
                   credentials = mkOption {
                     type = types.str;
                     default = "";
@@ -5073,6 +5343,18 @@
                     default = "";
                     description = "The GitHub organization the expanded pools belong to.";
                   };
+                  repo = mkOption {
+                    type = types.str;
+                    default = "";
+                    example = "owner/name";
+                    description = ''
+                      The GitHub REPOSITORY this belongs to, as `owner/name`, instead of
+                      an organization: the reconcile registers it with
+                      `garm-cli repository add` against `credentials` and creates this
+                      under it (`--repo`). For repositories no org App covers, such as
+                      one owned by a personal account. Mutually exclusive with `org`.
+                    '';
+                  };
                   credentials = mkOption {
                     type = types.str;
                     default = "";
@@ -5238,7 +5520,10 @@
               cfg.dbPassphraseFile != null
             ) "${cfg.dbPassphraseCredentialName}:${toString cfg.dbPassphraseFile}"
             ++ lib.mapAttrsToList (name: g: "${appKeyCredName name}:${toString g.appKeyFile}") (
-              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithub
+              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithubApps
+            )
+            ++ lib.mapAttrsToList (name: g: "${patTokenCredName name}:${toString g.tokenFile}") (
+              lib.filterAttrs (_: g: g.tokenFile != null) enabledGithubPats
             )
             # RB2: one serve-token credential per remote provider that sources
             # its bearer token from a file (the central GARM topology).
@@ -5277,7 +5562,10 @@
             lib.optional (cfg.jwtSecretFile != null) (toString cfg.jwtSecretFile)
             ++ lib.optional (cfg.dbPassphraseFile != null) (toString cfg.dbPassphraseFile)
             ++ lib.mapAttrsToList (_: g: toString g.appKeyFile) (
-              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithub
+              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithubApps
+            )
+            ++ lib.mapAttrsToList (_: g: toString g.tokenFile) (
+              lib.filterAttrs (_: g: g.tokenFile != null) enabledGithubPats
             )
             # RB2: the serve-token source paths, asserted present (AssertPathExists)
             # so a genuinely missing token is a legible failure one phase earlier.
@@ -5636,9 +5924,38 @@
             ]
             # EXP-MP: each enabled App credential needs its PEM + ids.
             ++ lib.mapAttrsToList (name: g: {
-              assertion = g.appKeyFile != null;
-              message = "services.garm.github.${name} requires appKeyFile (the App PEM, staged via LoadCredential).";
-            }) enabledGithub
+              assertion = g.appKeyFile != null && g.appId != null && g.installationId != null;
+              message = "services.garm.github.${name} (authType = \"app\") requires appId, installationId and appKeyFile (the App PEM, staged via LoadCredential).";
+            }) enabledGithubApps
+            # A PAT credential needs its token file, and carries no App fields
+            # (GARM refuses a credential that is both).
+            ++ lib.mapAttrsToList (name: g: {
+              assertion =
+                g.tokenFile != null && g.appId == null && g.installationId == null && g.appKeyFile == null;
+              message = "services.garm.github.${name} (authType = \"pat\") requires tokenFile and must not set appId, installationId or appKeyFile.";
+            }) enabledGithubPats
+            # Every pool and scale set belongs to exactly ONE entity: an org
+            # (`org`) or a repository (`repo = "owner/name"`), never both.
+            ++ lib.concatLists (
+              lib.mapAttrsToList
+                (
+                  kind: set:
+                  lib.mapAttrsToList (n: e: {
+                    assertion =
+                      (e.org == "" || e.repo == "")
+                      && (e.repo == "" || builtins.match "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" e.repo != null);
+                    message = "services.garm.${kind}.${n}: set either `org` or `repo` (not both), and `repo` as \"owner/name\" (got org = \"${e.org}\", repo = \"${e.repo}\").";
+                  }) set
+                )
+                {
+                  inherit (cfg)
+                    scaleSets
+                    pools
+                    capabilityPools
+                    burstPools
+                    ;
+                }
+            )
             # EXP-MP: each enabled incus provider injects a static IPv4 per
             # container (incusbr0 DHCP does not lease), so a subnet + gateway are
             # required. Mirrors the provider's own Validate().

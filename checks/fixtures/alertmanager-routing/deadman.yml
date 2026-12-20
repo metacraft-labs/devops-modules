@@ -1,0 +1,63 @@
+global:
+  resolve_timeout: 5m
+inhibit_rules:
+- equal:
+  - component
+  - instance
+  source_matchers:
+  - severity="critical"
+  target_matchers:
+  - severity="warning"
+- equal:
+  - instance
+  source_matchers:
+  - alertname="GarmControllerDown"
+  target_matchers:
+  - component="garm-fleet"
+receivers:
+- name: ci-ops
+  webhook_configs:
+  - url: http://127.0.0.1:9099/ci-ops
+- name: deadmanswitch
+  webhook_configs:
+  - url: http://127.0.0.1:9099/deadman
+- name: default
+- name: pager
+  webhook_configs:
+  - url: http://127.0.0.1:9099/pager
+route:
+  group_by:
+  - alertname
+  - component
+  group_interval: 5m
+  group_wait: 30s
+  receiver: default
+  repeat_interval: 4h
+  routes:
+  - continue: false
+    group_by: []
+    group_interval: 1m
+    group_wait: 0s
+    matchers:
+    - alertname="Watchdog"
+    receiver: deadmanswitch
+    repeat_interval: 1m
+  - group_by:
+    - component
+    - severity
+    matchers:
+    - component="garm-fleet"
+    receiver: ci-ops
+    routes:
+    - matchers:
+      - severity="critical"
+      receiver: pager
+    - matchers:
+      - severity="warning"
+      receiver: ci-ops
+  - matchers:
+    - severity="critical"
+    receiver: pager
+  - matchers:
+    - severity="warning"
+    receiver: ci-ops
