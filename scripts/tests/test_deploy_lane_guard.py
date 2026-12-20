@@ -24,6 +24,16 @@ BASE_STEP_IF): for every request that does not name the lane, on a runner
 without the marker, the guarded job and step must run exactly when the base
 ones ran, and the guard step must pass.
 
+GitHub's expression comparisons (`==`, `contains`) ignore case, and so does
+github_expressions.py, but git refs and repository paths do not: a push to
+refs/heads/LIVE is another branch. So the guard step also compares the
+runner's GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY and
+GITHUB_WORKFLOW_REF exactly, and the step is the control for a case variant
+of the reserved run (CASE_VARIANTS): the job `if:` admits one, as GitHub's
+does, and the step refuses it. Each half of the step's admission is also
+checked on its own, with the other half made to say "admitted", so weakening
+either one is caught.
+
 A lane request can also arrive in a build-matrix entry rather than an input:
 `build` runs on `matrix.ghRunner`, which comes from the matrix-pre.json shards
 merged by `mcl-devops merge-ci-matrices`. test_lane_request_in_matrix_pre_json
@@ -149,13 +159,32 @@ SCENARIOS = ADMITTED + [
     ("push", "refs/heads/main", INFRA, CI_CD_LIVE),
     ("push", LIVE, "metacraft-labs/infra-fork", CI_CD_LIVE),
 ]
+NOT_INFRA = SCENARIOS[-1]
+# The reserved run but for letter case: other branches, another workflow file
+# and another repository path to git, the reserved run to GitHub's
+# case-insensitive expression comparisons.
+CASE_VARIANTS = [
+    ("push", "refs/heads/LIVE", INFRA, f"{INFRA}/.github/workflows/ci-cd.yml@refs/heads/LIVE"),
+    ("push", "refs/heads/Live", INFRA, f"{INFRA}/.github/workflows/topology.yml@refs/heads/Live"),
+    ("push", LIVE, INFRA, f"{INFRA}/.github/workflows/CI-CD.yml@{LIVE}"),
+    ("push", LIVE, "metacraft-labs/Infra", f"metacraft-labs/Infra/.github/workflows/ci-cd.yml@{LIVE}"),
+]
+SCENARIOS += CASE_VARIANTS
+
+
+def folded(scenario):
+    """Whether a case-insensitive comparison takes `scenario` for the reserved run."""
+    return tuple(s.lower() for s in scenario) in {tuple(s.lower() for s in a) for a in ADMITTED}
+
+
+assert [s for s in SCENARIOS if folded(s) and s not in ADMITTED] == CASE_VARIANTS
 
 LINUX_LANE = '["self-hosted", "linux", "deploy-pipeline"]'
 # Each value asks for the lane: by label, in any case, JSON-escaped, by
 # runner group, or as a bare string.
 LANE_SETS = [
     LINUX_LANE,
-    '["self-hosted", "topology-host", "deploy-pipeline"]',
+    '["self-hosted", "example-host", "deploy-pipeline"]',
     '["self-hosted", "darwin", "deploy-pipeline"]',
     '["self-hosted","linux","DEPLOY-PIPELINE"]',
     '["self-hosted","linux","deploy\\u002dpipeline"]',
@@ -245,21 +274,34 @@ def context(workflow, scenario, overrides, matrix, state):
     }
 
 
-def step_env(workflow, job, step, ctx, marker):
-    """The environment GitHub gives a step: the runner's, then workflow, job and step `env:`."""
+def runner_defaults(github):
+    """The runner's default variables for the run in `github` (the caller's, in a called workflow)."""
+    return {"GITHUB_EVENT_NAME": github["event_name"], "GITHUB_REF": github["ref"],
+            "GITHUB_REPOSITORY": github["repository"],
+            "GITHUB_WORKFLOW_REF": github["workflow_ref"]}
+
+
+def step_env(workflow, job, step, ctx, marker, overrides=None):
+    """The environment GitHub gives a step: the runner's, then workflow, job and step `env:`.
+
+    An `env:` cannot replace the runner's GITHUB_* defaults, so they come last.
+    `overrides` (for checking one half of the guard on its own) come after all.
+    """
     env = {"PATH": os.environ.get("PATH", "")}
     if marker:
         env[MARKER] = "1"
     for layer in (workflow.get("env"), job.get("env"), step.get("env")):
         for key, value in (layer or {}).items():
             env[key] = str(interpolate(value, ctx))
+    env.update(runner_defaults(ctx["github"]))
+    env.update(overrides or {})
     return env
 
 
 _STEP_CACHE = {}
 
 
-def step_refuses(workflow, job, ctx, marker):
+def step_refuses(workflow, job, ctx, marker, overrides=None):
     """Run the job's first step for real. True when it fails the job."""
     steps = job.get("steps") or []
     if not steps:
@@ -275,7 +317,7 @@ def step_refuses(workflow, job, ctx, marker):
         keep_going = truthy(interpolate(keep_going, ctx))
     if keep_going:
         return False
-    env = step_env(workflow, job, step, ctx, marker)
+    env = step_env(workflow, job, step, ctx, marker, overrides)
     script = interpolate(step["run"], ctx)
     key = (script, tuple(sorted(env.items())))
     if key not in _STEP_CACHE:
@@ -285,26 +327,43 @@ def step_refuses(workflow, job, ctx, marker):
     return _STEP_CACHE[key]
 
 
-def check_job(workflow, name, job, stop_at_first=False):
+# The guard step admits a run only when both halves agree: the expression
+# (LANE_ADMITTED) and the exact comparison of the runner's GITHUB_* variables.
+# Each half is also run on its own, the other one made to say "admitted":
+# (label, environment overrides for a scenario, the half's own admission).
+HALVES = [
+    ("as deployed", lambda scenario: {}, lambda scenario: scenario in ADMITTED),
+    ("exact comparison alone", lambda scenario: {"LANE_ADMITTED": "true"},
+     lambda scenario: scenario in ADMITTED),
+    ("expression alone",
+     lambda scenario: runner_defaults(dict(zip(("event_name", "ref", "repository", "workflow_ref"),
+                                               ADMITTED[0]))),
+     folded),
+]
+
+
+def check_job(workflow, name, job, stop_at_first=False, scenarios=None, halves=HALVES):
     """Every way `job` disagrees with the contract, as messages."""
     problems = []
     base_if = BASE_IF[name]
-    for scenario in SCENARIOS:
-        admitted = scenario in ADMITTED
+    for scenario in scenarios or SCENARIOS:
         for overrides, matrix, lane in requests(name):
             for state in NEEDS_STATES:
                 ctx = context(workflow, scenario, overrides, matrix, state)
                 where = f"{name}: {scenario} {overrides} {state[:2]}"
-                expected = condition(base_if, ctx) and (admitted or not lane)
+                # GitHub's `if:` compares case-insensitively; the step is the
+                # control for a case variant of the reserved run.
+                expected = condition(base_if, ctx) and (folded(scenario) or not lane)
                 actual = condition(job.get("if"), ctx)
                 if actual != expected:
                     problems.append(f"{where}: job runs={actual}, expected {expected}")
-                for marker in (False, True):
-                    refuses = step_refuses(workflow, job, ctx, marker)
-                    want = (lane or marker) and not admitted
-                    if refuses != want:
-                        problems.append(f"{where} marker={marker}: first step refuses={refuses}, "
-                                        f"expected {want}")
+                for half, env, admits in halves:
+                    for marker in (False, True):
+                        refuses = step_refuses(workflow, job, ctx, marker, env(scenario))
+                        want = (lane or marker) and not admits(scenario)
+                        if refuses != want:
+                            problems.append(f"{where} marker={marker} ({half}): first step "
+                                            f"refuses={refuses}, expected {want}")
                 if problems and stop_at_first:
                     return problems
     return problems
@@ -403,6 +462,30 @@ class DeployLaneGuard(unittest.TestCase):
                 problems = check_job(workflow, name, job)
                 self.assertEqual(problems[:5], [], f"{len(problems)} problems in {name}")
 
+    def test_case_variants_pass_the_if_and_are_stopped_by_the_step(self):
+        """A case variant of the reserved run gets past the job `if:` and no further."""
+        for workflow, name, job in self.jobs():
+            for scenario in CASE_VARIANTS:
+                for overrides, matrix, lane in requests(name):
+                    ctx = context(workflow, scenario, overrides, matrix, NEEDS_STATES[0])
+                    with self.subTest(job=name, scenario=scenario, request=overrides):
+                        # GitHub folds case in `if:`, so the job is not skipped...
+                        self.assertEqual(condition(job.get("if"), ctx),
+                                         condition(BASE_IF[name], ctx))
+                        # ...and its first step refuses it as any other run.
+                        self.assertEqual(step_refuses(workflow, job, ctx, False), lane)
+                        self.assertTrue(step_refuses(workflow, job, ctx, True))
+
+    def test_case_variants_catch_a_guard_without_the_exact_comparison(self):
+        for workflow, name, job in self.jobs():
+            with self.subTest(job=name):
+                mutant = copy.deepcopy(job)
+                self.assertTrue(_no_exact_comparison(mutant))
+                self.assertNotEqual(check_job(workflow, name, mutant, stop_at_first=True,
+                                              scenarios=CASE_VARIANTS, halves=HALVES[:1]), [])
+                self.assertEqual(check_job(workflow, name, job,
+                                           scenarios=CASE_VARIANTS, halves=HALVES[:1]), [])
+
     def test_guard_runs_before_any_caller_code(self):
         for _, name, job in self.jobs():
             with self.subTest(job=name):
@@ -459,7 +542,7 @@ class DeployLaneGuard(unittest.TestCase):
             "by-group": ({"group": "deploy-pipeline"}, True),
             # A subset of a lane runner's labels: it does not name the lane, so
             # only the runner marker shows where it landed.
-            "subset": (["self-hosted", "topology-host"], False),
+            "subset": (["self-hosted", "example-host"], False),
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -503,7 +586,7 @@ class DeployLaneGuard(unittest.TestCase):
 
         for e in matrix["include"]:
             names_lane = "deploy-pipeline" in json.dumps(e["ghRunner"]).lower()
-            for scenario in (ADMITTED[0], SCENARIOS[len(ADMITTED)], SCENARIOS[-1]):
+            for scenario in (ADMITTED[0], SCENARIOS[len(ADMITTED)], NOT_INFRA, CASE_VARIANTS[0]):
                 admitted = scenario in ADMITTED
                 c = context(workflow, scenario, {"runners": runners_map(shared)}, e, NEEDS_STATES[0])
                 where = f"{e.get('name')} {e['ghRunner']} {scenario[0]} {scenario[3]}"
@@ -630,6 +713,33 @@ def _marker_only_with_request(job):
     return changed
 
 
+def _no_exact_comparison(job):
+    # Trust LANE_ADMITTED alone, as the step did before it compared exactly.
+    step = job["steps"][0]
+    new = re.sub(r"admitted=false\n.*?\nfi\n", "admitted=$LANE_ADMITTED\n", step["run"],
+                 count=1, flags=re.S)
+    changed, step["run"] = new != step["run"], new
+    return changed
+
+
+def _drop_exact(pattern):
+    """Drop one part of the step's exact comparison."""
+    def mutate(job):
+        step = job["steps"][0]
+        new = re.sub(pattern, "", step["run"], count=1)
+        changed, step["run"] = new != step["run"], new
+        return changed
+    return mutate
+
+
+def _any_workflow(job):
+    step = job["steps"][0]
+    new = re.sub(r"case \"\$\{GITHUB_WORKFLOW_REF:-\}\" in\n.*?\)\n", 'case x in\n  *)\n',
+                 step["run"], count=1, flags=re.S)
+    changed, step["run"] = new != step["run"], new
+    return changed
+
+
 def _shadow_marker(where):
     def mutate(job):
         target = job if where == "job" else job["steps"][0]
@@ -681,6 +791,12 @@ MUTANTS = {
     "step: no workflow check": _sub(WORKFLOW, "env"),
     "step: a fourth workflow": _widen_workflows("env"),
     "step: raw input string": _raw_input("env"),
+    "step: no exact comparison": _no_exact_comparison,
+    "step: no exact event comparison": _drop_exact(r'\[ "\$\{GITHUB_EVENT_NAME:-\}" = push \] &&\s*'),
+    "step: no exact ref comparison": _drop_exact(r'\[ "\$\{GITHUB_REF:-\}" = refs/heads/live \] &&\s*'),
+    "step: no exact repository comparison":
+        _drop_exact(r'\s*&&\s*\[ "\$\{GITHUB_REPOSITORY:-\}" = metacraft-labs/infra \]'),
+    "step: no exact workflow comparison": _any_workflow,
     "step: marker ignored": _ignore_marker,
     "step: marker only with a lane request": _marker_only_with_request,
     "step: env shadows the marker": _shadow_marker("step"),

@@ -217,6 +217,13 @@ jobs:
   #   * Every later step that runs whatever happened before it (`always()`,
   #     `!cancelled()`) also requires that first step to have succeeded.
   #
+  # Expression comparisons (`==`, `contains`) ignore case, so the `if:` and
+  # LANE_ADMITTED also take a push to refs/heads/LIVE (another branch to git)
+  # for the reserved run. The first step therefore also compares the runner's
+  # GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY and GITHUB_WORKFLOW_REF
+  # exactly. An `if:` has no exact comparison; the step is the control, and the
+  # `if:` only saves a runner in the common case.
+  #
   # scripts/tests/test_deploy_lane_guard.py checks all three against each
   # job's previous `if:`, with and without the runner marker, including a lane
   # request carried by a build-matrix entry (matrix-pre.json, merged into
@@ -247,7 +254,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -319,7 +343,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -367,7 +408,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -471,7 +529,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -590,7 +665,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -805,7 +897,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -1132,7 +1241,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
@@ -1815,7 +1941,24 @@ jobs:
               github.workflow_ref) }}
         run: |
           # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
-          if [ "$LANE_ADMITTED" != true ]; then
+          # LANE_ADMITTED compares case-insensitively, as every expression
+          # does, and git refs do not: refs/heads/LIVE is another branch. So
+          # the run is admitted only if the runner's own GITHUB_* variables
+          # (which no `env:` can replace) also name the reserved run exactly.
+          admitted=false
+          if [ "$LANE_ADMITTED" = true ] &&
+            [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+            [ "${GITHUB_REF:-}" = refs/heads/live ] &&
+            [ "${GITHUB_REPOSITORY:-}" = metacraft-labs/infra ]; then
+            case "${GITHUB_WORKFLOW_REF:-}" in
+              'metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live' | \
+                'metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live')
+                admitted=true
+                ;;
+            esac
+          fi
+          if [ "$admitted" != true ]; then
             if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
               echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
               exit 1
