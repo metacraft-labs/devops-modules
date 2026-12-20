@@ -217,8 +217,12 @@
 
             assert "gh api" not in compute_step, "compute step must not call GitHub APIs"
             assert "/actions/runs/" not in compute_step, "compute step must not inspect caller workflow runs"
-            assert "GITHUB_WORKFLOW_REF" in compute_step
-            assert "GITHUB_WORKFLOW_SHA" in compute_step
+            # GITHUB_WORKFLOW_REF / GITHUB_WORKFLOW_SHA name the CALLER's
+            # workflow, never this file, and there is no moving fallback.
+            assert "GITHUB_WORKFLOW_REF" not in compute_step, "compute step must not read the caller's workflow ref"
+            assert "GITHUB_WORKFLOW_SHA" not in compute_step, "compute step must not read the caller's workflow sha"
+            assert "DEVOPS_MODULES_REF: ''${{ inputs.devops-modules-ref }}" in compute_step, "compute step must take devops-modules-ref"
+            assert "devops-modules/dev" not in compute_step and '"dev"' not in compute_step, "compute step must not fall back to dev"
             assert "is_commit_sha" in compute_step, "compute step must validate refs before building flake URI"
 
             run_index = None
@@ -256,6 +260,7 @@
                             "GITHUB_SHA": "",
                             "GITHUB_WORKFLOW_REF": "",
                             "GITHUB_WORKFLOW_SHA": "",
+                            "DEVOPS_MODULES_REF": "",
                         }
                     )
                     env.update(env_updates)
@@ -266,6 +271,11 @@
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                     )
+                    if expected_ref is None:
+                        assert result.returncode != 0, f"{name}: accepted an invalid devops-modules-ref"
+                        assert "devops-modules-ref must be a 40-hex commit sha" in result.stdout, (name, result.stdout)
+                        assert not output_path.exists() or "mcl_flake_cmd" not in output_path.read_text(), (name,)
+                        return
                     assert result.returncode == 0, (
                         f"{name}: exit {result.returncode}\n"
                         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -286,9 +296,12 @@
 
                 workflow_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 caller_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                pinned_ref = "cccccccccccccccccccccccccccccccccccccccc"
 
+                # An external caller: the input wins, whatever the caller's
+                # workflow ref and sha say.
                 run_case(
-                    "reusable_workflow_sha",
+                    "external_caller_uses_the_input",
                     {
                         "GITHUB_WORKFLOW_REF": (
                             "metacraft-labs/devops-modules/.github/workflows/"
@@ -297,36 +310,35 @@
                         "GITHUB_WORKFLOW_SHA": workflow_sha,
                         "GITHUB_REPOSITORY": "metacraft-labs/infra",
                         "GITHUB_SHA": caller_sha,
+                        "DEVOPS_MODULES_REF": pinned_ref,
                     },
-                    workflow_sha,
+                    pinned_ref,
                 )
                 run_case(
                     "local_repo_pr_sha",
                     {
                         "GITHUB_REPOSITORY": "metacraft-labs/devops-modules",
                         "GITHUB_SHA": caller_sha,
-                        "GITHUB_WORKFLOW_REF": (
-                            "metacraft-labs/devops-modules/.github/workflows/"
-                            "reusable-flake-checks-ci-matrix.yml@refs/pull/1/merge"
-                        ),
                         "GITHUB_WORKFLOW_SHA": workflow_sha,
+                        "DEVOPS_MODULES_REF": pinned_ref,
                     },
                     caller_sha,
                 )
+                # Anything but a 40-hex sha fails the job; nothing falls back.
+                for name, bad in (
+                    ("branch_name_refused", "dev"),
+                    ("tag_refused", "v1.2.3"),
+                    ("short_sha_refused", pinned_ref[:12]),
+                    ("uppercase_refused", pinned_ref.upper()),
+                    ("api_json_refused", '{"message":"Resource not accessible by integration","status":"403"}'),
+                    ("empty_refused", ""),
+                ):
+                    run_case(name, {"GITHUB_REPOSITORY": "metacraft-labs/infra", "DEVOPS_MODULES_REF": bad}, None)
                 run_case(
-                    "forbidden_api_json_falls_back",
-                    {
-                        "GITHUB_WORKFLOW_REF": (
-                            "metacraft-labs/devops-modules/.github/workflows/"
-                            "reusable-flake-checks-ci-matrix.yml@refs/heads/dev"
-                        ),
-                        "GITHUB_WORKFLOW_SHA": '{"message":"Resource not accessible by integration","status":"403"}',
-                        "GITHUB_REPOSITORY": "metacraft-labs/infra",
-                        "GITHUB_SHA": caller_sha,
-                    },
-                    "dev",
+                    "local_repo_still_validates_the_input",
+                    {"GITHUB_REPOSITORY": "metacraft-labs/devops-modules", "GITHUB_SHA": caller_sha, "DEVOPS_MODULES_REF": "dev"},
+                    None,
                 )
-                run_case("empty_context_falls_back", {}, "dev")
             PY
 
             touch "$out"
@@ -573,7 +585,7 @@
                 nix_mock.write_text(
                     "#!${pkgs.bash}/bin/bash\n"
                     "set -euo pipefail\n"
-                    '[[ "$1" == shell && "$2" == nixpkgs#awscli2 && "$3" == -c ]]\n'
+                    '[[ "$1" == shell && "$2" == github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#awscli2 && "$3" == -c ]]\n'
                     "shift 3\n"
                     'exec "$@"\n'
                 )

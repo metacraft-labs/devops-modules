@@ -16,7 +16,7 @@ jobs:
       ATTIC_SUBSTITUTER: https://cache.metacraft-labs.com/metacraft-private-infrastructure
       ATTIC_TRUSTED_PUBLIC_KEY: metacraft-private-infrastructure:TWjFAlGXK9Mky5VG3PBln2MqYz4XPw3MTHHVPYZiAhE=
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # No netbird-cache-probe-url: the private cache returns 401 without a
       # token, and the probe uses `curl -fsS` (fails on 4xx). Connectivity is

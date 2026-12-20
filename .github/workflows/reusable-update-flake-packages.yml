@@ -42,10 +42,10 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner || '["self-hosted", "linux", "x64"]') }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -58,14 +58,14 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - uses: tibdex/github-app-token@v2.1.0
+      - uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
         id: generate-token
         with:
           app_id: ${{ secrets.CREATE_PR_APP_ID }}
           private_key: ${{ secrets.CREATE_PR_APP_PRIVATE_KEY }}
 
       - name: Update flake packages
-        uses: metacraft-labs/nix-update-action@main
+        uses: metacraft-labs/nix-update-action@4dbc56318039ab9027b63b9065844b5fefe1c644 # main
         with:
           token: ${{ steps.generate-token.outputs.token }}
           blacklist: 'ci-matrix,folder-size-metrics,mcl-devops'

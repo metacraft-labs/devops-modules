@@ -1,7 +1,8 @@
 {
   description = "Test fixture for the setup-nix action: a devShell that fails to build and one that succeeds.";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # nixos-26.05, at the revision this repository's flake.lock locks.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168";
 
   outputs =
     { self, nixpkgs }:

@@ -42,12 +42,12 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          jq_store_path="$(nix build --no-link --print-out-paths 'nixpkgs#jq^bin')"
+          jq_store_path="$(nix build --no-link --print-out-paths 'github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#jq^bin')"
           test -x "$jq_store_path/bin/jq"
           echo "$jq_store_path/bin" >> "$GITHUB_PATH"
 
@@ -234,7 +234,7 @@ jobs:
         id: nix-diff-full
         if: steps.discover.outputs.count != '0'
         continue-on-error: true
-        uses: natsukium/nix-diff-action@v1.2.1
+        uses: natsukium/nix-diff-action@98f606826342376a063160500a3ebf8664d933e9 # v1.2.1
         env:
           NIX_CONFIG: |
             experimental-features = nix-command flakes pipe-operators
@@ -248,7 +248,7 @@ jobs:
         id: nix-diff-fallback
         if: steps.nix-diff-full.outcome == 'failure'
         continue-on-error: true
-        uses: natsukium/nix-diff-action@v1.2.1
+        uses: natsukium/nix-diff-action@98f606826342376a063160500a3ebf8664d933e9 # v1.2.1
         env:
           NIX_CONFIG: |
             experimental-features = nix-command flakes pipe-operators

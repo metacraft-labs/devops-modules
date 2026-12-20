@@ -4,6 +4,11 @@ on:
   # Allow this workflow to be reused by other workflows:
   workflow_call:
     inputs:
+      devops-modules-ref:
+        description: 'devops-modules commit (40-hex sha) whose scripts and flake outputs this workflow runs; defaults to the commit the composites are pinned to'
+        default: '1e6bd51a0112d2429ddefead6c86dcf4175601ac'
+        required: false
+        type: string
       runner:
         description: 'JSON-encoded runner class (single-name self-hosted class, e.g. "eph-linux-x64")'
         default: '["self-hosted", "linux", "x64"]'
@@ -65,10 +70,20 @@ jobs:
       pull-request-number: ${{ steps.create-pr.outputs.pull-request-number }}
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Check the devops-modules ref
+        shell: bash
+        env:
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
+        run: |
+          if ! [[ "$DEVOPS_MODULES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=devops-modules-ref::devops-modules-ref must be a 40-hex commit sha, got '$DEVOPS_MODULES_REF'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -99,14 +114,15 @@ jobs:
         id: update-lockfile
         run: |
           curl -fsSL --proto '=https' --tlsv1.2 \
-            https://raw.githubusercontent.com/metacraft-labs/devops-modules/dev/scripts/commit_flake_update.bash \
+            "https://raw.githubusercontent.com/metacraft-labs/devops-modules/${DEVOPS_MODULES_REF}/scripts/commit_flake_update.bash" \
             -o commit_flake_update.bash && \
           bash commit_flake_update.bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           FLAKE_INPUT: ${{ inputs.flake-input }}
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
 
-      - uses: tibdex/github-app-token@v2.1.0
+      - uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
         id: generate-token
         with:
           app_id: ${{ secrets.CREATE_PR_APP_ID }}
@@ -115,7 +131,7 @@ jobs:
       - name: Create Pull Request
         id: create-pr
         if: ${{ hashFiles('commit_msg_body.txt') != '' }}
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
           token: ${{ steps.generate-token.outputs.token }}
           sign-commits: ${{ inputs.sign-commits }}

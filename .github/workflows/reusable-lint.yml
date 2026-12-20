@@ -75,6 +75,11 @@ on:
   # Allow this workflow to be reused by other workflows:
   workflow_call:
     inputs:
+      devops-modules-ref:
+        description: 'devops-modules commit (40-hex sha) whose scripts and flake outputs this workflow runs; defaults to the commit the composites are pinned to'
+        default: '1e6bd51a0112d2429ddefead6c86dcf4175601ac'
+        required: false
+        type: string
       runner:
         description: 'JSON-encoded runner label set (RC1 capability labels, e.g. ["self-hosted","linux","x64"])'
         default: '["self-hosted","linux","x64"]'
@@ -148,14 +153,24 @@ jobs:
       LINT_HAS_STATIC_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN != '' || secrets.GH_READ_METACRAFT_PRIVATE_REPOS != '' }}
       LINT_HAS_TOKEN_APP: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && (secrets.CI_TOKEN_PROVIDER_APP_ID != '' || vars.CI_TOKEN_PROVIDER_APP_ID != '') }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Check the devops-modules ref
+        shell: bash
+        env:
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
+        run: |
+          if ! [[ "$DEVOPS_MODULES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=devops-modules-ref::devops-modules-ref must be a 40-hex commit sha, got '$DEVOPS_MODULES_REF'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: ${{ inputs.fetch-depth }}
 
       - name: Mint a read-only token from the CI token-provider App
         id: app-token
         if: env.LINT_HAS_STATIC_TOKEN != 'true' && env.LINT_HAS_TOKEN_APP == 'true'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -163,7 +178,7 @@ jobs:
           permission-contents: read
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -183,13 +198,15 @@ jobs:
       - name: Check runs-on labels are justified (warning only)
         if: ${{ hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != '' }}
         continue-on-error: true
+        env:
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
         run: |
           # `bash -e` is the default shell: turn -e off so a finding (checker
           # exit 1) or a tool error can never fail this step.
           set +e -uo pipefail
           dir="$(mktemp -d)"
-          # Always the current checker from dev: this step only warns.
-          base="https://raw.githubusercontent.com/metacraft-labs/devops-modules/dev/scripts/ci"
+          # The checker at devops-modules-ref, never a moving branch.
+          base="https://raw.githubusercontent.com/metacraft-labs/devops-modules/${DEVOPS_MODULES_REF}/scripts/ci"
           for f in check_over_constrained_runs_on.py check_public_repo_runners.py; do
             curl -fsSL --retry 3 -o "$dir/$f" "$base/$f" || { echo "::warning title=runs-on labels::could not fetch $f; skipping"; exit 0; }
           done
@@ -198,7 +215,7 @@ jobs:
           fi
           # shellcheck disable=SC2016 # a Nix expression, not a shell one
           nix shell --impure --expr \
-            '(builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.pyyaml ])' \
+            '(builtins.getFlake "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168").legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.pyyaml ])' \
             -c python3 "$dir/check_over_constrained_runs_on.py" .github/workflows 2>&1 \
             | while IFS= read -r line; do
                 case "$line" in
@@ -217,11 +234,13 @@ jobs:
       - name: Check self-hosted jobs declare timeout-minutes (warning only)
         if: ${{ hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != '' }}
         continue-on-error: true
+        env:
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
         run: |
           set +e -uo pipefail
           dir="$(mktemp -d)"
-          # Always the current checker from dev: this step only warns.
-          base="https://raw.githubusercontent.com/metacraft-labs/devops-modules/dev/scripts/ci"
+          # The checker at devops-modules-ref, never a moving branch.
+          base="https://raw.githubusercontent.com/metacraft-labs/devops-modules/${DEVOPS_MODULES_REF}/scripts/ci"
           for f in check_self_hosted_timeouts.py check_public_repo_runners.py; do
             curl -fsSL --retry 3 -o "$dir/$f" "$base/$f" || { echo "::warning title=job timeouts::could not fetch $f; skipping"; exit 0; }
           done
@@ -230,7 +249,7 @@ jobs:
           fi
           # shellcheck disable=SC2016 # a Nix expression, not a shell one
           nix shell --impure --expr \
-            '(builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.pyyaml ])' \
+            '(builtins.getFlake "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168").legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.pyyaml ])' \
             -c python3 "$dir/check_self_hosted_timeouts.py" .github/workflows 2>&1 \
             | while IFS= read -r line; do
                 case "$line" in
@@ -283,7 +302,7 @@ jobs:
           # runs, with no second pin to drift. `inputs.reprobuild` is the
           # fallback for a devops-modules `dev` that predates the output
           # (Single-Tool-Pins STP2); drop it once `dev` carries the output.
-          LINT_REPRO_FLAKE: github:metacraft-labs/devops-modules/dev
+          LINT_REPRO_FLAKE: github:metacraft-labs/devops-modules/${{ inputs.devops-modules-ref }}
         run: |
           # Actions runs this with `bash -e`; every failure below is handled
           # explicitly (probing commands are allowed to fail).
@@ -450,11 +469,12 @@ jobs:
         if: inputs.nixos-runner-hazards != 'off' && hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != ''
         env:
           HAZARD_MODE: ${{ inputs.nixos-runner-hazards }}
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
         run: |
           set -euo pipefail
           args=()
           [ "$HAZARD_MODE" = error ] || args+=(--warn)
-          nix run --no-write-lock-file 'github:metacraft-labs/devops-modules/dev#check-nixos-runner-hazards' -- \
+          nix run --no-write-lock-file "github:metacraft-labs/devops-modules/${DEVOPS_MODULES_REF}#check-nixos-runner-hazards" -- \
             "${args[@]}" .github/workflows
 
       - name: Check formatting
@@ -613,7 +633,7 @@ jobs:
 
           # 4. A committed config, run with prek from nixpkgs.
           if [ -f .pre-commit-config.yaml ] && git ls-files --error-unmatch .pre-commit-config.yaml >/dev/null 2>&1; then
-            run_logged nix run --accept-flake-config nixpkgs#prek -- "${runner_flags[@]}"
+            run_logged nix run --accept-flake-config github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#prek -- "${runner_flags[@]}"
             exit
           fi
           probed+=("committed .pre-commit-config.yaml")

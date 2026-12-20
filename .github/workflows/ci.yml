@@ -30,7 +30,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
         uses: ./.github/setup-nix
@@ -59,7 +59,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # setup-nix reads the Nix pin from this repository's flake.lock
       # (read-locked-nix-pin.sh), which the fixture drops. Keep a copy outside
@@ -93,7 +93,7 @@ jobs:
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
-          # The fixture resolves github:NixOS/nixpkgs/nixos-unstable through the
+          # The fixture resolves its pinned github:NixOS/nixpkgs revision through the
           # GitHub API. Unauthenticated that is 60 requests/hour per egress IP,
           # shared by the whole runner fleet, and it failed this job with HTTP
           # 403 on most pull requests (2026-10-07/09).
@@ -144,7 +144,7 @@ jobs:
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
-          # The fixture resolves github:NixOS/nixpkgs/nixos-unstable through the
+          # The fixture resolves its pinned github:NixOS/nixpkgs revision through the
           # GitHub API. Unauthenticated that is 60 requests/hour per egress IP,
           # shared by the whole runner fleet, and it failed this job with HTTP
           # 403 on most pull requests (2026-10-07/09).
@@ -187,7 +187,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # On this runner Nix already exists, so the installer step is skipped and
       # only `Configure Nix` + the new verification run. A green step here is
@@ -237,8 +237,8 @@ jobs:
         # come from nixpkgs, and the scripts under test use none of them:
         # bash, curl and the hashing tool stay this runner's own.
         run: |
-          nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/pinned-nix-test.sh
-          nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
+          nix shell --inputs-from . nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/pinned-nix-test.sh
+          nix shell --inputs-from . nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
 
       # The credential path that makes a `type = "git"` private flake input
       # fetchable. `access-tokens` does not cover it — Nix shells out to git,
@@ -248,7 +248,7 @@ jobs:
         # The HARNESS (not write-netrc.sh) uses grep/sed/cmp/find, which the
         # minimal-PATH self-hosted runners (m3, high-mem-server) do not have.
         # The test refuses to run if any harness tool is still missing.
-        run: nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils nixpkgs#findutils --command bash .github/setup-nix/tests/write-netrc-test.sh
+        run: nix shell --inputs-from . nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils nixpkgs#findutils --command bash .github/setup-nix/tests/write-netrc-test.sh
 
   # The install path itself, which no self-hosted runner reaches (each has
   # Nix, so the action keeps it): on a GitHub-hosted runner without Nix,
@@ -261,7 +261,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -309,7 +309,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
         uses: ./.github/setup-nix
@@ -336,7 +336,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
         uses: ./.github/setup-nix
@@ -409,7 +409,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout first to use locally defined actions
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
         uses: ./.github/setup-nix

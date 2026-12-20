@@ -4,6 +4,11 @@ on:
   # Allow this workflow to be reused by other workflows:
   workflow_call:
     inputs:
+      devops-modules-ref:
+        description: 'devops-modules commit (40-hex sha) whose scripts and flake outputs this workflow runs; defaults to the commit the composites are pinned to'
+        default: '1e6bd51a0112d2429ddefead6c86dcf4175601ac'
+        required: false
+        type: string
       runners:
         description: 'JSON-encoded map of nix system to its RC1 capability label set'
         # Map each Nix system to its minimum capability label set (RC1):
@@ -193,42 +198,35 @@ jobs:
       - name: Compute reusable workflow SHA and set mcl nix run command
         id: compute
         shell: bash
+        env:
+          DEVOPS_MODULES_REF: ${{ inputs.devops-modules-ref }}
         run: |
           set -euo pipefail
 
           is_commit_sha() {
-            [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]]
+            [[ "$1" =~ ^[0-9a-f]{40}$ ]]
           }
 
-          workflow_repo=""
-          case "${GITHUB_WORKFLOW_REF:-}" in
-            metacraft-labs/devops-modules/.github/workflows/reusable-flake-checks-ci-matrix.yml@*)
-              workflow_repo="metacraft-labs/devops-modules"
-              ;;
-          esac
-
-          mcl_ref=""
+          # mcl-devops always comes from a commit: devops-modules-ref, which
+          # defaults to the commit the composites are pinned to. GitHub gives a
+          # called workflow no reliable way to read its own sha: the workflow
+          # ref and sha in the environment name the CALLER's workflow.
+          if ! is_commit_sha "${DEVOPS_MODULES_REF:-}"; then
+            echo "::error title=devops-modules-ref::devops-modules-ref must be a 40-hex commit sha, got '${DEVOPS_MODULES_REF:-}'"
+            exit 1
+          fi
 
           if [[ "${GITHUB_REPOSITORY:-}" == "metacraft-labs/devops-modules" ]] &&
             is_commit_sha "${GITHUB_SHA:-}"; then
             # Local calls from devops-modules PRs should test the PR commit.
             mcl_ref="$GITHUB_SHA"
-          elif [[ "$workflow_repo" == "metacraft-labs/devops-modules" ]] &&
-            is_commit_sha "${GITHUB_WORKFLOW_SHA:-}"; then
-            mcl_ref="$GITHUB_WORKFLOW_SHA"
           else
-            echo "::warning title=MCL workflow ref fallback::Could not read a valid devops-modules workflow SHA from GitHub Actions context; using dev"
-            mcl_ref="dev"
-          fi
-
-          if ! is_commit_sha "$mcl_ref" && [[ "$mcl_ref" != "dev" ]]; then
-            echo "::warning title=Invalid MCL workflow ref::Ignoring invalid workflow ref '$mcl_ref'; using dev"
-            mcl_ref="dev"
+            mcl_ref="$DEVOPS_MODULES_REF"
           fi
 
           {
             printf 'workflow_sha=%s\n' "$mcl_ref"
-            printf 'mcl_flake_cmd=nix --option download-attempts 5 run --accept-flake-config github:metacraft-labs/devops-modules/%s#mcl-devops\n' "$mcl_ref"
+            printf '%s\n' "mcl_flake_cmd=nix --option download-attempts 5 run --accept-flake-config github:metacraft-labs/devops-modules/${mcl_ref}#mcl-devops"
           } >> "$GITHUB_OUTPUT"
 
   post-initial-comment:
@@ -240,7 +238,7 @@ jobs:
       pull-requests: write
     steps:
       - name: 'Post initial package status comment'
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -258,7 +256,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with: &setup-nix-no-push
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -293,7 +291,7 @@ jobs:
           grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Generate Shard Matrix
         id: generate-matrix
@@ -310,7 +308,7 @@ jobs:
 
       - name: Post CI matrix comment
         if: steps.generate-matrix.outputs.full_matrix
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -332,7 +330,7 @@ jobs:
       matrix: ${{fromJSON(needs.shard-matrix.outputs.eval_matrix)}}
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -367,7 +365,7 @@ jobs:
           grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Generate CI Matrix
         id: generate-matrix
@@ -388,7 +386,7 @@ jobs:
             --is-initial
 
       - name: Upload CI matrix shard
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         continue-on-error: true
         with:
           name: ${{ matrix.filename }}
@@ -420,10 +418,10 @@ jobs:
     if: needs.shard-matrix.outputs.eval_matrix != '{"include":[]}' &&
       needs.eval-matrix.result == 'success'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -459,7 +457,7 @@ jobs:
             printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
 
       - name: Download CI matrix shards
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.eval-matrix.result == 'success'
         continue-on-error: true
         with:
@@ -501,7 +499,7 @@ jobs:
             if command -v python3 >/dev/null 2>&1; then
               python3 "$@"
             else
-              nix shell nixpkgs#python3 --command python3 "$@"
+              nix shell github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#python3 --command python3 "$@"
             fi
           }
 
@@ -581,7 +579,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Post CI matrix comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}
@@ -639,7 +637,7 @@ jobs:
               # disabled. Ask for them explicitly rather than failing with the
               # familiar "nix-command is disabled".
               nix --extra-experimental-features 'nix-command flakes' \
-                shell nixpkgs#python3 --command python3 "$@"
+                shell github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#python3 --command python3 "$@"
             fi
           }
 
@@ -904,12 +902,12 @@ jobs:
         run: |
           echo "All evaluated outputs were already present in the configured caches."
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: ${{ !matrix.noop }}
 
       - name: Setup Nix
         if: ${{ !matrix.noop }}
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1210,7 +1208,7 @@ jobs:
           fi
           endpoint="${endpoint%/}/"
 
-          attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+          attic=(nix shell --accept-flake-config github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#attic-client -c attic)
           if ! "${attic[@]}" login --set-default ci-checks "$endpoint" "$ATTIC_TOKEN" >/dev/null; then
             echo "::warning title=Check cache push failed::attic login failed; continuing"
             exit 0
@@ -1409,7 +1407,7 @@ jobs:
                 fi
                 attic_endpoint="${attic_endpoint%/}/"
                 if ! run_backend_command "$backend" "$required" "attic login" \
-                  nix shell nixpkgs#attic-client -c \
+                  nix shell github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#attic-client -c \
                     attic login --set-default deployment "$attic_endpoint" "$ATTIC_TOKEN"
                 then
                   continue
@@ -1476,7 +1474,7 @@ jobs:
             fi
           done
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ always() && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
         continue-on-error: true
         with:
@@ -1515,7 +1513,7 @@ jobs:
           [[ -f .result/deployment-cache-push-events.jsonl ]] || { echo "no artifact to mirror."; exit 0; }
           region="${MCL_S3_ARTIFACTS_REGION:-garage}"
           bucket="${MCL_S3_ARTIFACTS_BUCKET:-ci-artifacts}"
-          if nix shell nixpkgs#awscli2 -c \
+          if nix shell github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168#awscli2 -c \
               aws --endpoint-url "$MCL_S3_ARTIFACTS_ENDPOINT" --region "$region" \
                   s3 cp .result/deployment-cache-push-events.jsonl \
                   "s3://$bucket/$S3_OBJECT_PREFIX/deployment-cache-push-events.jsonl"; then
@@ -1553,7 +1551,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
@@ -1596,7 +1594,7 @@ jobs:
           PRECALC_MATRIX="@$matrix_file" ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} print-table
 
       - name: Update GitHub Comment
-        uses: metacraft-labs/devops-modules/.github/sticky-comment@dev
+        uses: metacraft-labs/devops-modules/.github/sticky-comment@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           # One comment per call: a split caller's calls each report their own systems.
           key: ${{ inputs.build-systems }}

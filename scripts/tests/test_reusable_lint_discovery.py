@@ -39,6 +39,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/reusable-lint.yml"
 STEP_MARKER = "      - name: Check formatting"
+# The nixpkgs revision reusable-lint.yml runs prek from (nixos-26.05, as locked).
+PINNED_NIXPKGS = "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168"
 RUN_MARKER = "        run: |"
 SYSTEM = "x86_64-linux"
 
@@ -314,13 +316,13 @@ def main() -> None:
             "committed config, no flake",
             h.run("nofl", flake=False, committed_config=True),
             0,
-            [f"run --accept-flake-config nixpkgs#prek -- {RUN_ARGS}"],
+            [f"run --accept-flake-config {PINNED_NIXPKGS}#prek -- {RUN_ARGS}"],
         )
         expect(
             "committed config, shell lacks runner",
             h.run("cfg", shells="default", committed_config=True),
             0,
-            ["develop default", f"run --accept-flake-config nixpkgs#prek -- {RUN_ARGS}"],
+            ["develop default", f"run --accept-flake-config {PINNED_NIXPKGS}#prek -- {RUN_ARGS}"],
         )
 
         # 5. Nothing found: a clear failure, never a silent pass.

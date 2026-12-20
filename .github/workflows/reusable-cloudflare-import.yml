@@ -94,7 +94,7 @@ jobs:
           path: .ci/nixos-modules
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -153,7 +153,7 @@ jobs:
           path: .ci/nixos-modules
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -317,7 +317,7 @@ jobs:
           path: .ci/nixos-modules
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@1e6bd51a0112d2429ddefead6c86dcf4175601ac # D1
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
