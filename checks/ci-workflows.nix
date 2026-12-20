@@ -812,6 +812,20 @@
             touch "$out"
           '';
 
+      # Every action, flake ref and fetched script under .github/ is named by an
+      # immutable ref (scripts/ci/check_immutable_refs.py), with one negative
+      # control per rule against a mutated copy of the tree.
+      checks.workflows-immutable-refs =
+        pkgs.runCommand "workflows-immutable-refs"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+          ''
+            cd ${../.}
+            python3 scripts/tests/test_immutable_refs.py
+            touch "$out"
+          '';
+
       # reusable-lint.yml hook-entry-point discovery: the `Check formatting`
       # step is extracted verbatim and run against scratch checkouts with a
       # stubbed `nix` (see the test's header for why that stub is justified).
