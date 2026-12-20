@@ -24,9 +24,11 @@ top@{ ... }:
   #      pool, on `remote` -> `libvirt`, local `libvirt`, `aws`,
   #      `qemu-windows-arm`, and on a Windows pool of an `incus` provider.
   #  (5) Runner groups: a scale set, a capability pool or a burst pool that
-  #      shares a runner group (case-insensitively; "" for a burst pool) with
-  #      a pool exporting a runner environment fails an assertion naming it;
-  #      the same entries in another group fail none.
+  #      shares a runner group with a pool exporting a runner environment
+  #      fails an assertion naming it; the same entries in another group fail
+  #      none. Names compare trimmed and case-insensitively, and "" and
+  #      "Default" (any case) are one default group, so " lane " meets "lane"
+  #      and "Default" meets "".
   #  (6) The reconcile's `pool_apply` passes the extra specs to `garm-cli pool
   #      add` and `pool update` as ONE argv word, byte-equal to the rendered
   #      JSON, even when a value carries spaces and glob characters. Control:
@@ -200,6 +202,10 @@ top@{ ... }:
           scale-set-case = scaleSet "LANE";
           capability-pool = capabilityPool "lane";
           burst-pool-default-group = burstPool // markedWith { runnerGroup = ""; };
+          default-vs-empty = scaleSet "Default" // markedWith { runnerGroup = ""; };
+          default-case-padded = scaleSet " DEFAULT " // markedWith { runnerGroup = ""; };
+          empty-vs-default = scaleSet "" // markedWith { runnerGroup = "default"; };
+          padded = scaleSet " lane ";
         };
         accept = {
           scale-set-other-group = scaleSet "shared";
@@ -276,7 +282,7 @@ top@{ ... }:
                 [ "$(r --arg c "$c" '.groups.accept[$c] | length')" = 0 ] \
                   || fail "group $c refused: $(r --arg c "$c" '.groups.accept[$c]')"
               done
-              want_name='{"scale-set":"scaleSets.lane-ss","scale-set-case":"scaleSets.lane-ss","capability-pool":"capabilityPools.lane-cap","burst-pool-default-group":"burstPools.burst"}'
+              want_name='{"scale-set":"scaleSets.lane-ss","scale-set-case":"scaleSets.lane-ss","capability-pool":"capabilityPools.lane-cap","burst-pool-default-group":"burstPools.burst","default-vs-empty":"scaleSets.lane-ss","default-case-padded":"scaleSets.lane-ss","empty-vs-default":"scaleSets.lane-ss","padded":"scaleSets.lane-ss"}'
               for c in $(r -r '.groups.refuse | keys[]'); do
                 name=$(echo "$want_name" | jq -r --arg c "$c" '.[$c]')
                 [ "$(r --arg c "$c" '.groups.refuse[$c] | length')" = 1 ] \
@@ -284,7 +290,7 @@ top@{ ... }:
                 r -e --arg c "$c" --arg n "services.garm.$name: " '.groups.refuse[$c][0] | startswith($n) and test("marked")' >/dev/null \
                   || fail "group $c: assertion does not name $name and the pool: $(r --arg c "$c" '.groups.refuse[$c]')"
               done
-              [ "$(r '.groups.refuse | length')" = 4 ] || fail "group controls missing: $(r '.groups.refuse | keys')"
+              [ "$(r '.groups.refuse | length')" = 8 ] || fail "group controls missing: $(r '.groups.refuse | keys')"
 
               # (6) pool_apply hands the extra specs over as one argv word.
               awk '

@@ -4859,7 +4859,9 @@
                       is `incus`, or `remote` with `remote.targetBackend =
                       "incus"`, and only when no scale set, capability pool or
                       burst pool shares the pool's runner group (they cannot
-                      carry it).
+                      carry it). Group names compare trimmed and
+                      case-insensitively, and "" and "Default" are the same
+                      default group.
 
                       Names must match `[A-Z_][A-Z0-9_]*`; values must be
                       non-empty and free of control characters. Both are
@@ -5328,13 +5330,20 @@
             # A runner group whose pools export a runner environment admits no
             # scale set, capability pool or burst pool: none of them can carry
             # it, so a job routed to the group could run without it. Group
-            # names compare case-insensitively, and "" is the default group
+            # names compare as GitHub resolves them: trimmed and
+            # case-insensitively, with "" and "Default" both the default group
             # (the only one a burst pool can join).
             ++ (
               let
                 envPools = lib.filterAttrs (_: pl: pl.runnerEnvironment != { }) cfg.pools;
-                groupKey = g: lib.toLower g;
-                showGroup = g: if g == "" then "(the default group)" else "\"${g}\"";
+                groupKey =
+                  g:
+                  let
+                    m = builtins.match "[[:space:]]*(.*[^[:space:]])[[:space:]]*" g;
+                    t = if m == null then "" else lib.toLower (builtins.head m);
+                  in
+                  if t == "default" then "" else t;
+                showGroup = g: if groupKey g == "" then "(the default group)" else "\"${g}\"";
                 envPoolsIn =
                   g: lib.attrNames (lib.filterAttrs (_: pl: groupKey pl.runnerGroup == groupKey g) envPools);
                 check = kind: n: g: {
