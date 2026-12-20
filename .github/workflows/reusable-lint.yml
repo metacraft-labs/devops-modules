@@ -145,7 +145,46 @@ on:
         required: false
 
 jobs:
+  # THE DEPLOY-PIPELINE LANE RESERVATION.
+  #
+  # infra reserves its `deploy-pipeline` runners (the lane's label and runner
+  # group, infra lib/infra-constants.nix `deployPipeline`) for its deployment
+  # pipeline: a push to refs/heads/live in metacraft-labs/infra, run by one of
+  # the workflows that runner group admits (the list in LANE_ADMITTED below).
+  # Every job here that takes its runner from an input keeps to that
+  # reservation in three ways:
+  #
+  #   * Its `if:` skips the job when the runner it requests names the lane and
+  #     the run is not the reserved one. GitHub evaluates `if:` before it
+  #     assigns a runner. The request is decoded and re-serialised
+  #     (`toJSON(fromJSON(...))`), so an escaped label or a runner-group
+  #     request is seen too, and `contains` compares case-insensitively, as
+  #     runner labels do.
+  #   * Its FIRST step fails the job, before any caller code, on the same
+  #     condition, and also whenever the runner the job landed on is a lane
+  #     runner: infra's runner modules set MCL_DEPLOY_LANE_RUNNER in the
+  #     environment of every lane runner, and nothing in this file sets it. A
+  #     label check sees only requests that name the lane. A request whose
+  #     labels are a subset of a lane runner's matches that runner without
+  #     naming the lane, and only the runner can tell where the job landed.
+  #     infra closes that case on its side as well: every request in a
+  #     workflow the group admits either names the lane or carries a label no
+  #     lane runner advertises (infra checks/t_deploy_pipeline_lane.sh, "every
+  #     request a lane runner can serve names the lane").
+  #   * Every later step that runs whatever happened before it (`always()`,
+  #     `!cancelled()`) also requires that first step to have succeeded.
+  #
+  # scripts/tests/test_deploy_lane_guard.py checks all three against each
+  # job's previous `if:`, with and without the runner marker, including a lane
+  # request carried by a build-matrix entry (matrix-pre.json, merged into
+  # `matrix.ghRunner`).
   lint:
+    if: >-
+      ${{ !contains(toJSON(fromJSON(inputs.runner)), 'deploy-pipeline')
+      || (github.event_name == 'push' && github.ref == 'refs/heads/live'
+        && github.repository == 'metacraft-labs/infra'
+        && contains(fromJSON('["metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live", "metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live", "metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live"]'),
+          github.workflow_ref)) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     env:
       # Booleans only (secrets cannot appear in `if:`): whether a static
@@ -153,6 +192,30 @@ jobs:
       LINT_HAS_STATIC_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN != '' || secrets.GH_READ_METACRAFT_PRIVATE_REPOS != '' }}
       LINT_HAS_TOKEN_APP: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && (secrets.CI_TOKEN_PROVIDER_APP_ID != '' || vars.CI_TOKEN_PROVIDER_APP_ID != '') }}
     steps:
+      # The deploy-pipeline lane guard, at run time. See above `jobs:`.
+      - name: Keep to the deploy-pipeline lane reservation
+        id: deploy-lane-guard
+        shell: bash
+        env:
+          LANE_REQUESTED: ${{ contains(toJSON(fromJSON(inputs.runner)), 'deploy-pipeline') }}
+          LANE_ADMITTED: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/live'
+            && github.repository == 'metacraft-labs/infra'
+            && contains(fromJSON('["metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live", "metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live", "metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live"]'),
+              github.workflow_ref) }}
+        run: |
+          # MCL_DEPLOY_LANE_RUNNER comes from the runner's own environment.
+          if [ "$LANE_ADMITTED" != true ]; then
+            if [ -n "${MCL_DEPLOY_LANE_RUNNER:-}" ]; then
+              echo "::error title=deploy-pipeline lane::this runner is one of infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
+              exit 1
+            fi
+            if [ "$LANE_REQUESTED" != false ]; then
+              echo "::error title=deploy-pipeline lane::this job requested infra's deploy-pipeline runners, which are reserved for infra's live deployment pipeline"
+              exit 1
+            fi
+          fi
+
       - name: Check the devops-modules ref
         shell: bash
         env:

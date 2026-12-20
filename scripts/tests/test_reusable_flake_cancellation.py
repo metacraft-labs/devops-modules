@@ -39,6 +39,32 @@ def expression(value):
     return re.sub(r"\s+", "", value)
 
 
+# The deploy-pipeline lane guard each job's `if:` ends with. Its behaviour is
+# tested by test_deploy_lane_guard.py; these tests check what precedes it.
+_LANE_ADMITTED = ("(github.event_name=='push'&&github.ref=='refs/heads/live'"
+                  "&&github.repository=='metacraft-labs/infra'"
+                  "&&contains(fromJSON('["
+                  "\"metacraft-labs/infra/.github/workflows/ci-cd.yml@refs/heads/live\","
+                  "\"metacraft-labs/infra/.github/workflows/darwin-deployment.yml@refs/heads/live\","
+                  "\"metacraft-labs/infra/.github/workflows/topology.yml@refs/heads/live\""
+                  "]'),github.workflow_ref))")
+_LANE_FREE = {
+    "build": ("(!contains(toJSON(fromJSON(inputs.runners)),'deploy-pipeline')"
+              "&&!contains(inputs.foundry-darwin-bootstrap-runner!=''&&"
+              "toJSON(fromJSON(inputs.foundry-darwin-bootstrap-runner))||'','deploy-pipeline'))"),
+    "results": "!contains(toJSON(fromJSON(inputs.results-runner)),'deploy-pipeline')",
+    "plan-build-matrix": "!contains(toJSON(fromJSON(inputs.non-nix-runner)),'deploy-pipeline')",
+}
+
+
+def job_if(name):
+    """The job's `if:` without its trailing deploy-pipeline lane guard."""
+    value = expression(JOBS[name]["if"])
+    guard = f"&&({_LANE_FREE[name]}||{_LANE_ADMITTED})"
+    assert value.endswith(guard), f"{name}: the lane guard is not the last conjunct of {value}"
+    return value[:-len(guard)]
+
+
 def evaluate(value, context):
     """Evaluate only the Boolean subset used by the guards under test.
 
@@ -77,18 +103,18 @@ class CancellationContract(unittest.TestCase):
                                           cap=cap, systems=systems):
                             opted_in = cap not in ("", "{}") or bool(systems)
                             expected = not cancelled and (name != "plan-build-matrix" or opted_in)
-                            self.assertEqual(evaluate(JOBS[name]["if"], context), expected)
+                            self.assertEqual(evaluate(job_if(name), context), expected)
 
     def test_build_and_results_stop_on_cancellation_but_accept_upstream_failure(self):
         for name in ("build", "results"):
             with self.subTest(job=name):
                 # Requiring just !cancelled() also rejects success(), failure(),
                 # and needs.result filters that suppress ordinary failure reports.
-                self.assertEqual(expression(JOBS[name]["if"]), "!cancelled()")
+                self.assertEqual(job_if(name), "!cancelled()")
 
     def test_opt_in_planner_stops_on_cancellation(self):
         self.assertEqual(
-            expression(JOBS["plan-build-matrix"]["if"]),
+            job_if("plan-build-matrix"),
             "!cancelled()&&((inputs.build-max-jobs!=''&&inputs.build-max-jobs!='{}')"
             "||inputs.build-systems!='')",
         )
