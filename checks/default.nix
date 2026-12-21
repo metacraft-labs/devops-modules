@@ -37,6 +37,7 @@
     ./ci-runs-on-capability.nix
     ./ci-self-hosted-timeouts.nix
     ./ci-nixos-runner-hazards.nix
+    ./ci-attic-push-token-scope.nix
     ./garm-reconcile.nix
     ./garm-job-cache-self-heal.nix
     ./garm-busy-runner-not-reaped.nix
