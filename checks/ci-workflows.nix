@@ -418,6 +418,7 @@
             protected_push = (
                 "github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\","
                 + "\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref)"
+                + " && github.ref_protected"
             )
             check_push_steps = named_steps("Push check outputs to the Attic cache")
             assert len(check_push_steps) == 1

@@ -864,6 +864,7 @@ jobs:
       ${{ !cancelled() &&
           !(github.event_name == 'push' &&
             contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+            github.ref_protected &&
             (inputs.push-check-caches == 'true' || inputs.push-deployment-caches)) }}
     strategy:
       fail-fast: false
@@ -1236,6 +1237,7 @@ jobs:
       ${{ !cancelled() &&
           github.event_name == 'push' &&
           contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+          github.ref_protected &&
           (inputs.push-check-caches == 'true' || inputs.push-deployment-caches) }}
     # The Attic push token lives only in the calling repository's
     # `attic-push` environment, whose deployment branches are the protected
@@ -1546,7 +1548,7 @@ jobs:
         if: >-
           ${{
             !cancelled() && !matrix.noop && !matrix.deploymentTarget &&
-            github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+            github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && github.ref_protected &&
             (inputs.push-check-caches == 'true' ||
               (inputs.push-check-caches != 'false' && inputs.push-deployment-caches))
           }}
@@ -1624,7 +1626,7 @@ jobs:
       # closure has thousands of paths and the probe's nix-copy fallback
       # has timed out 6h+ jobs in the past (infra#965 first attempt).
       - name: Push deployment closure caches ${{ matrix.name }}
-        if: ${{ github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
+        if: ${{ github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && github.ref_protected && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
         shell: bash
         env:
           DEPLOY_TARGET: ${{ matrix.name }}

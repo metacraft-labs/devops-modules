@@ -17,10 +17,14 @@ job counts as limited to a protected push when either:
   (a) its workflow has no trigger but `push`, filtered to `branches` that are
       all in PROTECTED_BRANCHES (exact names, no globs, no tags), or
   (b) the job's own `if:` is a conjunction (`&&` at the top level, no `||`)
-      with the conjunct `github.event_name == 'push'` and a conjunct that pins
-      `github.ref` to protected branches: `github.ref == 'refs/heads/<b>'`, a
+      with the conjunct `github.event_name == 'push'`, a conjunct that pins
+      `github.ref` to protected branches (`github.ref == 'refs/heads/<b>'`, a
       parenthesised `||` of such comparisons, or
-      `contains(fromJSON('[...]'), github.ref)` over such refs.
+      `contains(fromJSON('[...]'), github.ref)` over such refs), and the
+      conjunct `github.ref_protected`. The branch list says which branches
+      are meant; `github.ref_protected` says the one pushed to is actually
+      protected right now, so a list that outlives a branch's protection
+      does not let its pushes through.
 
 Everything else is refused: pull_request, merge_group, workflow_dispatch,
 schedule, tag pushes, unfiltered pushes, a reusable workflow's job without
@@ -56,6 +60,7 @@ PUSH_ENVIRONMENT = "attic-push"
 TOKEN_RE = re.compile(
     r"secrets\s*\.\s*ATTIC_TOKEN\b|secrets\s*\[\s*'ATTIC_TOKEN'\s*\]|toJSON\s*\(\s*secrets\s*\)"
 )
+REF_PROTECTED_RE = re.compile(r"^(github\.ref_protected|github\.ref_protected\s*==\s*true)$")
 EVENT_PUSH_RE = re.compile(r"^(github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$")
 REF_EQ_RE = re.compile(r"^(?:github\.ref\s*==\s*'([^']*)'|'([^']*)'\s*==\s*github\.ref)$")
 CONTAINS_RE = re.compile(r"^contains\(\s*fromJSON\(\s*'(\[.*\])'\s*\)\s*,\s*github\.ref\s*\)$")
@@ -142,7 +147,8 @@ def pins_protected_ref(term):
 
 
 def guard_ok(condition):
-    """True when `condition` is guard (b): push AND a protected github.ref."""
+    """True when `condition` is guard (b): push AND a listed protected
+    github.ref AND github.ref_protected."""
     if not isinstance(condition, str):
         return False
     expr = " ".join(condition.split())
@@ -154,8 +160,10 @@ def guard_ok(condition):
     if len(split_top(expr, "||")) != 1:
         return False
     conjuncts = split_top(expr, "&&")
-    return any(EVENT_PUSH_RE.match(c) for c in conjuncts) and any(
-        not c.startswith("!") and pins_protected_ref(c) for c in conjuncts
+    return (
+        any(EVENT_PUSH_RE.match(c) for c in conjuncts)
+        and any(not c.startswith("!") and pins_protected_ref(c) for c in conjuncts)
+        and any(REF_PROTECTED_RE.match(strip_parens(c)) for c in conjuncts)
     )
 
 

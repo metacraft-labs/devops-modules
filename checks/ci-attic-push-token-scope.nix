@@ -4,11 +4,11 @@ _: {
   # not limited to a push to a protected branch in the `attic-push`
   # environment, and this repository's own workflows pass it.
   #
-  # REDs: each refused shape in the fixtures is named, and four mutations of
+  # REDs: each refused shape in the fixtures is named, and five mutations of
   # the real reusable-flake-checks-ci-matrix.yml are each refused: its
   # `build-push` job without the environment, with an expression-valued
-  # environment, or without its protected-push `if:`, and a push step moved
-  # into `build`. GREENs: a push-only workflow, job-level guards in each
+  # environment, without `github.ref_protected` in its `if:` or without its
+  # protected-push `if:` at all, and a push step moved into `build`. GREENs: a push-only workflow, job-level guards in each
   # accepted form, a reusable workflow that gates its own job, a caller that
   # maps the token only on a protected push, and the repository's workflows.
   perSystem =
@@ -44,10 +44,12 @@ _: {
             red red-pull-request-job.yml 1 "job \`build\` can see secrets.ATTIC_TOKEN"
             red red-triggers.yml 1 "job \`unfiltered-push-and-dispatch\`"
             red red-tag-push.yml 1 "job \`release\`"
-            red red-guards.yml 6 "job \`disjunction\`" "job \`unprotected-ref\`" "job \`ref-only\`" \
-              "job \`glob-list\`" "job \`step-guard-only\`" "job \`all-secrets\`"
+            red red-guards.yml 8 "job \`disjunction\`" "job \`unprotected-ref\`" "job \`ref-only\`" \
+              "job \`glob-list\`" "job \`step-guard-only\`" "job \`all-secrets\`" \
+              "job \`no-ref-protected\`" "job \`negated-ref-protected\`"
             red red-inherit-caller.yml 1 "job \`call\` passes secrets.ATTIC_TOKEN"
-            red red-guarded-caller.yml 1 "job \`call\` passes secrets.ATTIC_TOKEN"
+            red red-guarded-caller.yml 2 "job \`call\` passes secrets.ATTIC_TOKEN" \
+              "job \`call-unprotected\` passes secrets.ATTIC_TOKEN"
             red red-environment.yml 5 "APT3 $fx/red-environment.yml: job \`no-environment\`" \
               "job \`other-environment\` can see secrets.ATTIC_TOKEN without" \
               "job \`unguarded-conditional\` can see secrets.ATTIC_TOKEN and its environment is an expression" \
@@ -75,6 +77,10 @@ _: {
                 del push["environment"]
             elif which == "expression-environment":
                 push["environment"] = "$" + "{{ github.event_name == 'push' && 'attic-push' || ''' }}"
+            elif which == "no-ref-protected":
+                guard = push["if"].replace("github.ref_protected &&", "")
+                assert guard != push["if"], "build-push no longer requires github.ref_protected"
+                push["if"] = guard
             elif which == "no-push-guard":
                 push["if"] = "$" + "{{ !cancelled() }}"
             elif which == "push-step-in-build":
@@ -98,6 +104,7 @@ _: {
             }
             refused no-environment "APT3 no-environment/$matrix: job \`build-push\` can see secrets.ATTIC_TOKEN without"
             refused expression-environment "job \`build-push\` can see secrets.ATTIC_TOKEN and its environment is an expression"
+            refused no-ref-protected "APT1 no-ref-protected/$matrix: job \`build-push\` can see secrets.ATTIC_TOKEN but is not limited"
             refused no-push-guard "APT1 no-push-guard/$matrix: job \`build-push\` can see secrets.ATTIC_TOKEN but is not limited"
             refused push-step-in-build "APT1 push-step-in-build/$matrix: job \`build\` can see secrets.ATTIC_TOKEN but is not limited"
 
