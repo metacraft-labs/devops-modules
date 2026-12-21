@@ -339,6 +339,7 @@
           }
           ''
             python3 - <<'PY'
+            import re
             from pathlib import Path
 
             workflow = Path("${flakeChecksWorkflow}").read_text()
@@ -424,10 +425,11 @@
             assert len(check_push_steps) == 1
             for step in (push_steps[0], check_push_steps[0]):
                 assert protected_push in step, "a cache push must be kept to a protected-branch push"
+            # GitHub matches secret and context names case-insensitively.
             token_steps = [
                 block
                 for block in named_steps_all()
-                if "secrets.ATTIC_TOKEN" in block
+                if re.search(r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", block, re.IGNORECASE)
             ]
             assert len(token_steps) == 2, (
                 f"only the two push steps may read the push token, found {len(token_steps)}"
@@ -450,6 +452,7 @@
           ''
             python3 - <<'PY'
             import json
+            import re
             from pathlib import Path
 
             import yaml
@@ -458,7 +461,10 @@
             build, push = jobs["build"], jobs["build-push"]
 
             def names_push_token(node):
-                return "secrets.ATTIC_TOKEN" in json.dumps(node)
+                # Case-insensitively, as GitHub resolves the name.
+                return re.search(
+                    r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", json.dumps(node), re.IGNORECASE
+                ) is not None
 
             assert "environment" not in build, "build must run without an environment"
             assert not names_push_token(build), "build must never name the push token"

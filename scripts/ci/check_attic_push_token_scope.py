@@ -39,9 +39,18 @@ with guard (b), naming it nowhere else. The callee job must then run in the
 environment; a NOTE says so.
 
 A job references the token when any value in it names `secrets.ATTIC_TOKEN`
-or `toJSON(secrets)`, when the workflow-level `env` does, or when it calls a
-reusable workflow with `secrets: inherit` and that workflow (local, followed
-here; remote, assumed) references it.
+or `secrets['ATTIC_TOKEN']` in any letter case (GitHub matches context and
+secret names case-insensitively), when the workflow-level `env` does, or when
+it calls a reusable workflow with `secrets: inherit` and that workflow
+(local, followed here; remote, assumed) references it.
+
+A secret whose name is computed (`secrets[format(...)]`, `secrets[matrix.x]`)
+and any use of the whole `secrets` object (`toJSON(secrets)`,
+`fromJSON(toJSON(secrets))`, `secrets` passed bare) is refused in every job
+and in the workflow-level `env`, whatever the trigger: no reader can tell
+which secrets such an expression reaches. Only `${{ }}` expressions and
+`if:` values are searched, so the word in a shell script or a comment is not
+a use.
 
 Usage: check_attic_push_token_scope.py [PATH ...]   (files or directories;
 default .github/workflows). Exit 1 on any finding.
@@ -58,13 +67,18 @@ PROTECTED_BRANCHES = frozenset({"dev", "agents", "main", "live"})
 PUSH_ENVIRONMENT = "attic-push"
 
 TOKEN_RE = re.compile(
-    r"secrets\s*\.\s*ATTIC_TOKEN\b|secrets\s*\[\s*'ATTIC_TOKEN'\s*\]|toJSON\s*\(\s*secrets\s*\)"
+    r"(?<![\w.-])secrets\s*\.\s*ATTIC_TOKEN\b|(?<![\w.-])secrets\s*\[\s*'ATTIC_TOKEN'\s*\]",
+    re.IGNORECASE,
 )
+EXPRESSION_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+# A use of the `secrets` context; group 1 is what follows it.
+SECRETS_USE_RE = re.compile(r"(?<![\w.-])secrets\b(\s*(?:\.\s*[A-Za-z_][\w-]*|\[\s*'[^']*'\s*\]))?", re.IGNORECASE)
 REF_PROTECTED_RE = re.compile(r"^(github\.ref_protected|github\.ref_protected\s*==\s*true)$")
 EVENT_PUSH_RE = re.compile(r"^(github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$")
 REF_EQ_RE = re.compile(r"^(?:github\.ref\s*==\s*'([^']*)'|'([^']*)'\s*==\s*github\.ref)$")
 CONTAINS_RE = re.compile(r"^contains\(\s*fromJSON\(\s*'(\[.*\])'\s*\)\s*,\s*github\.ref\s*\)$")
-GUARDED_MAPPING_RE = re.compile(r"^(.*)&&\s*secrets\.ATTIC_TOKEN\s*\|\|\s*''$")
+GUARDED_MAPPING_RE = re.compile(r"^(.*)&&\s*secrets\s*\.\s*ATTIC_TOKEN\s*\|\|\s*''$", re.IGNORECASE)
 
 
 def strings(node):
@@ -81,6 +95,35 @@ def strings(node):
 
 def names_token(node):
     return any(TOKEN_RE.search(text) for text in strings(node))
+
+
+def expressions(node, key=None):
+    """The expression texts in `node`: every `${{ }}` body, and an `if:`
+    value written without one."""
+    if isinstance(node, str):
+        bodies = EXPRESSION_RE.findall(node)
+        if key == "if" and "${{" not in node:
+            bodies.append(node)
+        yield from bodies
+    elif isinstance(node, dict):
+        for k, value in node.items():
+            yield from expressions(value, k)
+    elif isinstance(node, list):
+        for item in node:
+            yield from expressions(item, key if key == "if" else None)
+
+
+def opaque_secrets(node):
+    """Expressions that read a computed secret name or the whole object."""
+    found = []
+    for expr in expressions(node):
+        # Blank out string literals, so a quoted word is never a use.
+        masked = STRING_LITERAL_RE.sub("'x'", expr)
+        for m in SECRETS_USE_RE.finditer(masked):
+            if not m.group(1):
+                found.append(" ".join(expr.split()))
+                break
+    return found
 
 
 def triggers(doc):
@@ -257,9 +300,21 @@ def job_references(job, workflow_env_names, path):
 def check_file(path, findings, notes):
     doc = load(path)
     on = triggers(doc)
+    for expr in opaque_secrets(doc.get("env")):
+        findings.append(
+            f"APT4 {path}: the workflow `env` reads secrets by a computed name or as a whole object "
+            f"(`{expr}`); name each secret literally"
+        )
     workflow_env_names = names_token(doc.get("env"))
     for name, job in (doc.get("jobs") or {}).items():
         job = job or {}
+        opaque = opaque_secrets(job)
+        if opaque:
+            findings.append(
+                f"APT4 {path}: job `{name}` reads secrets by a computed name or as a whole object "
+                f"(`{opaque[0]}`); name each secret literally"
+            )
+            continue
         if not job_references(job, workflow_env_names, path):
             continue
         if job.get("uses"):

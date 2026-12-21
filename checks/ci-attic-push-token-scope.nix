@@ -4,11 +4,14 @@ _: {
   # not limited to a push to a protected branch in the `attic-push`
   # environment, and this repository's own workflows pass it.
   #
-  # REDs: each refused shape in the fixtures is named, and five mutations of
+  # REDs: each refused shape in the fixtures is named, and seven mutations of
   # the real reusable-flake-checks-ci-matrix.yml are each refused: its
   # `build-push` job without the environment, with an expression-valued
   # environment, without `github.ref_protected` in its `if:` or without its
-  # protected-push `if:` at all, and a push step moved into `build`. GREENs: a push-only workflow, job-level guards in each
+  # protected-push `if:` at all, a push step moved into `build`, the token
+  # named in lower case in `build`, and a computed secret name in
+  # `build-push`. The fixtures cover every letter-case and computed or
+  # whole-object form of reaching a secret. GREENs: a push-only workflow, job-level guards in each
   # accepted form, a reusable workflow that gates its own job, a caller that
   # maps the token only on a protected push, and the repository's workflows.
   perSystem =
@@ -55,8 +58,20 @@ _: {
               "job \`unguarded-conditional\` can see secrets.ATTIC_TOKEN and its environment is an expression" \
               "job \`expression-guarded\` can see secrets.ATTIC_TOKEN and its environment is an expression" \
               "job \`expression-name\` can see secrets.ATTIC_TOKEN and its environment is an expression"
+            red red-secret-forms.yml 9 \
+              "APT1 $fx/red-secret-forms.yml: job \`lower-case-name\`" \
+              "APT1 $fx/red-secret-forms.yml: job \`mixed-case-context\`" \
+              "APT1 $fx/red-secret-forms.yml: job \`mixed-case-index\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`computed-format\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`computed-matrix\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`to-json\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`from-json-to-json\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`bare-object\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`in-if\`"
+            red red-secret-forms-env.yml 1 "APT4 $fx/red-secret-forms-env.yml: the workflow \`env\`"
 
-            for green in green-push-only.yml green-job-if-gated.yml green-reusable-gated.yml green-guarded-caller.yml; do
+            for green in green-push-only.yml green-job-if-gated.yml green-reusable-gated.yml green-guarded-caller.yml \
+              green-secret-words.yml; do
               scan "$fx/$green" || fail "$green was wrongly refused"
             done
 
@@ -83,6 +98,12 @@ _: {
                 push["if"] = guard
             elif which == "no-push-guard":
                 push["if"] = "$" + "{{ !cancelled() }}"
+            elif which == "lower-case-token-in-build":
+                step = next(s for s in jobs["build"]["steps"] if str(s.get("name", "")).startswith("Build "))
+                step.setdefault("env", {})["PLANTED"] = "$" + "{{ secrets.attic_token }}"
+            elif which == "computed-secret-in-build-push":
+                step = next(s for s in push["steps"] if str(s.get("name", "")).startswith("Build "))
+                step.setdefault("env", {})["PLANTED"] = "$" + "{{ secrets[matrix.name] }}"
             elif which == "push-step-in-build":
                 step = next(s for s in push["steps"] if str(s.get("name", "")).startswith("Push deployment closure caches"))
                 jobs["build"]["steps"].append(step)
@@ -106,6 +127,8 @@ _: {
             refused expression-environment "job \`build-push\` can see secrets.ATTIC_TOKEN and its environment is an expression"
             refused no-ref-protected "APT1 no-ref-protected/$matrix: job \`build-push\` can see secrets.ATTIC_TOKEN but is not limited"
             refused no-push-guard "APT1 no-push-guard/$matrix: job \`build-push\` can see secrets.ATTIC_TOKEN but is not limited"
+            refused lower-case-token-in-build "APT1 lower-case-token-in-build/$matrix: job \`build\` can see secrets.ATTIC_TOKEN but is not limited"
+            refused computed-secret-in-build-push "APT4 computed-secret-in-build-push/$matrix: job \`build-push\` reads secrets by a computed name"
             refused push-step-in-build "APT1 push-step-in-build/$matrix: job \`build\` can see secrets.ATTIC_TOKEN but is not limited"
 
             scan ${workflowsDir} > repo.out \
