@@ -27,13 +27,20 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
      installer, run it with continue-on-error, revert a failed attempt with
      install-nix-resilience.sh recover and install once more, with the same
      installer-action version; the script and its suite are byte-identical.
+     A side may name the installer action by tag (`@v22`) or by commit with
+     the tag as a trailing comment (`@<40 hex> # v22`). The two are compared
+     by tag, and a commit must be the one INSTALLER_TAG_COMMITS records for
+     its comment's tag, so a wrong commit under the right comment fails, and
+     a commit with no tag comment is refused.
   4. The pinned Nix (metacraft-github-actions pins/nix.json): both download
      and verify the pinned tarball with pinned-nix.sh fetch before the
      install, hand it to the install and its retry as `nix-package-url`,
      check the installed version with pinned-nix.sh check after them, and
      report a preinstalled Nix with pinned-nix.sh report; all of them read
      one pin, from the source each side must use (PIN_SOURCES). The installer
-     steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES.
+     steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES;
+     an input listed there must still be the same on a side's install and
+     its retry.
      pinned-nix.sh and its suite are byte-identical.
 
 Usage:
@@ -86,6 +93,11 @@ INTENTIONAL_WITH_DIFFERENCES = {
     "extra-conf": (
         "devops-modules adds allow-symlinked-store when the runner's /nix is a "
         "symlink; metacraft-github-actions has no such case"
+    ),
+    "source-tag": (
+        "devops-modules pins the nix-installer release the action downloads "
+        "(otherwise its newest stable release); metacraft-github-actions "
+        "still takes stable. Remove this entry once it pins the same tag"
     ),
 }
 
@@ -196,7 +208,42 @@ def preflight(action: str, label: str, problems: list[str]) -> str | None:
     return default
 
 
-INSTALLER_USES = re.compile(r"^      uses: (DeterminateSystems/nix-installer-action@\S+)\s*$", re.M)
+INSTALLER_USES = re.compile(
+    r"^      uses: (DeterminateSystems/nix-installer-action@\S+)(?:[ \t]+#[ \t]*(\S+))?[ \t]*$", re.M
+)
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+# The commit each installer-action tag resolved to when a side pinned it, read
+# from GitHub's `git/ref/tags/<tag>` (a lightweight tag: the object it names is
+# the commit) and confirmed by a run log's "Download action repository
+# 'DeterminateSystems/nix-installer-action@v22' (SHA:ef8a1480...)". Recorded
+# here rather than resolved at check time because the offline half of this
+# check (checks.setup-nix-alignment) has no network. Moving a pin to a new tag
+# adds its commit here in the same reviewed change.
+INSTALLER_TAG_COMMITS = {
+    "v22": "ef8a148080ab6020fd15196c2084a2eea5ff2d25",  # resolved 2026-12-21
+}
+
+
+def installer_tag(ref: str, comment: str | None, label: str, problems: list[str]) -> str | None:
+    """The tag an installer ref stands for: the tag itself, or a commit's `# <tag>`."""
+    rev = ref.split("@", 1)[1]
+    if not SHA.match(rev):
+        return rev
+    if comment is None:
+        problems.append(f"{label}: the installer action is pinned to commit {rev} with no `# <tag>` comment,"
+                        " so it cannot be compared with the other side; add the tag it was resolved from")
+        return None
+    recorded = INSTALLER_TAG_COMMITS.get(comment)
+    if recorded is None:
+        problems.append(f"{label}: the installer action's comment names {comment!r}, which has no recorded"
+                        " commit in INSTALLER_TAG_COMMITS")
+        return None
+    if recorded != rev:
+        problems.append(f"{label}: the installer action is pinned to commit {rev}, but {comment} is recorded"
+                        f" as {recorded} (INSTALLER_TAG_COMMITS)")
+        return None
+    return comment
 
 
 def steps(action: str) -> list[str]:
@@ -211,9 +258,9 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
         problems.append(f"{label}: expected two nix-installer-action steps (an install and its one retry), found {len(installs)}")
         return None
     first, second = (all_steps[i] for i in installs)
-    refs = {INSTALLER_USES.search(s).group(1) for s in (first, second)}
-    if len(refs) != 1:
-        problems.append(f"{label}: the install and its retry use different installer actions: {sorted(refs)}")
+    uses = {INSTALLER_USES.search(s).groups() for s in (first, second)}
+    if len(uses) != 1:
+        problems.append(f"{label}: the install and its retry use different installer actions: {sorted(map(str, uses))}")
     if "continue-on-error: true" not in first:
         problems.append(f"{label}: the first install step lacks continue-on-error: true, so its retry never runs")
     id_match = re.search(r"^      id: (\S+)$", first, re.M)
@@ -233,7 +280,10 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
                 problems.append(f"{label}: the {name} step does not run only when the first install failed ({outcome})")
         if "continue-on-error" in second:
             problems.append(f"{label}: the retry must not continue-on-error: a second failure fails the job")
-    return min(refs)
+    tags = {installer_tag(ref, comment, label, problems) for ref, comment in uses}
+    if None in tags or len(tags) != 1:
+        return None
+    return "DeterminateSystems/nix-installer-action@" + tags.pop()
 
 
 def step_block(step: str, name: str) -> dict[str, str]:
@@ -340,6 +390,12 @@ def compare(devops_root: Path, mga_root: Path) -> list[str]:
 
     devops_with = pinned_nix(devops_action, "devops-modules", problems)
     mga_with = pinned_nix(mga_action, "metacraft-github-actions", problems)
+    for label, pair in (("devops-modules", devops_with), ("metacraft-github-actions", mga_with)):
+        if len(pair) == 2:
+            for key in sorted(INTENTIONAL_WITH_DIFFERENCES):
+                if pair[0].get(key) != pair[1].get(key):
+                    problems.append(f"{label}: the install and its retry set {key} differently:"
+                                    f" {pair[0].get(key)!r}, {pair[1].get(key)!r}")
     for name, left, right in zip(("install", "retry"), devops_with, mga_with):
         for key in sorted(set(left) | set(right)):
             if key in INTENTIONAL_WITH_DIFFERENCES:
