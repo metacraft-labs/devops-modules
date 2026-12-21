@@ -159,7 +159,7 @@ on:
         description: 'Read-only Attic token for cache substitution and status probes'
         required: false
       ATTIC_TOKEN:
-        description: 'Attic push token for optional deployment closure mirroring and pull-token fallback'
+        description: 'Attic push token. Read only by the two cache push steps, and only on a push to dev, agents, main or live; never used to read the cache. Callers should pass it only for such a push.'
         required: false
       NIX_GITHUB_TOKEN:
         description: GitHub token to add as access-token in nix.conf
@@ -277,13 +277,13 @@ jobs:
           #
           # Uploads stay off: `Start Attic watch-store` also requires
           # `attic-cache`, which no job here passes, and push-to-cache is false.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Authenticate nix to the private Attic cache
         shell: bash
         env:
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           [ -n "$ATTIC_SUBSTITUTER" ] && [ -n "$ATTIC_TOKEN" ] || exit 0
           h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
@@ -305,7 +305,7 @@ jobs:
           # Authenticate mcl-devops's cache-status (narinfo) probe to the private
           # Attic cache; scoped to the Attic host inside mcl-devops.
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} shard-matrix
 
       - name: Post CI matrix comment
@@ -351,13 +351,13 @@ jobs:
           #
           # Uploads stay off: `Start Attic watch-store` also requires
           # `attic-cache`, which no job here passes, and push-to-cache is false.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Authenticate nix to the private Attic cache
         shell: bash
         env:
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           [ -n "$ATTIC_SUBSTITUTER" ] && [ -n "$ATTIC_TOKEN" ] || exit 0
           h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
@@ -381,7 +381,7 @@ jobs:
           # Authenticate mcl-devops's cache-status (narinfo) probe to the private
           # Attic cache; scoped to the Attic host inside mcl-devops.
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} -- ci-matrix \
             --flake-attribute-path "${{ matrix.flakeAttrPath }}" \
@@ -442,13 +442,13 @@ jobs:
           #
           # Uploads stay off: `Start Attic watch-store` also requires
           # `attic-cache`, which no job here passes, and push-to-cache is false.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Authenticate nix to the private Attic cache
         shell: bash
         env:
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           [ -n "$ATTIC_SUBSTITUTER" ] && [ -n "$ATTIC_TOKEN" ] || exit 0
           h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
@@ -482,7 +482,7 @@ jobs:
           # Authenticate mcl-devops's cache-status (narinfo) probe (same reason as the
           # Merge matrices step below).
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
           # How many missing shards this job may evaluate itself. The upload
           # step is `continue-on-error` so one artifact-quota refusal does not
           # fail an eval that succeeded (f63bb2e); re-evaluating that ONE shard
@@ -569,7 +569,7 @@ jobs:
           IS_INITIAL: 'true'
           EXTRA_CACHE_URLS: ${{ vars.SUBSTITUTERS }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         # The full matrix is passed as a FILE (PRECALC_MATRIX=@path). Inline it
         # outgrew Linux's 128 KiB per-string argv/env limit and the runner
         # failed to start the step's shell ("Argument list too long").
@@ -928,13 +928,13 @@ jobs:
           #
           # Uploads stay off: `Start Attic watch-store` also requires
           # `attic-cache`, which no job here passes, and push-to-cache is false.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Authenticate nix to the private Attic cache
         shell: bash
         env:
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           [ -n "$ATTIC_SUBSTITUTER" ] && [ -n "$ATTIC_TOKEN" ] || exit 0
           h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
@@ -1162,6 +1162,7 @@ jobs:
         if: >-
           ${{
             !cancelled() && !matrix.noop && !matrix.deploymentTarget &&
+            github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
             (inputs.push-check-caches == 'true' ||
               (inputs.push-check-caches != 'false' && inputs.push-deployment-caches))
           }}
@@ -1172,7 +1173,8 @@ jobs:
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           # The push credential, as for the deployment push. Never the pull
-          # token: a pull-scoped token cannot upload.
+          # token: a pull-scoped token cannot upload. The step's `if:` keeps it
+          # to a push to a protected branch.
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
           set -uo pipefail
@@ -1230,14 +1232,15 @@ jobs:
           fi
 
       # Cache push runs only when the caller requests deployment cache
-      # publication.
+      # publication, and only on a push to a protected branch (as the check
+      # output push above): never on a pull request.
       # On PR check runs the build itself already validates that the closure
       # is buildable; redoing the push + per-path substitute probe on every
       # matrix job would multiply runtime by 10x — a single NixOS system
       # closure has thousands of paths and the probe's nix-copy fallback
       # has timed out 6h+ jobs in the past (infra#965 first attempt).
       - name: Push deployment closure caches ${{ matrix.name }}
-        if: ${{ inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
+        if: ${{ github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
         shell: bash
         env:
           DEPLOY_TARGET: ${{ matrix.name }}
@@ -1572,7 +1575,7 @@ jobs:
           #
           # Uploads stay off: `Start Attic watch-store` also requires
           # `attic-cache`, which no job here passes, and push-to-cache is false.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Print CI Matrix
         env:
@@ -1582,7 +1585,7 @@ jobs:
           EXPECT_DEPLOYMENT_PUBLISHED: ${{ inputs.push-deployment-caches && 'true' || 'false' }}
           EXTRA_CACHE_URLS: ${{ vars.SUBSTITUTERS }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         # Passed as a file, see "Generate CI matrix comment".
         run: |
           matrix_file="$RUNNER_TEMP/precalc-matrix.json"

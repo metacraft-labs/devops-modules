@@ -360,20 +360,35 @@
                     blocks.append("\n".join(lines[start:end]))
                 return blocks
 
+            def named_steps_all():
+                blocks = []
+                for start, line in enumerate(lines):
+                    if not line.lstrip().startswith("- name: "):
+                        continue
+                    step_indent = len(line) - len(line.lstrip())
+                    end = len(lines)
+                    for index in range(start + 1, len(lines)):
+                        if lines[index].strip() and (
+                            len(lines[index]) - len(lines[index].lstrip())
+                        ) <= step_indent:
+                            end = index
+                            break
+                    blocks.append("\n".join(lines[start:end]))
+                return blocks
+
             declaration = workflow.split("\njobs:\n", 1)[0]
             assert "      ATTIC_PULL_TOKEN:\n" in declaration
             assert "      ATTIC_TOKEN:\n" in declaration
 
-            pull_expression = (
-                "ATTIC_TOKEN: "
-                + "$"
-                + "{{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}"
+            pull_expression = "ATTIC_TOKEN: " + "$" + "{{ secrets.ATTIC_PULL_TOKEN }}"
+            assert "secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN" not in workflow, (
+                "a missing pull token must mean no cache, never the push token"
             )
 
             auth_steps = named_steps("Authenticate nix to the private Attic cache")
             assert len(auth_steps) == 4, f"expected four Nix pull-auth steps, got {len(auth_steps)}"
             for step in auth_steps:
-                assert pull_expression in step, "Nix cache auth must prefer the pull-only token"
+                assert pull_expression in step, "Nix cache auth must use the pull-only token"
 
             probe_step_names = [
                 "Generate Shard Matrix",
@@ -385,7 +400,7 @@
             for name in probe_step_names:
                 steps = named_steps(name)
                 assert len(steps) == 1, f"expected one {name!r} step, got {len(steps)}"
-                assert pull_expression in steps[0], f"{name} must prefer the pull-only token"
+                assert pull_expression in steps[0], f"{name} must use the pull-only token"
 
             merge_steps = named_steps("Merge matrices")
             assert len(merge_steps) == 1
@@ -397,6 +412,23 @@
             assert "secrets.ATTIC_TOKEN" in push_steps[0]
             assert "secrets.ATTIC_PULL_TOKEN" not in push_steps[0], (
                 "deployment cache publication must retain the push credential"
+            )
+
+            protected_push = (
+                "github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\","
+                + "\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref)"
+            )
+            check_push_steps = named_steps("Push check outputs to the Attic cache")
+            assert len(check_push_steps) == 1
+            for step in (push_steps[0], check_push_steps[0]):
+                assert protected_push in step, "a cache push must be kept to a protected-branch push"
+            token_steps = [
+                block
+                for block in named_steps_all()
+                if "secrets.ATTIC_TOKEN" in block
+            ]
+            assert len(token_steps) == 2, (
+                f"only the two push steps may read the push token, found {len(token_steps)}"
             )
             PY
 

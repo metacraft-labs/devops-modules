@@ -44,7 +44,7 @@ def main() -> int:
         print(f"missing attic-token next to a private substituter: {entry}")
     if bad:
         print(
-            "Pass `attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}` "
+            "Pass `attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}` "
             "to each of these steps."
         )
         return 1
