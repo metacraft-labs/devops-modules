@@ -406,7 +406,7 @@ jobs:
   test-act:
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
-    runs-on: [self-hosted, linux, x64]
+    runs-on: eph-linux-x64
     steps:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
