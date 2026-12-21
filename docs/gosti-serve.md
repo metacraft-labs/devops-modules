@@ -168,6 +168,56 @@ printf '%s' "$TOKEN" | age -R recipients.txt \
 Recipients are the host key plus the `devops` group (`mcl.secrets.extraKeys`),
 so the ciphertext must be minted once per host.
 
+## Named callers
+
+The single bearer token above gives every client the same routes. A gosti whose
+`serve` has `--caller` (gosti docs/contributors/serve.md, "Callers and scopes")
+accepts one token per client instead, each with a scope and a name that every
+access-log line carries:
+
+| Scope      | Routes                                                                  |
+| ---------- | ----------------------------------------------------------------------- |
+| `info`     | `GET /v1/info`                                                          |
+| `manifest` | + `GET /v1/manifest`                                                    |
+| `provider` | + `POST /v1/exec`, limited to the argv shapes garm-provider-gosti sends |
+| `operator` | + `POST /v1/exec` under the full policy, + `POST /v1/shutdown`          |
+
+```nix
+services.gosti-serve = {
+  callers.garm-central = {
+    scope = "provider";
+    tokenFile = config.age.secrets."gosti-serve/caller-garm-central".path;
+  };
+  # During a migration only: keep the old token working beside the callers.
+  authTokenFile = config.age.secrets."gosti-serve/token".path;
+  legacyToken = "on";
+};
+```
+
+Each caller's token reaches the unit as its own `LoadCredential`
+(`caller-<name>`); on darwin the daemon reads `tokenFile` directly.
+`legacyToken` is `auto` by default: gosti then accepts the legacy token only
+while no caller is configured, so setting `callers` without
+`legacyToken = "on"` cuts every client still using the old token (the module
+warns). `legacyTokenScope` narrows the legacy token during the migration.
+
+With none of these options set the unit is unchanged, and a gosti without
+`--caller` keeps working. Setting any of them needs a gosti that has the
+flags.
+
+Migration: (1) roll out a gosti with `--caller` to every host; (2) mint caller
+tokens and set `callers` with `legacyToken = "on"`; (3) move each client to its
+caller token and confirm the daemon logs no `caller=legacy` requests; (4) drop
+`authTokenFile` (or set `legacyToken = "off"`) and retire the old token.
+
+The provider's side is pinned by `remote_serve_scope_test.go` in
+`packages/garm-provider-gosti`: every argv it forwards must stay inside the
+`provider` scope. A change there that needs a new flag goes to gosti's provider
+scope first and reaches every host before the provider sends it.
+
+`checks/gosti-serve-callers.nix` (**`t_gosti_serve_callers`**) pins the
+rendering by pure evaluation, on both platforms.
+
 ## Gate
 
 `checks/gosti-serve-linux-deploy.nix` builds the nixosTest
