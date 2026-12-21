@@ -1277,13 +1277,17 @@
 
           # Log the local garm-cli profile in (needed for every garm-cli call).
           #
-          # garm-cli's `init` / `profile add` / `profile login` take the
-          # password only as --password (argv) or from an interactive TTY
-          # prompt, so the reconcile does not let garm-cli log in. It calls the
-          # same endpoint those commands call (POST /api/v1/auth/login), with
-          # the body on stdin, and records the returned token in the
-          # "reconcile" profile of garm-cli's config — exactly what
-          # `profile login` saves. Other profiles in that file are preserved.
+          # The reconcile does not let garm-cli log in. Before cloudbase/garm
+          # 982e361b, garm-cli's `init` / `profile add` / `profile login` took
+          # the password only as --password (argv) or from a TTY prompt, and
+          # `services.garm.package` may still be such a build. The packaged
+          # pin has --password-file, but this path needs no particular
+          # garm-cli: it calls the same endpoint those commands call
+          # (POST /api/v1/auth/login), with the body on stdin, and records the
+          # returned token in the "reconcile" profile of garm-cli's config —
+          # exactly what `profile login` saves. Other profiles in that file
+          # are preserved. Never pass the password on a garm-cli command line:
+          # checks.t_garm_password_argv refuses it.
           #
           # A failed login is a WARNING, as it always was: the existing profile
           # token (if any) is left in place and the first garm-cli call that

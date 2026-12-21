@@ -43,6 +43,7 @@
     ./ci-nixos-runner-hazards.nix
     ./ci-attic-push-token-scope.nix
     ./garm-reconcile.nix
+    ./garm-password-argv.nix
     ./garm-repo-entities.nix
     ./garm-job-cache-self-heal.nix
     ./garm-busy-runner-not-reaped.nix

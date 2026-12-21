@@ -275,9 +275,16 @@ until curl -s -o /dev/null "$STATE_URL/api/v1/controller-info"; do sleep 1; done
 
 # ---- 2. init + App creds + org + scale set --------------------------------
 info "init GARM + wire the App + org + scale set (base URL guest-reachable)"
+# The admin password reaches garm-cli in a 0600 file, never on argv, where
+# any local user could read it (scripts/ci/check_garm_password_argv.py).
+# --password-file needs a garm-cli built from cloudbase/garm 982e361b or
+# later; this flake's garm package is.
+admin_pw_file="$(mktemp)"
+printf '%s\n' 'IM3-e2e-Adm!n-pw-2026-xZ' > "$admin_pw_file"
 sudo -n env "HOME=$WORKDIR" "$GARM_CLI_BIN" init --name im3-gate --url "$STATE_URL" \
   --username admin --email e2e@example.com --full-name "IM3 gate" \
-  --password 'IM3-e2e-Adm!n-pw-2026-xZ' >/dev/null
+  --password-file "$admin_pw_file" >/dev/null
+rm -f "$admin_pw_file"
 sudo -n env "HOME=$WORKDIR" "$GARM_CLI_BIN" github credentials add --name mcl-app --endpoint github.com \
   --description "MCL App (IM3 incus e2e)" \
   --auth-type app --app-id "$APP_ID" --app-installation-id "$INSTALLATION_ID" \

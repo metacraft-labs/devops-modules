@@ -627,7 +627,6 @@ top@{ ... }:
                 # reconcile and asserts it changes NOTHING (same ids, same count,
                 # same enabled flags) — i.e. it adopts rather than recreates.
                 node = adopt
-                pw = "correct-horse-battery-staple-9!"
 
                 node.wait_for_unit("multi-user.target")
                 node.wait_for_unit("mock-github.service")
@@ -643,11 +642,13 @@ top@{ ... }:
                 # does the POST /first-run AND saves the logged-in CLI profile
                 # (exactly what the reconcile would otherwise do). Do NOT also
                 # curl /first-run separately — that makes garm-cli init's own
-                # first-run 409.
+                # first-run 409. The password comes from a file, never from
+                # argv (scripts/ci/check_garm_password_argv.py refuses that).
                 node.succeed(
                     "sudo -u garm env HOME=/var/lib/garm garm-cli init "
                     "--name reconcile --url http://127.0.0.1:9997 "
-                    f"--username admin --email admin@example.com --password '{pw}'"
+                    "--username admin --email admin@example.com "
+                    "--password-file ${adminPwFile}"
                 )
                 # Controller URLs (urlsRequired gate) — set to the mock.
                 base = "http://127.0.0.1:${toString mockPort}"
@@ -782,9 +783,8 @@ top@{ ... }:
                     assert "WARNING: admin login" not in j, j
 
                 # Operator-supplied password (LoadCredential) on the adopt node:
-                # audit only what happened after the test's own `garm-cli init
-                # --password` above, by re-running the reconcile on a fresh
-                # offset of the log.
+                # audit only what the reconcile does when it is re-run, on a
+                # fresh offset of the log.
                 node = adopt
                 audit_log = "/var/log/audit/audit.log"
                 off = int(node.succeed(f"stat -c %s {audit_log}").strip())

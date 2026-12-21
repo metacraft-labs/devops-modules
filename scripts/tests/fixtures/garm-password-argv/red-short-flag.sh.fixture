@@ -1,0 +1,3 @@
+# RED: garm-cli's short form, after a continuation.
+"$cli" profile add --name r --url "$api_url" \
+  --username admin -p "$pw"
