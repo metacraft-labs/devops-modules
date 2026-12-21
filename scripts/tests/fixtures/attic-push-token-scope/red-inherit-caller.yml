@@ -1,0 +1,7 @@
+# RED: `secrets: inherit` hands the push token to a callee that names it.
+on:
+  pull_request:
+jobs:
+  call:
+    uses: ./.github/workflows/green-reusable-gated.yml
+    secrets: inherit
