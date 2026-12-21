@@ -1,0 +1,7 @@
+# RED: the mapping pins the event but not a protected ref.
+on: [pull_request, push]
+jobs:
+  call:
+    uses: ./.github/workflows/green-reusable-gated.yml
+    secrets:
+      ATTIC_TOKEN: ${{ github.event_name == 'push' && secrets.ATTIC_TOKEN || '' }}

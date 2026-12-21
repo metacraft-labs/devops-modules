@@ -1,0 +1,19 @@
+# RED: protected-push jobs that do not run in the attic-push environment.
+on:
+  push:
+    branches: [dev]
+jobs:
+  no-environment:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  other-environment:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  unguarded-conditional:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'attic-push' || '' }}
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null

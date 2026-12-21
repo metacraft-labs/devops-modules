@@ -857,6 +857,14 @@ jobs:
     # Still run after failed/skipped evaluation, but release superseded runs
     # without waiting for a runner to execute the no-op fallback.
     if: ${{ !cancelled() }}
+    # The Attic push token lives only in the calling repository's
+    # `attic-push` environment, whose deployment branches are the protected
+    # ones. The job enters it only when it will push to the cache, on a push
+    # to a protected branch; a pull request runs it without an environment,
+    # and so without the token.
+    environment: >-
+      ${{ (github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+          (inputs.push-check-caches == 'true' || inputs.push-deployment-caches)) && 'attic-push' || '' }}
     strategy:
       fail-fast: false
       matrix: >-

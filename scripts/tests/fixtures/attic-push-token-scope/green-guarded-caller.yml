@@ -1,0 +1,12 @@
+# GREEN: a pull_request workflow that maps the push token into a reusable
+# workflow only on a protected push.
+on:
+  pull_request:
+  push:
+    branches: [main, live]
+jobs:
+  call:
+    uses: ./.github/workflows/green-reusable-gated.yml
+    secrets:
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      ATTIC_TOKEN: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/live') && secrets.ATTIC_TOKEN || '' }}
