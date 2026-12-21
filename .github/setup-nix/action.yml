@@ -381,6 +381,12 @@ runs:
       continue-on-error: true
       with:
         determinate: false
+        # The nix-installer release to run. Unset, the action downloads the
+        # newest stable release, which moves without a change here. v3.25.0
+        # was stable on 2026-12-21 (the same binary for x86_64-linux,
+        # aarch64-linux and aarch64-darwin). The Nix it installs is the pinned
+        # tarball below, not the one the release bundles.
+        source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
@@ -394,6 +400,12 @@ runs:
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        # The nix-installer release to run. Unset, the action downloads the
+        # newest stable release, which moves without a change here. v3.25.0
+        # was stable on 2026-12-21 (the same binary for x86_64-linux,
+        # aarch64-linux and aarch64-darwin). The Nix it installs is the pinned
+        # tarball below, not the one the release bundles.
+        source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
