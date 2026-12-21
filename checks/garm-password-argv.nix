@@ -1,10 +1,10 @@
 { ... }:
 {
   # t_garm_password_argv: scripts/ci/check_garm_password_argv.py refuses a
-  # GARM password handed to garm-cli on a command line, where ps(1) and
-  # /proc/<pid>/cmdline show it to every local user. It covers this
-  # repository's GARM tooling: the garm module and its reconcile, the VM tests
-  # and the host gate scripts.
+  # GARM password handed to garm-cli (or to garm's own admin password-reset)
+  # on a command line, where ps(1) and /proc/<pid>/cmdline show it to every
+  # local user. It covers this repository's GARM tooling: the garm module and
+  # its reconcile, the VM tests and the host gate scripts.
   #
   # REDs: each refused shape in the fixtures is named, and a mutant of the
   # real modules/garm/default.nix that logs the reconcile in through
@@ -65,6 +65,7 @@
             red red-equals.sh GPA1 2
             red red-short-flag.sh GPA2 2
             red red-python-split.py GPA1 5
+            red red-admin-reset.sh GPA1 2
 
             for green in green.sh green-not-garm.sh; do
               scan "fx/$green" || fail "$green was wrongly refused"

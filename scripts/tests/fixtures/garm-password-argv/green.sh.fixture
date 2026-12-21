@@ -7,3 +7,4 @@ mkdir -p "$HOME/.local/share/garm-cli"
 cli="${garmPackage}/bin/garm-cli"
 printf '%s' "$token" | tart login ghcr.io --username "$u" --password-stdin
 case "$1" in --password) echo refused ;; esac # garm-argv-gate: allow
+sudo -u garm garm admin password-reset --config /var/lib/garm/config.toml --new-password-file /dev/stdin admin < "$pw_file"

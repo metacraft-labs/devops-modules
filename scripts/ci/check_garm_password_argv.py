@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Refuse a GARM password passed to garm-cli on the command line.
+"""Refuse a GARM password passed to garm-cli or garm on the command line.
 
 A process's argv is world-readable through /proc/<pid>/cmdline and ps(1) for
 as long as the process runs. `garm-cli init|profile add|profile login
---password "$pw"` therefore hands the GARM admin password to every local user
-on the host that runs it. garm-cli takes the password from a file
+--password "$pw"`, and `garm admin password-reset --new-password "$pw"`,
+therefore hand the GARM admin password to every local user on the host that
+runs them. garm-cli takes the password from a file
 (`--password-file`, upstream since cloudbase/garm 982e361b) or from its prompt
 on stdin, and the tooling here can also log in through the REST API with the
 request body on stdin, as the garm module's reconcile does.
 
 Only files that mention GARM are in scope (`garm`, any case). In those:
 
-  GPA1  `--password` as a whole flag (not `--password-file`, not
-        `--password-stdin`) anywhere on a line that is not a comment. The
-        flag is matched without requiring `garm-cli` on the same line, so a
-        command split over several lines, or over adjacent Python string
-        literals, is still caught.
-  GPA2  garm-cli's short form `-p` after a garm-cli invocation on the same
+    GPA1 `--password` or `--new-password` as a whole flag (not
+        `--password-file`, `--new-password-file` or `--password-stdin`)
+        anywhere on a line that is not a comment. The flag is matched
+        without requiring `garm-cli` on the same line, so a command split
+        over several lines, or over adjacent Python string literals, is
+        still caught.
+    GPA2 garm-cli's short form `-p` after a garm-cli invocation on the same
         logical line (backslash continuations joined).
 
 A line that must name the flag for another reason (a test that checks a
@@ -36,7 +38,7 @@ NAMES = {"Justfile", "justfile"}
 # This file spells the patterns out, so it would refuse itself.
 EXEMPT = {"check_garm_password_argv.py"}
 
-LONG_FLAG = re.compile(r"(?<![\w-])--password(?![\w-])")
+LONG_FLAG = re.compile(r"(?<![\w-])--(?:new-)?password(?![\w-])")
 # garm-cli as a command, not as a path component such as
 # `$HOME/.local/share/garm-cli` or `${pkg}/bin/garm-cli` in an assignment.
 CLI = re.compile(r"(?<![\w./-])garm-cli(?![\w./-])|GARM_CLI|\bprofile\s+(?:login|add)\b")

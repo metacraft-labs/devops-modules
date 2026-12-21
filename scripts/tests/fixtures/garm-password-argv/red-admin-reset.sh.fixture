@@ -1,0 +1,2 @@
+# RED: upstream garm's admin password reset, new password on argv.
+sudo -u garm garm admin password-reset --config /var/lib/garm/config.toml --new-password "$pw" admin

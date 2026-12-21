@@ -225,6 +225,17 @@ buildGo126Module rec {
     # previous values stay. Tests in runner/metrics, run by
     # t_garm_metrics_snapshots.
     ./patches/publish-metric-snapshots.patch
+    # Rotating the admin password without putting it on a command line.
+    # Upstream `garm admin password-reset` takes the new password only as
+    # --new-password, so a rotation shows it to every local user through
+    # /proc/<pid>/cmdline and ps(1) while the command runs, which defeats the
+    # rotation. This adds --new-password-file (first line of the file;
+    # /dev/stdin works), mutually exclusive with --new-password, one of the two
+    # required. Touches only cmd/garm/cmd/admin.go.
+    # Gate: t_garm_reconcile subtest (h) resets the adopt node's admin
+    # password from a file, logs in with the new one, refuses the old one,
+    # and finds the new password in no audited argv.
+    ./patches/admin-password-reset-from-file.patch
     # A scale-set worker could miss an update committed before it subscribed
     # (m3, 2026-11-17). The deploy cordon disabled all six scale sets, the
     # deploy restarted GARM, and the cordon's restore PUT {"enabled":true}
