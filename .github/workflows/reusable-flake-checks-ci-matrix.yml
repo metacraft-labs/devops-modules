@@ -856,7 +856,393 @@ jobs:
     needs: [compute-mcl-ref, shard-matrix, merge-matrices, plan-build-matrix]
     # Still run after failed/skipped evaluation, but release superseded runs
     # without waiting for a runner to execute the no-op fallback.
-    if: ${{ !cancelled() }}
+    # A run that pushes to the Attic cache goes to `build-push` instead: a
+    # push to a protected branch whose caller asked for a cache push. This
+    # job takes every other run. It has no environment and never names the
+    # push token.
+    if: >-
+      ${{ !cancelled() &&
+          !(github.event_name == 'push' &&
+            contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+            github.ref_protected &&
+            (inputs.push-check-caches == 'true' || inputs.push-deployment-caches)) }}
+    strategy:
+      fail-fast: false
+      matrix: >-
+        ${{fromJSON(
+          (
+            needs.plan-build-matrix.result == 'success' &&
+            needs.plan-build-matrix.outputs.build_matrix &&
+            needs.plan-build-matrix.outputs.build_matrix != '{"include":[]}' &&
+            needs.plan-build-matrix.outputs.build_matrix
+          ) ||
+          (
+            needs.merge-matrices.result == 'success' &&
+            needs.merge-matrices.outputs.build_matrix &&
+            needs.merge-matrices.outputs.build_matrix != '{"include":[]}' &&
+            needs.merge-matrices.outputs.build_matrix
+          ) ||
+          (
+            needs.shard-matrix.outputs.build_matrix &&
+            needs.shard-matrix.outputs.build_matrix != '{"include":[]}' &&
+            needs.shard-matrix.outputs.build_matrix
+          ) ||
+          format(
+            '{{"include":[{{"name":"no-builds-required","system":"x86_64-linux","ghRunner":{0},"allowedToFail":false,"noop":true}}]}}',
+            toJSON(fromJSON(inputs.runners).x86_64-linux)
+          )
+        )}}
+
+    name: ${{ matrix.name }} | ${{ matrix.system }}
+    # The provider fix in this PR cannot affect the runner executing this PR.
+    # Keep this narrow escape hatch until that fix is deployed, then remove it.
+    runs-on: >-
+      ${{
+        matrix.name == 'foundry' &&
+        matrix.system == 'aarch64-darwin' &&
+        inputs.foundry-darwin-bootstrap-runner != '' &&
+        fromJSON(inputs.foundry-darwin-bootstrap-runner) ||
+        matrix.ghRunner
+      }}
+    continue-on-error: ${{ matrix.allowedToFail }}
+    # See the `build-timeout-minutes` input.
+    timeout-minutes: ${{ inputs.build-timeout-minutes }}
+    steps:
+      - name: No builds required
+        if: ${{ matrix.noop }}
+        run: |
+          echo "All evaluated outputs were already present in the configured caches."
+
+      - uses: actions/checkout@v7
+        if: ${{ !matrix.noop }}
+
+      - name: Setup Nix
+        if: ${{ !matrix.noop }}
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          push-to-cache: false
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN || secrets.GH_READ_METACRAFT_PRIVATE_REPOS || github.token }}
+          nix-gitlab-token: ${{ secrets.NIX_GITLAB_TOKEN }}
+          nix-gitlab-domain: ${{ vars.NIX_GITLAB_DOMAIN }}
+          # Nix reads a private cache through netrc, and setup-nix writes netrc
+          # in its own `Configure Nix` step — BEFORE `Probe binary caches`.
+          # Passing the pull token here is what lets that probe authenticate.
+          # Without it the probe gets HTTP 401 and probe-substituters.sh REMOVES
+          # the private cache from nix.conf for the remainder of the job, so
+          # every path only that cache holds is rebuilt from source. The
+          # standalone netrc step that follows runs after the probe, and it only
+          # writes netrc — it cannot restore an already-dropped substituter.
+          #
+          # Uploads stay off: `Start Attic watch-store` also requires
+          # `attic-cache`, which no job here passes, and push-to-cache is false.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+
+      - name: Authenticate nix to the private Attic cache
+        shell: bash
+        env:
+          ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+        run: |
+          [ -n "$ATTIC_SUBSTITUTER" ] && [ -n "$ATTIC_TOKEN" ] || exit 0
+          h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
+          mkdir -p "$HOME/.config/nix"
+          touch "$HOME/.config/nix/netrc"
+          chmod 0600 "$HOME/.config/nix/netrc"
+          grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
+            printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
+
+      # Each output in a batch is a separate `nix build .#<attr>`, and every one
+      # of them evaluates the flake from its own source store path
+      # (`/nix/store/<hash>-source`). Nothing roots that path between two
+      # invocations: the second one finds it through the fetcher cache, and a
+      # daemon auto-GC that runs inside that invocation deletes it from under
+      # the evaluator. The build then fails with
+      # `error: path '/nix/store/<hash>-source' is not valid` (m3, `min-free`
+      # above free space, so auto-GC runs before almost every command;
+      # metacraft-labs/infra jobs 132677356064, 133483446017, 133658250321).
+      #
+      # So root the flake's source for the whole job, before the first build,
+      # and root every locked input that is already in the store. The roots are
+      # indirect symlinks under RUNNER_TEMP, removed by the last step of this
+      # job. The Build step uses the same flake reference (`.`) on the same
+      # unmodified checkout, so it evaluates exactly the path rooted here.
+      # scripts/tests/test_flake_source_root.py runs this script the way the
+      # runners do (`bash --noprofile --norc -e -o pipefail`), under a real
+      # bash 3.2 (the darwin runners' /bin/bash) and a current bash, with two
+      # Nix versions, against a real store and a real GC.
+      #
+      # Keep it bash 3.2 compatible: no mapfile/readarray, associative arrays,
+      # case-modifying expansions or `&>>`, and no arrays at all, since
+      # "${empty[@]}" is an unbound variable under `set -u` before bash 4.4.
+      - name: Root the flake source for this job
+        if: ${{ !matrix.noop }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          root_dir="${RUNNER_TEMP:-/tmp}/flake-source-roots"
+          mkdir -p "$root_dir"
+          meta="$root_dir/metadata.json"
+          rows="$root_dir/sources.tsv"
+          inputs="$root_dir/inputs.txt"
+          invalid="$root_dir/invalid.txt"
+          present="$root_dir/present.txt"
+
+          # `nix flake metadata` resolves `.` and reads its lock, but from Nix
+          # 2.35 on it no longer copies the source into the store. Interpolating
+          # the flake fetched from its locked URL does copy it, to the path the
+          # per-output builds evaluate. (`nix flake prefetch` would too, but it
+          # downloads the global flake registry even for `.`.)
+          # The ${...} below is Nix antiquotation, not shell expansion.
+          # shellcheck disable=SC2016
+          copy_self='
+            "${builtins.getFlake (builtins.fromJSON (builtins.readFile (builtins.getEnv "FLAKE_SOURCE_METADATA"))).url}"
+          '
+
+          # One read-only evaluation then turns the metadata into
+          # "<name>\t<store path>" rows: `self` first, then every locked input.
+          # A flake input is a recursive sha256 "source" path, which is exactly
+          # the output path of a fixed-output derivation with the same hash.
+          # `--read-only` computes that path without writing a .drv or fetching
+          # anything. Where metadata reports the source path, it must agree.
+          # shellcheck disable=SC2016
+          list_sources='
+            let
+              meta = builtins.fromJSON (builtins.readFile (builtins.getEnv "FLAKE_SOURCE_METADATA"));
+              self = builtins.getEnv "FLAKE_SOURCE_SELF";
+              nodes = meta.locks.nodes or { };
+              rootNode = meta.locks.root or "root";
+              fixed = narHash: builtins.unsafeDiscardStringContext (derivation {
+                name = "source";
+                system = "never-built";
+                builder = "never-built";
+                outputHashMode = "recursive";
+                outputHashAlgo = null;
+                outputHash = narHash;
+              }).outPath;
+              locked = name: nodes.${name}.locked or { };
+              inputs = builtins.filter (name: name != rootNode && (locked name) ? narHash)
+                (builtins.attrNames nodes);
+            in
+            assert (meta.path or self) == self
+              || throw "nix flake metadata reports ${meta.path}, but the copied source is ${self}";
+            builtins.concatStringsSep "" (
+              [ "self\t${self}\n" ]
+              ++ map (name: "${name}\t${fixed (locked name).narHash}\n") inputs
+            )
+          '
+
+          self_path=""
+          for attempt in 1 2 3; do
+            if nix flake metadata --json . > "$meta" &&
+              copied="$(FLAKE_SOURCE_METADATA="$meta" nix eval --impure --raw --expr "$copy_self")" &&
+              FLAKE_SOURCE_METADATA="$meta" FLAKE_SOURCE_SELF="$copied" \
+                nix eval --read-only --impure --raw --expr "$list_sources" > "$rows"; then
+              self_path="$(awk -F '\t' '$1 == "self" { print $2 }' "$rows")"
+              # Register the root, THEN check validity: once the root exists, a
+              # path that is still valid can no longer be collected. If a GC
+              # won the race in between, the next attempt copies it again.
+              if [[ "$self_path" == /nix/store/*-source ]] &&
+                nix-store --realise --add-root "$root_dir/self" --indirect "$self_path" > /dev/null &&
+                nix-store --check-validity "$self_path"; then
+                break
+              fi
+            fi
+            echo "::warning title=Flake source root::attempt $attempt to root the flake source failed; retrying"
+            self_path=""
+          done
+          if [[ -z "$self_path" ]]; then
+            # Fatal: without the root, every output after the first can fail at
+            # random with "path ... is not valid", which reads as a broken
+            # check. Failing here names the real cause instead.
+            echo "::error title=Flake source root::could not realise and GC-root the flake source; the per-output builds would race the garbage collector"
+            exit 1
+          fi
+          echo "Rooted the flake source $self_path at $root_dir/self"
+
+          # Inputs are best-effort, and deliberately so: the evidenced failure
+          # is the flake's own source, and an input that cannot be rooted
+          # leaves the job exactly as exposed as it was before this step.
+          # Inputs a build fetches later are not covered. Store paths contain
+          # no whitespace, so the unquoted $(cat ...) lists split safely.
+          awk -F '\t' '$1 != "self" { print $2 }' "$rows" | sort -u > "$inputs"
+          input_count="$(grep -c . "$inputs" || true)"
+          if [[ "$input_count" -gt 0 ]]; then
+            # shellcheck disable=SC2046
+            nix-store --check-validity --print-invalid $(cat "$inputs") | sort -u > "$invalid" || true
+            comm -23 "$inputs" "$invalid" > "$present"
+            present_count="$(grep -c . "$present" || true)"
+            # shellcheck disable=SC2046
+            if [[ "$present_count" -gt 0 ]] &&
+              ! nix-store --realise --add-root "$root_dir/input" --indirect $(cat "$present") > /dev/null; then
+              echo "::warning title=Flake source root::could not root the $present_count locked input(s) already in the store; continuing with the flake source rooted"
+            fi
+            echo "Rooted $present_count of $input_count locked input source(s); $((input_count - present_count)) not yet in the store."
+          fi
+
+      - name: Build ${{ matrix.name }}
+        if: ${{ !matrix.noop }}
+        shell: bash
+        env:
+          # Newline-separated "<output name>\t<flake attribute>" rows for every
+          # output this job owns. Empty when the caller has not opted into
+          # `build-max-jobs`, in which case the job builds its single matrix
+          # entry exactly as it always did. Passed through `env` rather than
+          # interpolated into the script so names are data, never shell syntax.
+          BATCH_TSV: ${{ matrix.batchTsv }}
+          BATCH_FALLBACK_NAME: ${{ matrix.name }}
+          BATCH_FALLBACK_ATTR: ${{ matrix.attrPath }}
+          BATCH_FALLBACK_OUTPUT: ${{ matrix.output }}
+        run: |
+          # DELIBERATELY NOT `set -e`. A batch must attempt EVERY output even
+          # after one fails; stopping at the first failure would report a
+          # single broken output and hide the rest, which is exactly the signal
+          # the per-output fan-out existed to provide. The aggregated verdict is
+          # applied at the end, and any failure fails the job.
+          set -uo pipefail
+
+          read -r -a build_cmd <<< "${CI_MATRIX_BUILD_COMMAND:-nix build -L --no-link --keep-going --show-trace}"
+
+          rows="$BATCH_TSV"
+          if [[ -z "${rows//[[:space:]]/}" ]]; then
+            printf -v rows '%s\t%s\t%s' "$BATCH_FALLBACK_NAME" "$BATCH_FALLBACK_ATTR" "$BATCH_FALLBACK_OUTPUT"
+          fi
+
+          # Output paths that built successfully, for the check-cache push.
+          built_outputs="${RUNNER_TEMP:-/tmp}/ci-built-outputs.txt"
+          : > "$built_outputs"
+
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          {
+            printf '### %s\n\n' "$BATCH_FALLBACK_NAME"
+            printf '| flake output | attribute | result |\n'
+            printf '| --- | --- | --- |\n'
+          } >> "$summary"
+
+          total=0
+          passed=0
+          failed_names=()
+
+          while IFS=$'\t' read -r out_name out_attr out_path || [[ -n "${out_name:-}" ]]; do
+            [[ -n "${out_attr:-}" ]] || continue
+            total=$((total + 1))
+            echo "::group::Build $out_name (.#$out_attr)"
+            if "${build_cmd[@]}" ".#$out_attr"; then
+              result='✅ pass'
+              passed=$((passed + 1))
+              if [[ "${out_path:-}" == /nix/store/* ]]; then
+                printf '%s\n' "$out_path" >> "$built_outputs"
+              fi
+            else
+              result='❌ FAIL'
+              failed_names+=("$out_name")
+            fi
+            echo "::endgroup::"
+            # The backticks are literal markdown code spans in a printf FORMAT
+            # string, not command substitution.
+            # shellcheck disable=SC2016
+            printf '| `%s` | `%s` | %s |\n' "$out_name" "$out_attr" "$result" >> "$summary"
+          done <<< "$rows"
+
+          # A job that resolved no outputs has proved nothing; never let an
+          # empty batch masquerade as a green build.
+          if [[ "$total" -eq 0 ]]; then
+            echo "::error title=Empty build batch::No flake outputs resolved for '$BATCH_FALLBACK_NAME'; refusing to report success for zero work."
+            exit 1
+          fi
+
+          echo "Attempted $total flake output(s): $passed passed, ${#failed_names[@]} failed."
+
+          if [[ "${#failed_names[@]}" -gt 0 ]]; then
+            for out_name in "${failed_names[@]}"; do
+              echo "::error title=Flake output build failed::$out_name"
+            done
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
+        continue-on-error: true
+        with:
+          name: deployment-cache-push-${{ github.run_id }}-${{ strategy.job-index }}
+          path: .result/deployment-cache-push-events.jsonl
+          if-no-files-found: warn
+          retention-days: 1
+
+      # In-house S3 mirror of the same artifact, over the NetBird VPN, using a
+      # bucket-scoped CI credential (the Attic-token analog). STRICTLY
+      # NON-BLOCKING: every failure is swallowed so a store/VPN hiccup can
+      # never fail CI. Skipped entirely when the credential is absent (e.g.
+      # forks / repos not yet onboarded). Object key namespaces by run + job so
+      # a fetch is deterministic, and the store's `ci-artifacts` lifecycle
+      # (retention-days: 1) reaps it just like the GitHub artifact.
+      - name: Upload CI artifacts to S3 (non-blocking mirror)
+        if: ${{ always() && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
+        continue-on-error: true
+        shell: bash
+        env:
+          MCL_S3_ARTIFACTS_ENDPOINT: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
+          MCL_S3_ARTIFACTS_BUCKET: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
+          MCL_S3_ARTIFACTS_REGION: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+          S3_OBJECT_PREFIX: deployment-cache-push/${{ github.run_id }}/${{ strategy.job-index }}
+        run: |
+          set -u
+          if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" || -z "${MCL_S3_ARTIFACTS_ENDPOINT:-}" ]]; then
+            echo "S3 artifact store not configured for this repo; skipping mirror."
+            exit 0
+          fi
+          [[ -f .result/deployment-cache-push-events.jsonl ]] || { echo "no artifact to mirror."; exit 0; }
+          region="${MCL_S3_ARTIFACTS_REGION:-garage}"
+          bucket="${MCL_S3_ARTIFACTS_BUCKET:-ci-artifacts}"
+          if nix shell nixpkgs#awscli2 -c \
+              aws --endpoint-url "$MCL_S3_ARTIFACTS_ENDPOINT" --region "$region" \
+                  s3 cp .result/deployment-cache-push-events.jsonl \
+                  "s3://$bucket/$S3_OBJECT_PREFIX/deployment-cache-push-events.jsonl"; then
+            echo "Mirrored deployment-cache-push-events.jsonl to s3://$bucket/$S3_OBJECT_PREFIX/"
+          else
+            echo "::warning title=S3 artifact mirror::upload failed (non-blocking); continuing"
+          fi
+
+      # Release the roots taken by `Root the flake source for this job`. The
+      # daemon's gcroots/auto entries point at these symlinks, so removing the
+      # symlinks is what makes the sources collectable again. RUNNER_TEMP is
+      # also emptied between jobs, but a persistent runner should not hold the
+      # roots any longer than the job that needed them.
+      - name: Release the flake source roots
+        if: ${{ always() && !matrix.noop }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          root_dir="${RUNNER_TEMP:-/tmp}/flake-source-roots"
+          [[ -d "$root_dir" ]] || exit 0
+          find "$root_dir" -mindepth 1 -maxdepth 1 \( -type l -o -name "*.json" -o -name "*.tsv" -o -name "*.txt" \) -delete
+          rmdir "$root_dir" 2>/dev/null || true
+
+  # The same job as `build` for the runs that push to the Attic cache. Its
+  # steps are `build`'s with the two push steps added; the
+  # reusable-flake-checks-build-push-split check holds them equal otherwise.
+  build-push:
+    needs: [compute-mcl-ref, shard-matrix, merge-matrices, plan-build-matrix]
+    # Still run after failed/skipped evaluation, but release superseded runs
+    # without waiting for a runner to execute the no-op fallback.
+    # Exactly the runs `build` leaves out.
+    if: >-
+      ${{ !cancelled() &&
+          github.event_name == 'push' &&
+          contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+          github.ref_protected &&
+          (inputs.push-check-caches == 'true' || inputs.push-deployment-caches) }}
+    # The Attic push token lives only in the calling repository's
+    # `attic-push` environment, whose deployment branches are the protected
+    # ones. Only this job enters it.
+    environment: attic-push
     strategy:
       fail-fast: false
       matrix: >-
@@ -1162,7 +1548,7 @@ jobs:
         if: >-
           ${{
             !cancelled() && !matrix.noop && !matrix.deploymentTarget &&
-            github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) &&
+            github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && github.ref_protected &&
             (inputs.push-check-caches == 'true' ||
               (inputs.push-check-caches != 'false' && inputs.push-deployment-caches))
           }}
@@ -1212,7 +1598,16 @@ jobs:
           fi
           endpoint="${endpoint%/}/"
 
-          attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+          # `attic login` writes the token into the client's configuration.
+          # It goes into a directory of this step under RUNNER_TEMP, removed
+          # when the step ends, not into $HOME, which a persistent runner
+          # keeps between jobs. It is set for the client alone, not for Nix.
+          if ! attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")"; then
+            echo "::warning title=Check cache push failed::could not create a private Attic configuration directory; continuing"
+            exit 0
+          fi
+          trap 'rm -rf "$attic_config"' EXIT
+          attic=(nix shell --accept-flake-config nixpkgs#attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)
           if ! "${attic[@]}" login --set-default ci-checks "$endpoint" "$ATTIC_TOKEN" >/dev/null; then
             echo "::warning title=Check cache push failed::attic login failed; continuing"
             exit 0
@@ -1240,7 +1635,7 @@ jobs:
       # closure has thousands of paths and the probe's nix-copy fallback
       # has timed out 6h+ jobs in the past (infra#965 first attempt).
       - name: Push deployment closure caches ${{ matrix.name }}
-        if: ${{ github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
+        if: ${{ github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/agents","refs/heads/main","refs/heads/live"]'), github.ref) && github.ref_protected && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}
         shell: bash
         env:
           DEPLOY_TARGET: ${{ matrix.name }}
@@ -1261,6 +1656,17 @@ jobs:
           set -u -o pipefail
 
           mkdir -p .result
+
+          # `attic login` writes the token into the client's configuration,
+          # $XDG_CONFIG_HOME/attic/config.toml, and mcl-devops runs `attic
+          # push` with it. Both get a directory of this step under
+          # RUNNER_TEMP, removed when the step ends, not $HOME, which a
+          # persistent runner keeps between jobs. Nix reads its own user
+          # configuration from the same XDG_CONFIG_HOME, so the nix.conf
+          # setup-nix wrote is linked in.
+          attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")" || exit 1
+          trap 'rm -rf "$attic_config"' EXIT
+          ln -s "${XDG_CONFIG_HOME:-$HOME/.config}/nix" "$attic_config/nix"
 
           trim_csv_value() {
             local value="$1"
@@ -1362,8 +1768,9 @@ jobs:
               return 1
             fi
 
-            nix_netrc="$HOME/.config/nix/netrc"
-            mkdir -p "${nix_netrc%/*}"
+            # The netrc setup-nix points Nix at for this job, under
+            # RUNNER_TEMP; never one in $HOME, which outlives the job.
+            nix_netrc="${MCL_JOB_CREDENTIALS_DIR:-$attic_config}/netrc"
             touch "$nix_netrc"
             chmod 0600 "$nix_netrc"
 
@@ -1412,7 +1819,7 @@ jobs:
                 fi
                 attic_endpoint="${attic_endpoint%/}/"
                 if ! run_backend_command "$backend" "$required" "attic login" \
-                  nix shell nixpkgs#attic-client -c \
+                  env XDG_CONFIG_HOME="$attic_config" nix shell nixpkgs#attic-client -c \
                     attic login --set-default deployment "$attic_endpoint" "$ATTIC_TOKEN"
                 then
                   continue
@@ -1463,6 +1870,7 @@ jobs:
             fi
 
             if ! run_backend_command "$backend" "$required" "cache push and substitute probe" \
+              env XDG_CONFIG_HOME="$attic_config" \
               ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} -- cache push-closure \
               --backend "$backend" \
               --cache "$cache" \
@@ -1546,7 +1954,14 @@ jobs:
     runs-on: ${{ fromJSON(inputs.results-runner) }}
     name: Final Results
     needs:
-      [compute-mcl-ref, build, shard-matrix, merge-matrices, plan-build-matrix]
+      [
+        compute-mcl-ref,
+        build,
+        build-push,
+        shard-matrix,
+        merge-matrices,
+        plan-build-matrix,
+      ]
     # Report upstream failures while the run is active; cancellation must not
     # allocate a final reporting runner and retain the caller's concurrency slot.
     if: ${{ !cancelled() }}

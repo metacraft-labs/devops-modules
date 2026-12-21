@@ -3,34 +3,54 @@
 
 `secrets.ATTIC_TOKEN` can upload to the Attic cache. A job that holds it can
 write what every later build substitutes, so it may only run on a push to a
-protected branch. A job counts as limited to that when either:
+protected branch, in the PUSH_ENVIRONMENT environment. The token lives only in
+that environment, whose deployment branches are the protected ones.
+
+A job that names the token must declare `environment: attic-push` as a
+literal (or as a literal `name:`). An expression-valued environment is
+refused: GitHub does not document what an expression that evaluates to an
+empty string does, so "no environment on a pull request" cannot rest on one.
+A job that must run both on pull requests and on protected pushes is split
+into two jobs instead, one without the token and one in the environment. A
+job counts as limited to a protected push when either:
 
   (a) its workflow has no trigger but `push`, filtered to `branches` that are
       all in PROTECTED_BRANCHES (exact names, no globs, no tags), or
   (b) the job's own `if:` is a conjunction (`&&` at the top level, no `||`)
-      with the conjunct `github.event_name == 'push'` and a conjunct that pins
-      `github.ref` to protected branches: `github.ref == 'refs/heads/<b>'`, a
+      with the conjunct `github.event_name == 'push'`, a conjunct that pins
+      `github.ref` to protected branches (`github.ref == 'refs/heads/<b>'`, a
       parenthesised `||` of such comparisons, or
-      `contains(fromJSON('[...]'), github.ref)` over such refs.
+      `contains(fromJSON('[...]'), github.ref)` over such refs), and the
+      conjunct `github.ref_protected`. The branch list says which branches
+      are meant; `github.ref_protected` says the one pushed to is actually
+      protected right now, so a list that outlives a branch's protection
+      does not let its pushes through.
 
 Everything else is refused: pull_request, merge_group, workflow_dispatch,
-schedule, tag pushes, unfiltered pushes, a reusable workflow's jobs (their
-caller decides the event), and a guard on a step only. A step guard is not
+schedule, tag pushes, unfiltered pushes, a reusable workflow's job without
+guard (b) (its caller decides the event), and a guard on a step only. A step guard is not
 enough because the runner receives every secret its job's expressions name
 when the job starts, before any step `if:` is evaluated.
 
-A job references the token when any value in it names `secrets.ATTIC_TOKEN`
-or `toJSON(secrets)`, when the workflow-level `env` does, or when it calls a
-reusable workflow with `secrets: inherit` and that workflow (local, followed
-here; remote, assumed) references it.
+A job that calls a reusable workflow cannot declare an environment. It is
+accepted when it is limited to a protected push as above, or when it maps the
+token only on one: `ATTIC_TOKEN: ${{ <guard> && secrets.ATTIC_TOKEN || '' }}`
+with guard (b), naming it nowhere else. The callee job must then run in the
+environment; a NOTE says so.
 
-CALLER_GATED lists the reusable-workflow jobs that cannot be split: the push
-steps must run in the job that built the store paths. Such a job is accepted
-only if every step that names the token carries guard (b) in its own `if:`,
-and nothing else in the job names it. That keeps the push off pull requests,
-but the job still receives the token whenever its caller passes it, so its
-callers must pass ATTIC_TOKEN only on a protected push. Each acceptance is
-printed as a NOTE.
+A job references the token when any value in it names `secrets.ATTIC_TOKEN`
+or `secrets['ATTIC_TOKEN']` in any letter case (GitHub matches context and
+secret names case-insensitively), when the workflow-level `env` does, or when
+it calls a reusable workflow with `secrets: inherit` and that workflow
+(local, followed here; remote, assumed) references it.
+
+A secret whose name is computed (`secrets[format(...)]`, `secrets[matrix.x]`)
+and any use of the whole `secrets` object (`toJSON(secrets)`,
+`fromJSON(toJSON(secrets))`, `secrets` passed bare) is refused in every job
+and in the workflow-level `env`, whatever the trigger: no reader can tell
+which secrets such an expression reaches. Only `${{ }}` expressions and
+`if:` values are searched, so the word in a shell script or a comment is not
+a use.
 
 Usage: check_attic_push_token_scope.py [PATH ...]   (files or directories;
 default .github/workflows). Exit 1 on any finding.
@@ -44,14 +64,21 @@ from pathlib import Path
 import yaml
 
 PROTECTED_BRANCHES = frozenset({"dev", "agents", "main", "live"})
-CALLER_GATED = {"reusable-flake-checks-ci-matrix.yml": frozenset({"build"})}
+PUSH_ENVIRONMENT = "attic-push"
 
 TOKEN_RE = re.compile(
-    r"secrets\s*\.\s*ATTIC_TOKEN\b|secrets\s*\[\s*'ATTIC_TOKEN'\s*\]|toJSON\s*\(\s*secrets\s*\)"
+    r"(?<![\w.-])secrets\s*\.\s*ATTIC_TOKEN\b|(?<![\w.-])secrets\s*\[\s*'ATTIC_TOKEN'\s*\]",
+    re.IGNORECASE,
 )
+EXPRESSION_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+# A use of the `secrets` context; group 1 is what follows it.
+SECRETS_USE_RE = re.compile(r"(?<![\w.-])secrets\b(\s*(?:\.\s*[A-Za-z_][\w-]*|\[\s*'[^']*'\s*\]))?", re.IGNORECASE)
+REF_PROTECTED_RE = re.compile(r"^(github\.ref_protected|github\.ref_protected\s*==\s*true)$")
 EVENT_PUSH_RE = re.compile(r"^(github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$")
 REF_EQ_RE = re.compile(r"^(?:github\.ref\s*==\s*'([^']*)'|'([^']*)'\s*==\s*github\.ref)$")
 CONTAINS_RE = re.compile(r"^contains\(\s*fromJSON\(\s*'(\[.*\])'\s*\)\s*,\s*github\.ref\s*\)$")
+GUARDED_MAPPING_RE = re.compile(r"^(.*)&&\s*secrets\s*\.\s*ATTIC_TOKEN\s*\|\|\s*''$", re.IGNORECASE)
 
 
 def strings(node):
@@ -68,6 +95,35 @@ def strings(node):
 
 def names_token(node):
     return any(TOKEN_RE.search(text) for text in strings(node))
+
+
+def expressions(node, key=None):
+    """The expression texts in `node`: every `${{ }}` body, and an `if:`
+    value written without one."""
+    if isinstance(node, str):
+        bodies = EXPRESSION_RE.findall(node)
+        if key == "if" and "${{" not in node:
+            bodies.append(node)
+        yield from bodies
+    elif isinstance(node, dict):
+        for k, value in node.items():
+            yield from expressions(value, k)
+    elif isinstance(node, list):
+        for item in node:
+            yield from expressions(item, key if key == "if" else None)
+
+
+def opaque_secrets(node):
+    """Expressions that read a computed secret name or the whole object."""
+    found = []
+    for expr in expressions(node):
+        # Blank out string literals, so a quoted word is never a use.
+        masked = STRING_LITERAL_RE.sub("'x'", expr)
+        for m in SECRETS_USE_RE.finditer(masked):
+            if not m.group(1):
+                found.append(" ".join(expr.split()))
+                break
+    return found
 
 
 def triggers(doc):
@@ -134,7 +190,8 @@ def pins_protected_ref(term):
 
 
 def guard_ok(condition):
-    """True when `condition` is guard (b): push AND a protected github.ref."""
+    """True when `condition` is guard (b): push AND a listed protected
+    github.ref AND github.ref_protected."""
     if not isinstance(condition, str):
         return False
     expr = " ".join(condition.split())
@@ -146,9 +203,51 @@ def guard_ok(condition):
     if len(split_top(expr, "||")) != 1:
         return False
     conjuncts = split_top(expr, "&&")
-    return any(EVENT_PUSH_RE.match(c) for c in conjuncts) and any(
-        not c.startswith("!") and pins_protected_ref(c) for c in conjuncts
+    return (
+        any(EVENT_PUSH_RE.match(c) for c in conjuncts)
+        and any(not c.startswith("!") and pins_protected_ref(c) for c in conjuncts)
+        and any(REF_PROTECTED_RE.match(strip_parens(c)) for c in conjuncts)
     )
+
+
+def unwrap(expr):
+    expr = " ".join(expr.split())
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    return expr
+
+
+def environment_ok(job):
+    """'literal' for `environment: attic-push` (or a literal `name:`),
+    'expression' for any `${{ }}` value, None otherwise."""
+    env = job.get("environment")
+    if isinstance(env, dict):
+        env = env.get("name")
+    if not isinstance(env, str):
+        return None
+    if "${{" in env:
+        return "expression"
+    if env.strip() == PUSH_ENVIRONMENT:
+        return "literal"
+    return None
+
+
+def guarded_mapping(job):
+    """A reusable-workflow call that maps the token only on a protected push:
+    `ATTIC_TOKEN: ${{ <guard> && secrets.ATTIC_TOKEN || '' }}`, and names it
+    nowhere else."""
+    secrets = job.get("secrets")
+    if not isinstance(secrets, dict):
+        return False
+    if names_token({k: v for k, v in job.items() if k != "secrets"}):
+        return False
+    for value in secrets.values():
+        if not names_token(value):
+            continue
+        m = GUARDED_MAPPING_RE.match(unwrap(str(value)))
+        if not m or not guard_ok(m.group(1).strip()):
+            return False
+    return True
 
 
 def triggers_ok(on):
@@ -198,40 +297,52 @@ def job_references(job, workflow_env_names, path):
     return bool(uses) and job.get("secrets") == "inherit" and callee_names_token(str(uses), path, {path})
 
 
-def check_caller_gated(path, name, job, findings, notes):
-    for key, value in job.items():
-        if key != "steps" and names_token(value):
-            findings.append(f"APT2 {path}: job `{name}` names the push token in `{key}`; only guarded steps may")
-    guarded = 0
-    for index, step in enumerate(job.get("steps") or [], 1):
-        if not names_token(step):
-            continue
-        label = step.get("name", step.get("uses", ""))
-        if not guard_ok(step.get("if")):
-            findings.append(
-                f"APT2 {path}: job `{name}` step {index} ({label}) names the push token "
-                "without a protected-push `if:`"
-            )
-        else:
-            guarded += 1
-    notes.append(
-        f"NOTE {path}: job `{name}` is caller-gated: {guarded} guarded step(s) read the push token; "
-        "its callers must pass ATTIC_TOKEN only on a protected push"
-    )
-
-
 def check_file(path, findings, notes):
     doc = load(path)
     on = triggers(doc)
+    for expr in opaque_secrets(doc.get("env")):
+        findings.append(
+            f"APT4 {path}: the workflow `env` reads secrets by a computed name or as a whole object "
+            f"(`{expr}`); name each secret literally"
+        )
     workflow_env_names = names_token(doc.get("env"))
     for name, job in (doc.get("jobs") or {}).items():
         job = job or {}
+        opaque = opaque_secrets(job)
+        if opaque:
+            findings.append(
+                f"APT4 {path}: job `{name}` reads secrets by a computed name or as a whole object "
+                f"(`{opaque[0]}`); name each secret literally"
+            )
+            continue
         if not job_references(job, workflow_env_names, path):
             continue
-        if triggers_ok(on) or guard_ok(job.get("if")):
+        if job.get("uses"):
+            if triggers_ok(on) or guard_ok(job.get("if")) or guarded_mapping(job):
+                notes.append(
+                    f"NOTE {path}: job `{name}` passes ATTIC_TOKEN to {job['uses']} on a protected push only; "
+                    f"the callee job that uses it must run in environment {PUSH_ENVIRONMENT}"
+                )
+            else:
+                findings.append(
+                    f"APT1 {path}: job `{name}` passes secrets.ATTIC_TOKEN to {job['uses']} outside a push to "
+                    f"{', '.join(sorted(PROTECTED_BRANCHES))}: map it as "
+                    "`ATTIC_TOKEN: ${{ <protected push> && secrets.ATTIC_TOKEN || '' }}`"
+                )
             continue
-        if name in CALLER_GATED.get(path.name, ()) and set(on) == {"workflow_call"} and not workflow_env_names:
-            check_caller_gated(path, name, job, findings, notes)
+        if triggers_ok(on) or guard_ok(job.get("if")):
+            env = environment_ok(job)
+            if env == "expression":
+                findings.append(
+                    f"APT3 {path}: job `{name}` can see secrets.ATTIC_TOKEN and its environment is an "
+                    f"expression; declare `environment: {PUSH_ENVIRONMENT}` literally, splitting the job "
+                    "if it also runs where it must not push"
+                )
+            elif env != "literal":
+                findings.append(
+                    f"APT3 {path}: job `{name}` can see secrets.ATTIC_TOKEN without "
+                    f"`environment: {PUSH_ENVIRONMENT}`"
+                )
             continue
         findings.append(
             f"APT1 {path}: job `{name}` can see secrets.ATTIC_TOKEN but is not limited to a push to "
@@ -254,6 +365,7 @@ def main(argv):
     if findings:
         print(
             "The Attic push token may only reach a job limited to a protected-branch push. "
+            f"It needs `environment: {PUSH_ENVIRONMENT}`. "
             "Use secrets.ATTIC_PULL_TOKEN to read the cache; without it, use no cache.",
             file=sys.stderr,
         )

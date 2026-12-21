@@ -6,6 +6,7 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment: attic-push
     steps:
       - run: attic push cache ./result
         env:

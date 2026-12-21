@@ -1,0 +1,31 @@
+# RED: each step logs in to Attic, or runs the client after logging in, with
+# a configuration that can outlive the job, or leaves the token in $HOME.
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: plain-login
+        run: attic login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+      - name: array-without-config
+        run: |
+          attic=(nix shell nixpkgs#attic-client -c attic)
+          "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+      - name: home-config
+        run: |
+          dir="$HOME/.attic-ci"
+          XDG_CONFIG_HOME="$dir" attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+      - name: kept-tmp-config
+        run: |
+          dir="$(mktemp -d)"
+          XDG_CONFIG_HOME="$dir" attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+      - name: push-without-config
+        run: |
+          dir="$(mktemp -d "$RUNNER_TEMP/attic-config.XXXXXXXX")"
+          XDG_CONFIG_HOME="$dir" attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+          attic push ci:cache ./result
+      - name: home-netrc
+        run: |
+          dir="$(mktemp -d "$RUNNER_TEMP/attic-config.XXXXXXXX")"
+          XDG_CONFIG_HOME="$dir" attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+          printf "machine cache password %s\n" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"

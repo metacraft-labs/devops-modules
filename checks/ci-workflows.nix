@@ -339,6 +339,7 @@
           }
           ''
             python3 - <<'PY'
+            import re
             from pathlib import Path
 
             workflow = Path("${flakeChecksWorkflow}").read_text()
@@ -385,8 +386,9 @@
                 "a missing pull token must mean no cache, never the push token"
             )
 
+            # Three jobs plus `build` and its `build-push` twin.
             auth_steps = named_steps("Authenticate nix to the private Attic cache")
-            assert len(auth_steps) == 4, f"expected four Nix pull-auth steps, got {len(auth_steps)}"
+            assert len(auth_steps) == 5, f"expected five Nix pull-auth steps, got {len(auth_steps)}"
             for step in auth_steps:
                 assert pull_expression in step, "Nix cache auth must use the pull-only token"
 
@@ -417,19 +419,81 @@
             protected_push = (
                 "github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\","
                 + "\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref)"
+                + " && github.ref_protected"
             )
             check_push_steps = named_steps("Push check outputs to the Attic cache")
             assert len(check_push_steps) == 1
             for step in (push_steps[0], check_push_steps[0]):
                 assert protected_push in step, "a cache push must be kept to a protected-branch push"
+            # GitHub matches secret and context names case-insensitively.
             token_steps = [
                 block
                 for block in named_steps_all()
-                if "secrets.ATTIC_TOKEN" in block
+                if re.search(r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", block, re.IGNORECASE)
             ]
             assert len(token_steps) == 2, (
                 f"only the two push steps may read the push token, found {len(token_steps)}"
             )
+            PY
+
+            touch "$out"
+          '';
+
+      # `build` and `build-push` are one job split in two so that only the
+      # runs that push to the Attic cache enter the `attic-push` environment.
+      # They must stay the same job: equal in everything but `if:`,
+      # `environment:` and the push steps, with `if:` conditions that are
+      # exact complements, and `results` must wait for both.
+      checks.reusable-flake-checks-build-push-split =
+        pkgs.runCommand "reusable-flake-checks-build-push-split"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            python3 - <<'PY'
+            import json
+            import re
+            from pathlib import Path
+
+            import yaml
+
+            jobs = yaml.safe_load(Path("${flakeChecksWorkflow}").read_text())["jobs"]
+            build, push = jobs["build"], jobs["build-push"]
+
+            def names_push_token(node):
+                # Case-insensitively, as GitHub resolves the name.
+                return re.search(
+                    r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", json.dumps(node), re.IGNORECASE
+                ) is not None
+
+            assert "environment" not in build, "build must run without an environment"
+            assert not names_push_token(build), "build must never name the push token"
+            assert push["environment"] == "attic-push", push.get("environment")
+
+            push_steps = [s for s in push["steps"] if names_push_token(s)]
+            assert [s["name"] for s in push_steps] == [
+                "Push check outputs to the Attic cache",
+                "Push deployment closure caches " + "$" + "{{ matrix.name }}",
+            ], [s.get("name") for s in push_steps]
+            shared = [s for s in push["steps"] if not names_push_token(s)]
+            assert shared == build["steps"], "build-push must run exactly build's steps plus the two push steps"
+            for key in sorted(set(build) | set(push)):
+                if key in ("if", "environment", "steps"):
+                    continue
+                assert build.get(key) == push.get(key), f"build and build-push differ in {key!r}"
+
+            def unwrap(expr):
+                expr = " ".join(expr.split())
+                assert expr.startswith("$" + "{{ ") and expr.endswith(" }}"), expr
+                return expr[4:-3]
+
+            prefix = "!cancelled() && "
+            push_if, build_if = unwrap(push["if"]), unwrap(build["if"])
+            assert push_if.startswith(prefix) and build_if.startswith(prefix), (push_if, build_if)
+            assert build_if[len(prefix):] == "!(" + push_if[len(prefix):] + ")", (
+                "build must run exactly when build-push does not"
+            )
+            assert {"build", "build-push"} <= set(jobs["results"]["needs"]), jobs["results"]["needs"]
             PY
 
             touch "$out"

@@ -14,16 +14,20 @@ jobs:
   publish:
     if: >-
       ${{ !cancelled() && github.event_name == 'push' &&
-          contains(fromJSON('["refs/heads/dev","refs/heads/live"]'), github.ref) }}
+          contains(fromJSON('["refs/heads/dev","refs/heads/live"]'), github.ref) &&
+          github.ref_protected }}
     needs: test
     runs-on: ubuntu-latest
+    environment: attic-push
     steps:
       - run: true
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
   publish-main:
-    if: ${{ 'push' == github.event_name && github.ref == 'refs/heads/main' }}
+    if: ${{ 'push' == github.event_name && github.ref == 'refs/heads/main' && github.ref_protected }}
     runs-on: ubuntu-latest
+    environment:
+      name: attic-push
     steps:
       - run: true
         env:

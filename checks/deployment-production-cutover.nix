@@ -527,7 +527,7 @@ top@{ config, ... }:
               assert "DeterminateSystems/nix-installer-action" in setup_nix, "setup-nix must use the Determinate installer that replaced cachix/install-nix-action"
               assert "push-deployment-caches:" in workflow
               assert re.search(r"push-deployment-caches:.*?default:\s*false", workflow, re.S)
-              assert "if: ''${{ github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\",\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref) && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}" in workflow
+              assert "if: ''${{ github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\",\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref) && github.ref_protected && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}" in workflow
               assert "if: ''${{ always() && inputs.push-deployment-caches && !matrix.noop && matrix.deploymentTarget }}" in workflow
               assert re.search(r"deployment-cache-push-backends:.*?default:\s*'attic'", workflow, re.S)
               assert re.search(r"deployment-cache-required-backends:.*?default:\s*'attic'", workflow, re.S)

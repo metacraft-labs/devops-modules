@@ -707,7 +707,17 @@ runs:
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # `attic login` writes the token into the client's configuration,
+        # $XDG_CONFIG_HOME/attic/config.toml. On persistent self-hosted
+        # runners $HOME outlives the job, so the configuration goes into a
+        # private directory under RUNNER_TEMP, which the runner empties
+        # between jobs. It is set for the client alone, not for Nix. The
+        # directory outlives this step: watch-store reads it, and a later
+        # step can push with it (SETUP_NIX_ATTIC_CONFIG_HOME).
+        attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")"
+        chmod 700 "$attic_config"
+        echo "SETUP_NIX_ATTIC_CONFIG_HOME=$attic_config" >>"$GITHUB_ENV"
+        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend
@@ -718,9 +728,10 @@ runs:
         # file table (kern.maxfiles 524288), so every job on the host failed
         # with ENFILE while it ran. Linux uses inotify, one watch for the
         # directory. The login above stays, so a macOS job can still push what
-        # it built with `attic push "$ATTIC_CACHE" <paths>`.
+        # it built with
+        # `XDG_CONFIG_HOME="$SETUP_NIX_ATTIC_CONFIG_HOME" attic push "$ATTIC_CACHE" <paths>`.
         if [ "${RUNNER_OS:-}" = macOS ]; then
-          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
+          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'XDG_CONFIG_HOME=\$SETUP_NIX_ATTIC_CONFIG_HOME attic push $ATTIC_CACHE <paths>'."
           exit 0
         fi
 

@@ -1,4 +1,5 @@
-# RED: each job's guard fails to pin both a push and a protected ref.
+# RED: each job's guard fails to pin a push, a listed protected ref and
+# github.ref_protected.
 on: [push, pull_request]
 jobs:
   disjunction:
@@ -30,3 +31,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo '${{ toJSON(secrets) }}' > /dev/null
+  no-ref-protected:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    environment: attic-push
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  negated-ref-protected:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && !github.ref_protected }}
+    runs-on: ubuntu-latest
+    environment: attic-push
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
