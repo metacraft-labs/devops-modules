@@ -236,6 +236,25 @@ def main() -> int:
     devops_installer("DeterminateSystems/nix-installer-action@v22", None, "the tag itself is still aligned")
     devops_installer("DeterminateSystems/nix-installer-action@v21", "installer action differs", "a different tag still differs")
 
+    # An input the two sides may set differently must still be the same on a
+    # side's install and its retry.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        make_mga(root)
+        devops = root / "devops"
+        shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
+        action = devops / ".github/setup-nix/action.yml"
+        lines = [line for line in action.read_text().splitlines(keepends=True) if not line.startswith("        source-tag: ")]
+        text = "".join(lines)
+        anchor = "        determinate: false\n"
+        assert text.count(anchor) == 2, "expected this side's install and retry to set determinate: false"
+        first, second = text.split(anchor, 2)[0:2], text.split(anchor, 2)[2]
+        text = first[0] + anchor + "        source-tag: v3.25.0\n" + first[1] + anchor + "        source-tag: v0.0.0\n" + second
+        action.write_text(text)
+        result = run(root, devops)
+        assert result.returncode == 1 and "the install and its retry set source-tag differently" in result.stdout, result.stdout
+        print("ok   the install and its retry pin the same installer release")
+
     # Caller-supplied extras are interpolated differently on each side
     # (`${{ inputs.substituters }}` vs `$EXTRA_SUBSTITUTERS`); that alone is
     # not drift, which the aligned case above already proves.

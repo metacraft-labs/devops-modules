@@ -38,7 +38,9 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
      check the installed version with pinned-nix.sh check after them, and
      report a preinstalled Nix with pinned-nix.sh report; all of them read
      one pin, from the source each side must use (PIN_SOURCES). The installer
-     steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES.
+     steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES;
+     an input listed there must still be the same on a side's install and
+     its retry.
      pinned-nix.sh and its suite are byte-identical.
 
 Usage:
@@ -91,6 +93,11 @@ INTENTIONAL_WITH_DIFFERENCES = {
     "extra-conf": (
         "devops-modules adds allow-symlinked-store when the runner's /nix is a "
         "symlink; metacraft-github-actions has no such case"
+    ),
+    "source-tag": (
+        "devops-modules pins the nix-installer release the action downloads "
+        "(otherwise its newest stable release); metacraft-github-actions "
+        "still takes stable. Remove this entry once it pins the same tag"
     ),
 }
 
@@ -383,6 +390,12 @@ def compare(devops_root: Path, mga_root: Path) -> list[str]:
 
     devops_with = pinned_nix(devops_action, "devops-modules", problems)
     mga_with = pinned_nix(mga_action, "metacraft-github-actions", problems)
+    for label, pair in (("devops-modules", devops_with), ("metacraft-github-actions", mga_with)):
+        if len(pair) == 2:
+            for key in sorted(INTENTIONAL_WITH_DIFFERENCES):
+                if pair[0].get(key) != pair[1].get(key):
+                    problems.append(f"{label}: the install and its retry set {key} differently:"
+                                    f" {pair[0].get(key)!r}, {pair[1].get(key)!r}")
     for name, left, right in zip(("install", "retry"), devops_with, mga_with):
         for key in sorted(set(left) | set(right)):
             if key in INTENTIONAL_WITH_DIFFERENCES:
