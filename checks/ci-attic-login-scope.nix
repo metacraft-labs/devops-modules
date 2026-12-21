@@ -1,0 +1,97 @@
+_: {
+  # t_ci_attic_login_scope: scripts/ci/check_attic_login_scope.py refuses an
+  # `attic login` whose client configuration, which holds the token, could
+  # outlive the job: every Attic client command of a script that logs in must
+  # set XDG_CONFIG_HOME to a private directory under RUNNER_TEMP or one an
+  # EXIT trap removes, and such a script must not name a netrc or an Attic
+  # configuration under $HOME. This repository's workflows and actions pass.
+  #
+  # REDs: each refused shape in the fixtures is named, and five mutations of
+  # the real files, each undoing one site, are each refused. GREENs: the
+  # accepted forms, and the repository.
+  perSystem =
+    { pkgs, ... }:
+    let
+      py = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
+      checker = ../scripts/ci/check_attic_login_scope.py;
+      fixtures = ../scripts/tests/fixtures/attic-login-scope;
+      github = ../.github;
+      modules = ../modules;
+    in
+    {
+      checks.t_ci_attic_login_scope =
+        pkgs.runCommand "t_ci_attic_login_scope" { nativeBuildInputs = [ py ]; }
+          ''
+            set -euo pipefail
+            fail() { echo "[t_ci_attic_login_scope][FAIL] $1" >&2; exit 1; }
+            scan() { python3 ${checker} "$@"; }
+
+            if scan ${fixtures}/red-login.yml > red.out 2> red.err; then
+              cat red.out red.err >&2; fail "red-login.yml was NOT refused"
+            fi
+            cat red.err
+            for want in "ALS1 ${fixtures}/red-login.yml: step \`plain-login\` runs \`attic login\`" \
+              "ALS1 ${fixtures}/red-login.yml: step \`array-without-config\` runs \`attic login\`" \
+              "ALS1 ${fixtures}/red-login.yml: step \`home-config\` runs \`attic login\`" \
+              "ALS1 ${fixtures}/red-login.yml: step \`kept-tmp-config\` runs \`attic login\`" \
+              "ALS2 ${fixtures}/red-login.yml: step \`push-without-config\` runs \`attic push\`" \
+              "ALS3 ${fixtures}/red-login.yml: step \`home-netrc\` handles the Attic token"; do
+              grep -qF -- "$want" red.err || fail "red-login.yml: not refused: $want"
+            done
+            [ "$(grep -c '^ALS' red.err)" = 6 ] || fail "red-login.yml: expected 6 findings"
+            scan ${fixtures}/green-login.yml || fail "green-login.yml was wrongly refused"
+
+            cp -r ${github} github
+            cp -r ${modules} modules
+            chmod -R u+w github modules
+            scan github modules || fail "the repository's workflows and actions were refused"
+
+            # Each mutation undoes one site and must be refused, once per
+            # Attic client command it leaves unscoped.
+            mutate() {
+              local name=$1 count=$2 file=$3 from=$4 to=$5 want=$6
+              rm -rf "m-$name"; mkdir "m-$name"; cp -r github modules "m-$name/"
+              python3 - "m-$name/$file" "$from" "$to" <<'PY'
+            import sys
+            path, old, new = sys.argv[1:]
+            text = open(path).read()
+            assert text.count(old) == 1, (path, text.count(old), old)
+            open(path, "w").write(text.replace(old, new))
+            PY
+              if scan "m-$name/github" "m-$name/modules" > "m-$name.out" 2> "m-$name.err"; then
+                fail "mutation $name was NOT refused"
+              fi
+              grep -qF -- "$want" "m-$name.err" || { cat "m-$name.err" >&2; fail "mutation $name: not refused: $want"; }
+              [ "$(grep -c '^ALS' "m-$name.err")" = "$count" ] || { cat "m-$name.err" >&2; fail "mutation $name: expected $count findings"; }
+            }
+            mutate setup-nix 2 github/setup-nix/action.yml \
+              'attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)' 'attic-client -c attic)' \
+              "step \`Start Attic watch-store\` runs \`attic login\`"
+            mutate check-push 2 github/workflows/reusable-flake-checks-ci-matrix.yml \
+              'attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)' 'attic-client -c attic)' \
+              "step \`Push check outputs to the Attic cache\` runs \`attic login\`"
+            mutate deployment-login 1 github/workflows/reusable-flake-checks-ci-matrix.yml \
+              'env XDG_CONFIG_HOME="$attic_config" nix shell nixpkgs#attic-client' 'nix shell nixpkgs#attic-client' \
+              "runs \`attic login\`"
+            mutate deployment-netrc 1 github/workflows/reusable-flake-checks-ci-matrix.yml \
+              'nix_netrc="''${MCL_JOB_CREDENTIALS_DIR:-$attic_config}/netrc"' 'nix_netrc="$HOME/.config/nix/netrc"' \
+              "names \`\$HOME/.config/nix/netrc\` under \$HOME"
+            mutate flake-outputs-push 1 modules/attic-push-flake-outputs/action.yml \
+              'XDG_CONFIG_HOME="$attic_config" attic push' 'attic push' \
+              "step \`Push flake outputs to Attic\` runs \`attic push\`"
+
+            # mcl-devops runs `attic push` with the configuration the login
+            # wrote, so it must be given the same XDG_CONFIG_HOME.
+            python3 - github/workflows/reusable-flake-checks-ci-matrix.yml <<'PY'
+            import sys
+            text = open(sys.argv[1]).read()
+            want = (
+                'env XDG_CONFIG_HOME="$attic_config" \\\n'
+                "              ''${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} -- cache push-closure"
+            )
+            assert want in text, "mcl-devops cache push-closure runs without the step's Attic configuration"
+            PY
+            touch $out
+          '';
+    };
+}

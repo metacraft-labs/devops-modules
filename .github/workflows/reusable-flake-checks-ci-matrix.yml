@@ -1598,7 +1598,16 @@ jobs:
           fi
           endpoint="${endpoint%/}/"
 
-          attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+          # `attic login` writes the token into the client's configuration.
+          # It goes into a directory of this step under RUNNER_TEMP, removed
+          # when the step ends, not into $HOME, which a persistent runner
+          # keeps between jobs. It is set for the client alone, not for Nix.
+          if ! attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")"; then
+            echo "::warning title=Check cache push failed::could not create a private Attic configuration directory; continuing"
+            exit 0
+          fi
+          trap 'rm -rf "$attic_config"' EXIT
+          attic=(nix shell --accept-flake-config nixpkgs#attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)
           if ! "${attic[@]}" login --set-default ci-checks "$endpoint" "$ATTIC_TOKEN" >/dev/null; then
             echo "::warning title=Check cache push failed::attic login failed; continuing"
             exit 0
@@ -1647,6 +1656,17 @@ jobs:
           set -u -o pipefail
 
           mkdir -p .result
+
+          # `attic login` writes the token into the client's configuration,
+          # $XDG_CONFIG_HOME/attic/config.toml, and mcl-devops runs `attic
+          # push` with it. Both get a directory of this step under
+          # RUNNER_TEMP, removed when the step ends, not $HOME, which a
+          # persistent runner keeps between jobs. Nix reads its own user
+          # configuration from the same XDG_CONFIG_HOME, so the nix.conf
+          # setup-nix wrote is linked in.
+          attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")" || exit 1
+          trap 'rm -rf "$attic_config"' EXIT
+          ln -s "${XDG_CONFIG_HOME:-$HOME/.config}/nix" "$attic_config/nix"
 
           trim_csv_value() {
             local value="$1"
@@ -1748,8 +1768,9 @@ jobs:
               return 1
             fi
 
-            nix_netrc="$HOME/.config/nix/netrc"
-            mkdir -p "${nix_netrc%/*}"
+            # The netrc setup-nix points Nix at for this job, under
+            # RUNNER_TEMP; never one in $HOME, which outlives the job.
+            nix_netrc="${MCL_JOB_CREDENTIALS_DIR:-$attic_config}/netrc"
             touch "$nix_netrc"
             chmod 0600 "$nix_netrc"
 
@@ -1798,7 +1819,7 @@ jobs:
                 fi
                 attic_endpoint="${attic_endpoint%/}/"
                 if ! run_backend_command "$backend" "$required" "attic login" \
-                  nix shell nixpkgs#attic-client -c \
+                  env XDG_CONFIG_HOME="$attic_config" nix shell nixpkgs#attic-client -c \
                     attic login --set-default deployment "$attic_endpoint" "$ATTIC_TOKEN"
                 then
                   continue
@@ -1849,6 +1870,7 @@ jobs:
             fi
 
             if ! run_backend_command "$backend" "$required" "cache push and substitute probe" \
+              env XDG_CONFIG_HOME="$attic_config" \
               ${{ needs.compute-mcl-ref.outputs.mcl_flake_cmd }} -- cache push-closure \
               --backend "$backend" \
               --cache "$cache" \
