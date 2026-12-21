@@ -70,7 +70,6 @@ TOKEN_RE = re.compile(
     r"(?<![\w.-])secrets\s*\.\s*ATTIC_TOKEN\b|(?<![\w.-])secrets\s*\[\s*'ATTIC_TOKEN'\s*\]",
     re.IGNORECASE,
 )
-EXPRESSION_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 # A use of the `secrets` context; group 1 is what follows it.
 SECRETS_USE_RE = re.compile(r"(?<![\w.-])secrets\b(\s*(?:\.\s*[A-Za-z_][\w-]*|\[\s*'[^']*'\s*\]))?", re.IGNORECASE)
@@ -97,11 +96,39 @@ def names_token(node):
     return any(TOKEN_RE.search(text) for text in strings(node))
 
 
+def expression_bodies(text):
+    """Every `${{ }}` body in `text`. A `}}` inside a string literal does not
+    end the expression: `format('}}{0}', toJSON(secrets))` is one expression,
+    and a split at the first `}}` would leave `toJSON(secrets)` outside it.
+    Literals are single-quoted, with `''` for a quote. An expression left open
+    runs to the end of the text."""
+    bodies = []
+    start = text.find("${{")
+    while start >= 0:
+        i = start + 3
+        quoted = False
+        while i < len(text):
+            if quoted:
+                if text[i] == "'":
+                    if text[i + 1 : i + 2] == "'":
+                        i += 2
+                        continue
+                    quoted = False
+            elif text[i] == "'":
+                quoted = True
+            elif text.startswith("}}", i):
+                break
+            i += 1
+        bodies.append(text[start + 3 : i])
+        start = text.find("${{", i + 2)
+    return bodies
+
+
 def expressions(node, key=None):
     """The expression texts in `node`: every `${{ }}` body, and an `if:`
     value written without one."""
     if isinstance(node, str):
-        bodies = EXPRESSION_RE.findall(node)
+        bodies = expression_bodies(node)
         if key == "if" and "${{" not in node:
             bodies.append(node)
         yield from bodies

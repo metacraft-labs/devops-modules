@@ -58,7 +58,7 @@ _: {
               "job \`unguarded-conditional\` can see secrets.ATTIC_TOKEN and its environment is an expression" \
               "job \`expression-guarded\` can see secrets.ATTIC_TOKEN and its environment is an expression" \
               "job \`expression-name\` can see secrets.ATTIC_TOKEN and its environment is an expression"
-            red red-secret-forms.yml 9 \
+            red red-secret-forms.yml 11 \
               "APT1 $fx/red-secret-forms.yml: job \`lower-case-name\`" \
               "APT1 $fx/red-secret-forms.yml: job \`mixed-case-context\`" \
               "APT1 $fx/red-secret-forms.yml: job \`mixed-case-index\`" \
@@ -67,7 +67,9 @@ _: {
               "APT4 $fx/red-secret-forms.yml: job \`to-json\`" \
               "APT4 $fx/red-secret-forms.yml: job \`from-json-to-json\`" \
               "APT4 $fx/red-secret-forms.yml: job \`bare-object\`" \
-              "APT4 $fx/red-secret-forms.yml: job \`in-if\`"
+              "APT4 $fx/red-secret-forms.yml: job \`in-if\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`quoted-close\`" \
+              "APT4 $fx/red-secret-forms.yml: job \`quoted-close-escaped-quote\`"
             red red-secret-forms-env.yml 1 "APT4 $fx/red-secret-forms-env.yml: the workflow \`env\`"
 
             for green in green-push-only.yml green-job-if-gated.yml green-reusable-gated.yml green-guarded-caller.yml \
