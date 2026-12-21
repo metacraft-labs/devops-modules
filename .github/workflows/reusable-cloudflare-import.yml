@@ -75,7 +75,7 @@ on:
         description: 'Read-only Attic token so the private substituter in vars.SUBSTITUTERS authenticates. Read access is all this workflow uses.'
         required: false
       ATTIC_TOKEN:
-        description: 'Fallback Attic token when ATTIC_PULL_TOKEN is not provided (read access only).'
+        description: 'Unused: never read. Accepted so callers that still pass it stay valid. Pass ATTIC_PULL_TOKEN; without it the private cache is not used.'
         required: false
       AGENIX_CI_PRIVATE_KEY:
         required: true
@@ -109,7 +109,7 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -168,7 +168,7 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -332,7 +332,7 @@ jobs:
           # Read-only: no `attic-cache` is passed, so the action's
           # watch-store/upload step stays gated off (setup-nix
           # action.yml requires BOTH attic-token and attic-cache).
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           nix-github-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}

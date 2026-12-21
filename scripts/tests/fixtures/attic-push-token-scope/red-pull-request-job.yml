@@ -1,0 +1,11 @@
+# RED: the push token in a job that runs on pull requests.
+on:
+  pull_request:
+    branches: [dev]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: attic push cache ./result
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}

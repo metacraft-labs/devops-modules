@@ -231,12 +231,12 @@ on:
       ATTIC_PULL_TOKEN:
         description: >-
           Read-only Attic token for the private substituters in
-          vars.SUBSTITUTERS. Without it (or ATTIC_TOKEN) Nix reads a private
+          vars.SUBSTITUTERS. Without it Nix reads a private
           cache anonymously, gets 401, skips it, and builds every path only it
           holds from source.
         required: false
       ATTIC_TOKEN:
-        description: 'Fallback Attic token when ATTIC_PULL_TOKEN is not provided (read access is all this workflow uses).'
+        description: 'Unused: never read. Accepted so callers that still pass it stay valid. Pass ATTIC_PULL_TOKEN; without it the private cache is not used.'
         required: false
 
 permissions:
@@ -352,7 +352,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
           # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
 
@@ -645,7 +645,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
           # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
 
@@ -1303,7 +1303,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
           # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
 
@@ -1822,7 +1822,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           # Read-only: written to the netrc Nix uses for the private cache.
           # No attic-cache is set, so nothing is pushed.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           substituter-preflight: ${{ inputs.substituter_preflight }}
           fallback: ${{ inputs.nix_fallback }}
 

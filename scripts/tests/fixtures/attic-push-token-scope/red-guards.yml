@@ -1,0 +1,32 @@
+# RED: each job's guard fails to pin both a push and a protected ref.
+on: [push, pull_request]
+jobs:
+  disjunction:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  unprotected-ref:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/feature' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  ref-only:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  glob-list:
+    if: github.event_name == 'push' && contains(fromJSON('["refs/heads/dev","refs/heads/release/x"]'), github.ref)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  step-guard-only:
+    runs-on: ubuntu-latest
+    steps:
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        run: echo "${{ secrets.ATTIC_TOKEN }}" > /dev/null
+  all-secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '${{ toJSON(secrets) }}' > /dev/null
