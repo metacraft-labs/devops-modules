@@ -5,6 +5,7 @@
     ./ci-nix-diff-gc-roots.nix
     ./encrypted-s3-artifact.nix
     ./desktop-vms
+    ./desktop-vms/no-network-display.nix
     ./deployment-docs.nix
     ./dev-certificates-minting.nix
     ./deployment-cache.nix

@@ -57,8 +57,8 @@
   <source network="default"/>
   <model type="virtio"/>
 </interface>
-    <graphics type="spice" port="5900" autoport="yes" listen="127.0.0.1">
-  <listen type="address" address="127.0.0.1"/>
+    <graphics type="spice">
+  <listen type="none"/>
   <image compression="auto_glz"/>
   <streaming mode="filter"/>
   <gl enable="no"/>
