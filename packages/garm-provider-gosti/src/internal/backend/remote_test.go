@@ -46,6 +46,8 @@ type fakeServe struct {
 	// to execArgv) so a test can prove the rendered bootstrap crosses the wire.
 	execUserData []string
 	exitCode     int
+	// exitCodes, when set, answers the next execs in order before exitCode.
+	exitCodes []int
 }
 
 func (f *fakeServe) handler() http.Handler {
@@ -89,7 +91,11 @@ func (f *fakeServe) handler() http.Handler {
 		}
 		writeEv(map[string]any{"v": "1", "type": "log", "line": "line-a " + strings.Join(req.Argv, " ")})
 		writeEv(map[string]any{"v": "1", "type": "log", "line": "line-b"})
-		writeEv(map[string]any{"v": "1", "type": "exit", "code": f.exitCode})
+		code := f.exitCode
+		if len(f.exitCodes) > 0 {
+			code, f.exitCodes = f.exitCodes[0], f.exitCodes[1:]
+		}
+		writeEv(map[string]any{"v": "1", "type": "exit", "code": code})
 	})
 	return mux
 }
