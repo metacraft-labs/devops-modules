@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: 'JSON-encoded runner class (single-name self-hosted class, e.g. "eph-linux-x64")'
+        description: 'JSON-encoded runs-on capability label set, e.g. ["self-hosted", "linux", "x64"]'
         default: '["self-hosted", "linux", "x64"]'
         required: false
         type: string
