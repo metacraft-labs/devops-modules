@@ -4,7 +4,10 @@ _: {
   # outlive the job: every Attic client command of a script that logs in must
   # set XDG_CONFIG_HOME to a private directory under RUNNER_TEMP or one an
   # EXIT trap removes, and such a script must not name a netrc or an Attic
-  # configuration under $HOME. This repository's workflows and actions pass.
+  # configuration under $HOME, other than to read it. Shell scripts are
+  # checked like `run:` steps, including a client run through an `attic`
+  # wrapper function or a variable. This repository's workflows, actions and
+  # scripts pass.
   #
   # REDs: each refused shape in the fixtures is named, and five mutations of
   # the real files, each undoing one site, are each refused. GREENs: the
@@ -17,6 +20,7 @@ _: {
       fixtures = ../scripts/tests/fixtures/attic-login-scope;
       github = ../.github;
       modules = ../modules;
+      scripts = ../scripts;
     in
     {
       checks.t_ci_attic_login_scope =
@@ -41,10 +45,25 @@ _: {
             [ "$(grep -c '^ALS' red.err)" = 6 ] || fail "red-login.yml: expected 6 findings"
             scan ${fixtures}/green-login.yml || fail "green-login.yml was wrongly refused"
 
+            # Shell scripts: each RED file is refused once, with its code.
+            for red in red-script-function:ALS1 red-script-scalar:ALS1 red-script-export-home:ALS1 \
+              red-script-home-netrc:ALS3; do
+              name=''${red%%:*} code=''${red#*:}
+              if scan ${fixtures}/$name.sh > "$name.out" 2> "$name.err"; then
+                fail "$name.sh was NOT refused"
+              fi
+              grep -qF -- "$code ${fixtures}/$name.sh: the script" "$name.err" || { cat "$name.err" >&2; fail "$name.sh: not refused with $code"; }
+              [ "$(grep -c '^ALS' "$name.err")" = 1 ] || { cat "$name.err" >&2; fail "$name.sh: expected 1 finding"; }
+            done
+            for green in green-script.sh green-script-exported.sh; do
+              scan ${fixtures}/$green || fail "$green was wrongly refused"
+            done
+
             cp -r ${github} github
             cp -r ${modules} modules
-            chmod -R u+w github modules
-            scan github modules || fail "the repository's workflows and actions were refused"
+            cp -r ${scripts} scripts
+            chmod -R u+w github modules scripts
+            scan github modules scripts || fail "the repository's workflows, actions and scripts were refused"
 
             # Each mutation undoes one site and must be refused, once per
             # Attic client command it leaves unscoped.
@@ -75,7 +94,7 @@ _: {
               "runs \`attic login\`"
             mutate deployment-netrc 1 github/workflows/reusable-flake-checks-ci-matrix.yml \
               'nix_netrc="''${MCL_JOB_CREDENTIALS_DIR:-$attic_config}/netrc"' 'nix_netrc="$HOME/.config/nix/netrc"' \
-              "names \`\$HOME/.config/nix/netrc\` under \$HOME"
+              "writes \`\$HOME/.config/nix/netrc\` under \$HOME"
             mutate flake-outputs-push 1 modules/attic-push-flake-outputs/action.yml \
               'XDG_CONFIG_HOME="$attic_config" attic push' 'attic push' \
               "step \`Push flake outputs to Attic\` runs \`attic push\`"
