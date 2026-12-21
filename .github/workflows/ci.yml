@@ -413,16 +413,17 @@ jobs:
         }
 
   # The `just act lint` step builds `ci-image` and runs the lint workflow inside
-  # it via `act`, i.e. it needs nested Docker. Every `eph-linux-x64` container
-  # now provides it: the runner-image consolidation folded the retired
-  # `gosti-nested` provider's capability into the single `gosti` provider
-  # and `gosti-linux-runner` image (nested Docker + nested KVM), so the separate
-  # `eph-linux-x64-nested` class is a transitional alias for the same container
-  # and carries no extra capability.
+  # it via `act`, i.e. it needs nested Docker. The ephemeral GARM capability
+  # pools provide it and advertise it as `nested`; they are also the pools that
+  # carry `ephemeral`. The single-name `eph-linux-x64` and
+  # `eph-linux-x64-nested` classes are retired and no runner carries them, so a
+  # job that names one stays queued. checks/ci-runs-on-capability.nix holds
+  # this job to both labels.
+  # `nested`: the act step runs Docker inside the job's own container.
   test-act:
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
-    runs-on: eph-linux-x64
+    runs-on: [self-hosted, linux, x64, ephemeral, nested]
     steps:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
