@@ -606,6 +606,10 @@ and [secret-rotation methodology](../../docs/GitHub-Secret-Rotation.md).
   into a private temp dir, never onto the command line. Select with `--secret`,
   `--group`, `--all`, or `--set SET` (data-driven: matches the manifest secret's
   `sets` field — no hardcoded credential sets).
+  An organization secret with `visibility = "selected"` names its repositories
+  in `selectedRepositories` (gh's `--repos` takes names); one that selects no
+  repository renders with `--no-repos-selected`. Tested offline by
+  [`tests/test-secrets-render-org-visibility.sh`](./tests/test-secrets-render-org-visibility.sh).
 - **`github-secret-rotation-intake`** — creates/verifies the `.age` replacement
   files for rotation; never writes to GitHub, never prints values.
 - **`github-secret-rotation-plan`** / **`github-secret-consumer-matrix`** —
