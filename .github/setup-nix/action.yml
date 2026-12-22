@@ -750,7 +750,7 @@ runs:
         rm -rf "$cache_dir"/gitv3 "$cache_dir"/tarballs
 
     - name: Restore/Save Nix Store GHA Cache
-      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7 (= v7.0.2)
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       if: ${{ fromJSON(inputs.use-nix-cache || 'false') }}
       with:
         primary-key: ${{ inputs.nix-cache-key }}
