@@ -138,6 +138,8 @@
           hugepages = cfg.hugepages.enable;
           sharedFolders = vmCfg.sharedFolders;
           display = vmCfg.display;
+          displayListen = vmCfg.displayListen;
+          displaySocketPath = displaySocketPath name;
           videoModel = vmCfg.videoModel;
           videoRam = vmCfg.videoRam;
           videoVram = vmCfg.videoVram;
@@ -160,6 +162,10 @@
           # IOMMU address width limit for GPU passthrough
           maxPhysAddrBits = cfg.gpuPassthrough.maxPhysAddrBits;
         };
+
+      displaySocketPath = name: "${cfg.displaySocket.directory}/${name}.sock";
+      socketVMs = filterAttrs (_: vmCfg: vmCfg.displayListen == "socket") enabledVMs;
+      loopbackVMs = filterAttrs (_: vmCfg: vmCfg.displayListen == "loopback") enabledVMs;
 
       # Write domain XML to a file
       vmDomainXmlFile = name: vmCfg: pkgs.writeText "${name}-domain.xml" (generateVmXml name vmCfg);
@@ -358,6 +364,28 @@
                   (requires additional Looking Glass setup on host and guest)
 
                 Reference: https://looking-glass.io/
+              '';
+            };
+
+            displayListen = mkOption {
+              type = types.enum [
+                "none"
+                "socket"
+                "loopback"
+              ];
+              default = "none";
+              description = ''
+                Where the VM's graphical console listens.
+
+                - none: no listener at all. Connect through libvirt:
+                  virt-manager, or `virt-viewer --connect qemu:///system --attach <vm>`.
+                - socket: a UNIX socket at `displaySocket.directory`/<vm>.sock,
+                  readable and writable by `displaySocket.group` only. For
+                  clients that connect themselves, such as the Looking Glass
+                  client (`spice:host=<socket path> spice:port=0`).
+                - loopback: TCP on 127.0.0.1 with an automatic port (5900+).
+                  Every local user and process can connect to it, so it is an
+                  explicit exception and evaluation warns about it.
               '';
             };
 
@@ -666,10 +694,11 @@
         firewallPorts = {
           spice = mkOption {
             type = types.bool;
-            default = true;
+            default = false;
             description = ''
-              Open firewall ports for SPICE connections (5900-5999).
-              Enable if you need remote access to VM displays.
+              Deprecated and without effect. VM consoles never listen on a
+              network address (see `vms.<name>.displayListen`), so there is
+              no port to open; setting this only produces a warning.
             '';
           };
 
@@ -677,8 +706,26 @@
             type = types.bool;
             default = false;
             description = ''
-              Open firewall ports for VNC connections (5900-5999).
-              Usually not needed if using SPICE.
+              Deprecated and without effect, like `firewallPorts.spice`.
+            '';
+          };
+        };
+
+        displaySocket = {
+          directory = mkOption {
+            type = types.str;
+            default = "/run/libvirt-display";
+            description = ''
+              Directory for the consoles of VMs with `displayListen = "socket"`.
+              Created root-owned, mode 0750, group `displaySocket.group`.
+            '';
+          };
+          group = mkOption {
+            type = types.str;
+            default = "libvirtd";
+            description = ''
+              Group allowed to connect to socket consoles. Each socket is set
+              to 0660 root:<group> when its VM starts.
             '';
           };
         };
@@ -946,14 +993,38 @@
           };
         })
 
-        # Firewall configuration
-        (mkIf (cfg.firewallPorts.spice || cfg.firewallPorts.vnc) {
-          networking.firewall.allowedTCPPortRanges = [
-            {
-              from = 5900;
-              to = 5999;
-            } # SPICE/VNC port range
+        # Consoles never listen on a network address, so no firewall port
+        # is opened for them. The old switches only warn.
+        {
+          warnings =
+            lib.optional (cfg.firewallPorts.spice || cfg.firewallPorts.vnc)
+              "virtualisation.desktopVMs.firewallPorts.{spice,vnc} no longer opens any port: VM consoles do not listen on a network address. Remove the setting."
+            ++ mapAttrsToList (
+              name: _:
+              "virtualisation.desktopVMs.vms.${name}.displayListen = \"loopback\": its console listens on 127.0.0.1, where any local user or process can connect to it."
+            ) loopbackVMs;
+        }
+
+        # UNIX-socket consoles: a root-owned directory the group can enter,
+        # and each socket handed to the group when its VM starts (QEMU creates
+        # it with its own umask).
+        (mkIf (socketVMs != { }) {
+          systemd.tmpfiles.rules = [
+            "d ${cfg.displaySocket.directory} 0750 root ${cfg.displaySocket.group} -"
           ];
+          virtualisation.libvirtd.hooks.qemu.desktop-vms-display-socket =
+            pkgs.writeShellScript "desktop-vms-display-socket" ''
+              case "$1" in
+                ${concatStringsSep "|" (lib.attrNames socketVMs)}) ;;
+                *) exit 0 ;;
+              esac
+              [ "$2" = started ] || exit 0
+              sock=${cfg.displaySocket.directory}/"$1".sock
+              for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 0.5; done
+              [ -S "$sock" ] || exit 0
+              ${pkgs.coreutils}/bin/chown root:${cfg.displaySocket.group} "$sock"
+              ${pkgs.coreutils}/bin/chmod 0660 "$sock"
+            '';
         })
 
         # VirtIO-FS configuration (when any VM has shared folders)

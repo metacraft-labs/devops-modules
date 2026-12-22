@@ -163,7 +163,6 @@ func buildDomainXML(args CreateArgs, metaInner, configDriveISO string) string {
       <source network='%s'/>
       <model type='virtio'/>
     </interface>
-    <graphics type='vnc' port='-1'/>
     <video>
       <model type='qxl'/>
     </video>
