@@ -7,6 +7,12 @@ name: 'Cloudflare Import (reusable)'
 # <config>` target that renders terraform/<config>/default.nix into
 # .result/terraform/<config>/config.tf.json, plus a committed
 # terraform/<config>/import-ids.json and .terraform.lock.hcl.
+#
+# The caller selects this file with a literal
+# metacraft-labs/devops-modules/...@<ref> value, which GitHub resolves to
+# job.workflow_sha for every called job. Each job checks that commit out,
+# verifies it, and runs Setup Nix from it, so Setup Nix comes from the same
+# commit as this file rather than from a branch.
 
 on:
   workflow_call:
@@ -42,10 +48,14 @@ on:
         type: string
         required: true
       nixos_modules_ref:
-        description: 'nixos-modules ref providing the shared import tooling'
+        description: >-
+          devops-modules commit providing the shared import tooling. Empty (the
+          default) means the commit this workflow was called at
+          (job.workflow_sha), so the tooling and Setup Nix come from the same
+          commit the caller pinned.
         type: string
         required: false
-        default: 'dev'
+        default: ''
       runner:
         description: 'JSON-encoded runner labels (infra exemption)'
         type: string
@@ -99,11 +109,85 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ inputs.nixos_modules_ref != '' && inputs.nixos_modules_ref || job.workflow_sha }}
           path: .ci/nixos-modules
 
+      - name: Checkout called workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .mcl/reusable-cloudflare-import
+          persist-credentials: false
+
+      - name: Verify called workflow source
+        shell: bash
+        env:
+          EXPECTED_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$EXPECTED_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Called workflow repository identity is empty or malformed."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Called workflow SHA is not a full lowercase commit SHA."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
+            echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
+            echo "::error::Called workflow source is not a standalone Git checkout."
+            exit 1
+          fi
+
+          actual_sha="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')"
+          if [ "$actual_sha" != "$EXPECTED_WORKFLOW_SHA" ]; then
+            echo "::error::Called workflow checkout is at $actual_sha, expected $EXPECTED_WORKFLOW_SHA."
+            exit 1
+          fi
+
+          expected_remote="${EXPECTED_WORKFLOW_SERVER_URL}/${EXPECTED_WORKFLOW_REPOSITORY}"
+          actual_remote="$(git -C "$WORKFLOW_SOURCE" remote get-url origin)"
+          actual_remote="${actual_remote%.git}"
+          if [ "$actual_remote" != "$expected_remote" ]; then
+            echo "::error::Called workflow checkout remote is $actual_remote, expected $expected_remote."
+            exit 1
+          fi
+
+          if [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow checkout is not clean."
+            exit 1
+          fi
+
+          setup_file_count=0
+          while IFS= read -r -d '' setup_path; do
+            setup_file="$WORKFLOW_SOURCE/$setup_path"
+            if [ ! -f "$setup_file" ] || [ -L "$setup_file" ]; then
+              echo "::error::Called workflow Setup Nix source is missing or is not a regular file: $setup_path"
+              exit 1
+            fi
+            expected_blob="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify "${EXPECTED_WORKFLOW_SHA}:${setup_path}")"
+            actual_blob="$(git -C "$WORKFLOW_SOURCE" hash-object --no-filters -- "$setup_file")"
+            if [ "$actual_blob" != "$expected_blob" ]; then
+              echo "::error::Called workflow Setup Nix source differs from $EXPECTED_WORKFLOW_SHA: $setup_path"
+              exit 1
+            fi
+            ((setup_file_count += 1))
+          done < <(git -C "$WORKFLOW_SOURCE" ls-tree -r --name-only -z "$EXPECTED_WORKFLOW_SHA" -- .github/setup-nix)
+          if [ "$setup_file_count" -eq 0 ]; then
+            echo "::error::Called workflow commit contains no Setup Nix action source."
+            exit 1
+          fi
+
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: ./.mcl/reusable-cloudflare-import/.github/setup-nix
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -158,11 +242,85 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ inputs.nixos_modules_ref != '' && inputs.nixos_modules_ref || job.workflow_sha }}
           path: .ci/nixos-modules
 
+      - name: Checkout called workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .mcl/reusable-cloudflare-import
+          persist-credentials: false
+
+      - name: Verify called workflow source
+        shell: bash
+        env:
+          EXPECTED_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$EXPECTED_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Called workflow repository identity is empty or malformed."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Called workflow SHA is not a full lowercase commit SHA."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
+            echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
+            echo "::error::Called workflow source is not a standalone Git checkout."
+            exit 1
+          fi
+
+          actual_sha="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')"
+          if [ "$actual_sha" != "$EXPECTED_WORKFLOW_SHA" ]; then
+            echo "::error::Called workflow checkout is at $actual_sha, expected $EXPECTED_WORKFLOW_SHA."
+            exit 1
+          fi
+
+          expected_remote="${EXPECTED_WORKFLOW_SERVER_URL}/${EXPECTED_WORKFLOW_REPOSITORY}"
+          actual_remote="$(git -C "$WORKFLOW_SOURCE" remote get-url origin)"
+          actual_remote="${actual_remote%.git}"
+          if [ "$actual_remote" != "$expected_remote" ]; then
+            echo "::error::Called workflow checkout remote is $actual_remote, expected $expected_remote."
+            exit 1
+          fi
+
+          if [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow checkout is not clean."
+            exit 1
+          fi
+
+          setup_file_count=0
+          while IFS= read -r -d '' setup_path; do
+            setup_file="$WORKFLOW_SOURCE/$setup_path"
+            if [ ! -f "$setup_file" ] || [ -L "$setup_file" ]; then
+              echo "::error::Called workflow Setup Nix source is missing or is not a regular file: $setup_path"
+              exit 1
+            fi
+            expected_blob="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify "${EXPECTED_WORKFLOW_SHA}:${setup_path}")"
+            actual_blob="$(git -C "$WORKFLOW_SOURCE" hash-object --no-filters -- "$setup_file")"
+            if [ "$actual_blob" != "$expected_blob" ]; then
+              echo "::error::Called workflow Setup Nix source differs from $EXPECTED_WORKFLOW_SHA: $setup_path"
+              exit 1
+            fi
+            ((setup_file_count += 1))
+          done < <(git -C "$WORKFLOW_SOURCE" ls-tree -r --name-only -z "$EXPECTED_WORKFLOW_SHA" -- .github/setup-nix)
+          if [ "$setup_file_count" -eq 0 ]; then
+            echo "::error::Called workflow commit contains no Setup Nix action source."
+            exit 1
+          fi
+
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: ./.mcl/reusable-cloudflare-import/.github/setup-nix
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
@@ -322,11 +480,85 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: metacraft-labs/devops-modules
-          ref: ${{ inputs.nixos_modules_ref }}
+          ref: ${{ inputs.nixos_modules_ref != '' && inputs.nixos_modules_ref || job.workflow_sha }}
           path: .ci/nixos-modules
 
+      - name: Checkout called workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .mcl/reusable-cloudflare-import
+          persist-credentials: false
+
+      - name: Verify called workflow source
+        shell: bash
+        env:
+          EXPECTED_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$EXPECTED_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Called workflow repository identity is empty or malformed."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Called workflow SHA is not a full lowercase commit SHA."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
+            echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
+            echo "::error::Called workflow source is not a standalone Git checkout."
+            exit 1
+          fi
+
+          actual_sha="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify 'HEAD^{commit}')"
+          if [ "$actual_sha" != "$EXPECTED_WORKFLOW_SHA" ]; then
+            echo "::error::Called workflow checkout is at $actual_sha, expected $EXPECTED_WORKFLOW_SHA."
+            exit 1
+          fi
+
+          expected_remote="${EXPECTED_WORKFLOW_SERVER_URL}/${EXPECTED_WORKFLOW_REPOSITORY}"
+          actual_remote="$(git -C "$WORKFLOW_SOURCE" remote get-url origin)"
+          actual_remote="${actual_remote%.git}"
+          if [ "$actual_remote" != "$expected_remote" ]; then
+            echo "::error::Called workflow checkout remote is $actual_remote, expected $expected_remote."
+            exit 1
+          fi
+
+          if [ -n "$(git -C "$WORKFLOW_SOURCE" status --porcelain=v1 --untracked-files=all)" ]; then
+            echo "::error::Called workflow checkout is not clean."
+            exit 1
+          fi
+
+          setup_file_count=0
+          while IFS= read -r -d '' setup_path; do
+            setup_file="$WORKFLOW_SOURCE/$setup_path"
+            if [ ! -f "$setup_file" ] || [ -L "$setup_file" ]; then
+              echo "::error::Called workflow Setup Nix source is missing or is not a regular file: $setup_path"
+              exit 1
+            fi
+            expected_blob="$(git -C "$WORKFLOW_SOURCE" rev-parse --verify "${EXPECTED_WORKFLOW_SHA}:${setup_path}")"
+            actual_blob="$(git -C "$WORKFLOW_SOURCE" hash-object --no-filters -- "$setup_file")"
+            if [ "$actual_blob" != "$expected_blob" ]; then
+              echo "::error::Called workflow Setup Nix source differs from $EXPECTED_WORKFLOW_SHA: $setup_path"
+              exit 1
+            fi
+            ((setup_file_count += 1))
+          done < <(git -C "$WORKFLOW_SOURCE" ls-tree -r --name-only -z "$EXPECTED_WORKFLOW_SHA" -- .github/setup-nix)
+          if [ "$setup_file_count" -eq 0 ]; then
+            echo "::error::Called workflow commit contains no Setup Nix action source."
+            exit 1
+          fi
+
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: ./.mcl/reusable-cloudflare-import/.github/setup-nix
         with:
           push-to-cache: false
           # Read-only: no `attic-cache` is passed, so the action's
