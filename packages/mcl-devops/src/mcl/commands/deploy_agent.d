@@ -192,6 +192,51 @@ Nullable!JSONValue loadAgentStatus(string stateDir, string target)
     return path.exists ? Nullable!JSONValue(path.readText.parseJSON) : Nullable!JSONValue.init;
 }
 
+// The sequence in the last recorded agent status, or 0 when there is none or
+// it cannot be read. Used where the agent records a failure that says nothing
+// about which manifest the host is on, so that failure does not erase it.
+ulong lastKnownSequence(string stateDir, string target)
+{
+    try
+    {
+        auto status = loadAgentStatus(stateDir, target);
+        if (status.isNull || status.get.type != JSONType.object)
+            return 0;
+        auto sequence = "sequence" in status.get.object;
+        return sequence is null || sequence.type != JSONType.integer || sequence.integer < 0
+            ? 0
+            : sequence.integer.to!ulong;
+    }
+    catch (Exception)
+    {
+        return 0;
+    }
+}
+
+// Whether the saved agent status already records success for exactly this
+// deployment and sequence. False when there is none or it cannot be read.
+bool statusRecordsSuccess(string stateDir, string target, string deploymentId, ulong sequence)
+{
+    try
+    {
+        auto status = loadAgentStatus(stateDir, target);
+        if (status.isNull || status.get.type != JSONType.object)
+            return false;
+        auto object = status.get.object;
+        auto state = "currentState" in object;
+        auto id = "deploymentId" in object;
+        auto observed = "sequence" in object;
+        return state !is null && state.type == JSONType.string && state.str == "succeeded"
+            && id !is null && id.type == JSONType.string && id.str == deploymentId
+            && observed !is null && observed.type == JSONType.integer
+            && observed.integer >= 0 && observed.integer.to!ulong == sequence;
+    }
+    catch (Exception)
+    {
+        return false;
+    }
+}
+
 ulong statusAttempts(
     Nullable!JSONValue status,
     string deploymentId,
@@ -420,7 +465,8 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     }
     catch (Exception e)
     {
-        auto status = writeAgentStatus(args.stateDir, args.target, "", 0, "failed", 0,
+        auto status = writeAgentStatus(args.stateDir, args.target, "",
+            lastKnownSequence(args.stateDir, args.target), "failed", 0,
             args.maxAttempts, true, e.msg, "source_read_failed");
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 1;
@@ -563,9 +609,18 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         && !loadIncompleteSwitchMarker(args.stateDir, args.target).isNull;
     if (isDurableLatest && isConverged(args.stateDir, manifest) && !switchMayBeIncomplete)
     {
-        auto status = agentStatusJson(args.target, deploymentId, sequence,
-            "succeeded", previousAttempts, args.maxAttempts, false,
-            "Deployment already converged.");
+        // A replay over a status that already records this success stays a
+        // byte-exact no-op. Any other saved status (a failure from an earlier
+        // run, say) is replaced: the status file is what the host reports, so
+        // it must not outlive a successful run. Still under the state lock
+        // taken at the top of this function.
+        auto status = statusRecordsSuccess(args.stateDir, args.target, deploymentId, sequence)
+            ? agentStatusJson(args.target, deploymentId, sequence,
+                "succeeded", previousAttempts, args.maxAttempts, false,
+                "Deployment already converged.")
+            : writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+                "succeeded", previousAttempts, args.maxAttempts, false,
+                "Deployment already converged.");
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 0;
     }
@@ -1419,6 +1474,122 @@ unittest
     assert(status["currentState"].str == "failed");
     assert(status["retryable"].boolean is true);
     assert(status["errorCode"].str == "source_read_failed");
+}
+
+@("test_deploy_agent_converged_shortcut_persists_succeeded_over_stale_failure")
+unittest
+{
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-converged-persists");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto manifestPath = base ~ ".manifest.json";
+    auto eventLog = base ~ ".events.jsonl";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath, eventLog])
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "stable-deployment-id",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 11,
+        desiredSystemPath: "/nix/store/11111111111111111111111111111111-system",
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = [manifestPath];
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.eventLog = eventLog;
+    args.maxAttempts = 1;
+    args.dryRun = true;
+
+    uint mutations;
+    ProcessResult fatalRun(string[] command)
+    {
+        mutations++;
+        return ProcessResult(99, "", "unexpected mutating command");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        return ProcessResult(0, "{}", "");
+    }
+    auto deps = DeployAgentDependencies(runProcess: &fatalRun, queryProcess: &fakeQuery);
+
+    assert(deployAgentImpl(args, deps) == 0);
+    auto convergedEvents = eventLog.readText;
+
+    // A transient source-read failure between converged runs leaves this
+    // record behind (the shape of the failure path before it kept the last
+    // known sequence).
+    writeAgentStatus(stateDir, "target", "", 0, "failed", 0, args.maxAttempts, true,
+        "manifest fetch timed out", "source_read_failed");
+
+    // The next run takes the converged shortcut. The status it reports must
+    // also be the status on disk, or the stale failure outlives every
+    // successful run until the next real deployment.
+    assert(deployAgentImpl(args, deps) == 0);
+    auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+    assert(status["currentState"].str == "succeeded", status.toString);
+    assert(status["deploymentId"].str == "stable-deployment-id");
+    assert(status["sequence"].integer == 11);
+    assert(status["retryable"].boolean is false);
+    assert("errorCode" !in status.object);
+    assert(eventLog.readText == convergedEvents);
+    assert(mutations == 0);
+
+    // Once the success is on disk, a further replay is a byte-exact no-op again.
+    auto repairedStatus = agentStatusPath(stateDir, "target").readText;
+    assert(deployAgentImpl(args, deps) == 0);
+    assert(agentStatusPath(stateDir, "target").readText == repairedStatus);
+    assert(eventLog.readText == convergedEvents);
+    assert(mutations == 0);
+}
+
+@("test_deploy_agent_source_read_failure_keeps_last_known_sequence")
+unittest
+{
+    auto stateDir = uniqueDeployStateTestPath("deploy-agent-source-read-sequence");
+    scope(exit) if (stateDir.exists) stateDir.rmdirRecurse;
+
+    writeAgentStatus(stateDir, "target", "stable-deployment-id", 11, "succeeded", 0, 3,
+        false, "Deployment already converged.");
+
+    ProcessResult failingFetch(string[] command)
+    {
+        return ProcessResult(28, "", "curl: (28) Operation timed out");
+    }
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = ["https://cache.example.test/mcl-deployments/target/latest.json"];
+    args.trustedManifestPublicKey = "ssh-ed25519 test-key";
+    args.stateDir = stateDir;
+    args.maxAttempts = 3;
+
+    assert(deployAgentImpl(args, DeployAgentDependencies(
+        fetchProcess: &failingFetch,
+    )) == 1);
+
+    // The failure is recorded, but the sequence the agent last saw is kept:
+    // a timeout says nothing about which manifest the host is on.
+    auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+    assert(status["currentState"].str == "failed");
+    assert(status["errorCode"].str == "source_read_failed");
+    assert(status["sequence"].integer == 11, status.toString);
 }
 
 @("test_deploy_agent_bounds_failed_apply_retries")
