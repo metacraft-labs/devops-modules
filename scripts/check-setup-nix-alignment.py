@@ -27,6 +27,9 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
      installer, run it with continue-on-error, revert a failed attempt with
      install-nix-resilience.sh recover and install once more, with the same
      installer-action version; the script and its suite are byte-identical.
+     For a ref pinned to a commit sha (`@<sha> # <tag>`) the version
+     compared is the tag in the comment. The review that sets a sha pin
+     verifies that the sha is the tag its comment names.
   4. The pinned Nix (metacraft-github-actions pins/nix.json): both download
      and verify the pinned tarball with pinned-nix.sh fetch before the
      install, hand it to the install and its retry as `nix-package-url`,
@@ -198,7 +201,8 @@ def preflight(action: str, label: str, problems: list[str]) -> str | None:
 
 # A ref may be pinned to a commit sha with its tag kept in a comment
 # (`uses: <action>@<40-hex sha> # <tag>`). The tag is the version compared;
-# the sha is compared too when both sides pin.
+# the sha is compared too when both sides pin. The review that sets a sha pin
+# verifies that the sha is the tag its comment names.
 INSTALLER_USES = re.compile(r"^      uses: (DeterminateSystems/nix-installer-action)@(\S+?)(?:\s+#\s*(\S+))?\s*$", re.M)
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 
