@@ -98,6 +98,7 @@
     ./pre-commit.nix
     ./git-hooks-reprobuild-handoff.nix
     ./git-hooks-explicit-install.nix
+    ./pre-commit-config-output.nix
     ./git-hooks-same-repo-git.nix
     ./secret-integration
     ./setup-nix-transfer-resilience.nix

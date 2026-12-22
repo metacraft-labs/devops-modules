@@ -221,6 +221,21 @@ in
                 '';
               };
 
+            # The generated configuration as a buildable output, so a checkout
+            # gets its commit-time hooks from ONE build, with no devShell to
+            # evaluate:
+            #
+            #     nix build .#pre-commit-config -o .pre-commit-config.yaml
+            #
+            # It is the derivation both shells link (`devShells.pre-commit`
+            # above, and upstream's installer inside
+            # `mcl.gitHooks.installationScript`), built from this flake's full
+            # `pre-commit.settings`: the standard set plus the consumer's own
+            # hooks and options. Not a copy, so it cannot drift from what the
+            # shells install; checks/pre-commit-config-output.nix asserts that
+            # byte for byte in this repository.
+            packages.pre-commit-config = config.pre-commit.settings.configFile;
+
             # impl: https://github.com/cachix/git-hooks.nix/blob/master/flake-module.nix
             pre-commit = {
               # Disable `checks` flake output
