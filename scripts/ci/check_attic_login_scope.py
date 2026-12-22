@@ -45,10 +45,21 @@ HOME_SECRET_RE = re.compile(r"(?:\$\{?HOME\b\}?|~)/[^\s\"';|)]*(?:netrc|\.config
 FUNCTION_RE = re.compile(r"^\s*(?:function\s+)?attic\s*\(\)\s*\{?\s*$")
 
 
+HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)(\w+)\2")
+
+
 def logical_lines(script):
-    """Lines with backslash continuations joined."""
-    out, cur = [], ""
+    """Lines with backslash continuations joined, without comments and
+    without the bodies of here-documents, which are text, not commands."""
+    out, cur, until = [], "", None
     for line in script.splitlines():
+        if until is not None:
+            if line.strip() == until:
+                until = None
+            continue
+        m = HEREDOC_RE.search(line)
+        if m and not line.lstrip().startswith("#"):
+            until = m.group(3)
         if line.rstrip().endswith("\\"):
             cur += line.rstrip()[:-1] + " "
             continue
@@ -151,7 +162,7 @@ def check_script(path, where, script, findings):
     lines = logical_lines(script)
     arrays, scalars = {}, set()
     for line in lines:
-        m = re.match(r"\s*(?:local\s+)?(\w+)=\((.*)\)\s*$", line)
+        m = re.match(r"\s*(?:(?:local|declare|typeset)\s+(?:-a\s+)?)?(\w+)=\((.*)\)\s*$", line)
         if m:
             arrays[m.group(1)] = m.group(2)
         m = re.match(r"\s*(?:local\s+)?(\w+)=(.*)$", line)

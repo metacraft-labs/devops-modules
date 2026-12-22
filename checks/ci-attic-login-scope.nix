@@ -55,6 +55,15 @@ _: {
               grep -qF -- "$code ${fixtures}/$name.sh: the script" "$name.err" || { cat "$name.err" >&2; fail "$name.sh: not refused with $code"; }
               [ "$(grep -c '^ALS' "$name.err")" = 1 ] || { cat "$name.err" >&2; fail "$name.sh: expected 1 finding"; }
             done
+            # A `local -a` client array left unscoped: one finding per command.
+            if scan ${fixtures}/red-script-local-array.sh > local-array.out 2> local-array.err; then
+              fail "red-script-local-array.sh was NOT refused"
+            fi
+            for want in "ALS1 ${fixtures}/red-script-local-array.sh: the script runs \`attic login\`" \
+              "ALS2 ${fixtures}/red-script-local-array.sh: the script runs \`attic push\`"; do
+              grep -qF -- "$want" local-array.err || { cat local-array.err >&2; fail "red-script-local-array.sh: not refused: $want"; }
+            done
+            [ "$(grep -c '^ALS' local-array.err)" = 2 ] || fail "red-script-local-array.sh: expected 2 findings"
             for green in green-script.sh green-script-exported.sh; do
               scan ${fixtures}/$green || fail "$green was wrongly refused"
             done
