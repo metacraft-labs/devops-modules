@@ -21,11 +21,12 @@ ALS2  another Attic client command, in a script that logs in, without it.
 ALS3  a script that logs in and names a netrc or an Attic configuration
       under $HOME, other than to read it: a variable holding such a path may
       only be tested (`-f`, `-e`, `-s`, `-r`) or read with `<`.
-ALS4  a here-document that no line closes.
+ALS4  a text here-document that no line closes.
 
-The body of a here-document is text and is not checked, unless the line that
-opens it names a shell (`sh`, `bash`, `ssh`, ...), which runs it. A here-string
-(`<<<`) and a shift inside `((...))` open no here-document.
+The body of a here-document is checked as commands, unless its command is
+`cat`, `tee` or `printf` writing to a file or the terminal: not inside `$(...)`,
+not piped on, and with no shell, `source`, `.` or `eval` after it on the line.
+A here-string (`<<<`) and a shift inside `((...))` open no here-document.
 
 A line that only prints (`echo`, `printf` to the terminal) is not a command
 of the client, so a hint that spells one out is not checked.
@@ -51,13 +52,18 @@ FUNCTION_RE = re.compile(r"^\s*(?:function\s+)?attic\s*\(\)\s*\{?\s*$")
 
 
 HEREDOC_OP_RE = re.compile(r"""<<(-?)[ \t]*\\?(['"]?)([\w.-]+)\2""")
-# A here-document fed to a shell is commands, not text.
-SHELL_FEED_RE = re.compile(r"(?:^|[\s;&|(/])(?:ba|da|z|k|mk)?sh\b|\bssh\b")
+# The only commands whose here-document is text: they copy it to a file or
+# the terminal. The body of any other here-document is checked as commands.
+TEXT_CONSUMERS = frozenset({"cat", "tee", "printf"})
+# After the operator: a shell, `source`, `.` or `eval` run what was written.
+RUNS_AFTER_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:(?:ba|da|z|k|mk)?sh|ssh|source|\.|eval)(?:\s|$)|\$\{?SHELL\b"
+)
 
 
 def heredoc_words(line, quote):
-    """The delimiters of the here-documents a line opens, and the quote left
-    open at its end. A here-string (`<<<`), a shift inside `((...))` or
+    """(delimiter, operator offset) of each here-document a line opens, and
+    the quote left open at its end. A here-string (`<<<`), a shift inside `((...))` or
     `$((...))`, a quoted `<<` and one after a comment open nothing. Anything
     unclear opens nothing, so the lines after it are checked as commands."""
     words, i, n = [], 0, len(line)
@@ -99,7 +105,7 @@ def heredoc_words(line, quote):
         elif line.startswith("<<", i):
             m = HEREDOC_OP_RE.match(line, i)
             if m:
-                words.append(m.group(3))
+                words.append((m.group(3), i))
                 i = m.end()
                 continue
             i += 2
@@ -108,12 +114,45 @@ def heredoc_words(line, quote):
     return words, quote
 
 
+def outside_quotes(text):
+    """`text` with quoted parts blanked, so their `|` or `$(` count for nothing."""
+    out, quote = [], None
+    for c in text:
+        if quote:
+            out.append(" ")
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+            out.append(" ")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def text_heredoc(line, at):
+    """Whether the here-document opened at offset `at` is text: its command
+    is `cat`, `tee` or `printf` (after any `NAME=value`), not inside `$(...)`
+    or backquotes, its output is not piped on, and nothing after it on the
+    line runs a shell, `source`, `.` or `eval`. Anything else is commands."""
+    before, after = line[:at], outside_quotes(line[at:])
+    if "$(" in before or "`" in before:
+        return False
+    if re.search(r"(?<!\|)\|(?!\|)", after) or RUNS_AFTER_RE.search(after):
+        return False
+    segment = re.split(r"\|\||&&|[;|({]|\b(?:then|do|else)\b", outside_quotes(before))[-1]
+    words = segment.split()
+    while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+        words.pop(0)
+    return bool(words) and words[0].rsplit("/", 1)[-1] in TEXT_CONSUMERS
+
+
 def logical_lines(script):
     """Lines with backslash continuations joined and comments dropped, and
     the delimiter of a here-document left open at the end of the script, or
-    None. The body of a here-document is text, not commands, and is dropped,
-    unless the line that opens it also names a shell (`sh`, `bash`, `ssh`,
-    ...), which runs the body. A here-document with no closing line is
+    None. The body of a here-document is checked as commands unless
+    `text_heredoc` shows it is text written to a file or the terminal; only
+    then is it dropped. A text here-document with no closing line is
     reported, and the lines after its opening line are checked as
     commands."""
     raw = script.splitlines()
@@ -125,9 +164,10 @@ def logical_lines(script):
                 if line.strip() == pending[0]:
                     pending.pop(0)
                 continue
-            words, quote = heredoc_words(line, quote)
-            if words and idx < scan_from and not SHELL_FEED_RE.search(line):
-                pending, opened_at = list(words), idx
+            ops, quote = heredoc_words(line, quote)
+            # Only text bodies are dropped; with two on one line, both must be.
+            if ops and idx < scan_from and all(text_heredoc(line, at) for _, at in ops):
+                pending, opened_at = [w for w, _ in ops], idx
             if line.rstrip().endswith("\\"):
                 cur += line.rstrip()[:-1] + " "
                 continue
