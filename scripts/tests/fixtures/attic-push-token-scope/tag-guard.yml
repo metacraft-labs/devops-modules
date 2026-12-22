@@ -1,0 +1,17 @@
+# A release-tag publisher. Accepted only with `--repo` naming a repository
+# whose prefix is listed in PROTECTED_TAG_PREFIXES, which `refs/tags/v` is
+# for metacraft-labs/reprobuild; refused for every other repository, and
+# the `broad-prefix` and `no-ref-protected` jobs are refused everywhere.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+jobs:
+  publish:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected }}
+    environment: attic-push
+    runs-on: ubuntu-latest
+    env:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+    steps:
+      - run: true

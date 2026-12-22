@@ -47,6 +47,25 @@ _: {
             red red-pull-request-job.yml 1 "job \`build\` can see secrets.ATTIC_TOKEN"
             red red-triggers.yml 1 "job \`unfiltered-push-and-dispatch\`"
             red red-tag-push.yml 1 "job \`release\`"
+
+            # Tag publishers: accepted only for a listed repository and prefix.
+            scan --repo metacraft-labs/reprobuild "$fx/tag-guard.yml" || fail "tag-guard.yml was refused for reprobuild"
+            for repo in example-org/example-repo example-org/reprobuild; do
+              if scan --repo "$repo" "$fx/tag-guard.yml" 2> tag-guard.err; then
+                fail "tag-guard.yml was accepted for $repo"
+              fi
+              grep -qF "job \`publish\` can see secrets.ATTIC_TOKEN" tag-guard.err || fail "tag-guard.yml: $repo: not refused"
+            done
+            if GITHUB_REPOSITORY= scan "$fx/tag-guard.yml" 2> /dev/null; then
+              fail "tag-guard.yml was accepted with no repository named"
+            fi
+            if scan --repo metacraft-labs/reprobuild "$fx/red-tag-guards.yml" 2> red-tag-guards.err; then
+              fail "red-tag-guards.yml was NOT refused"
+            fi
+            for want in "job \`broad-prefix\`" "job \`no-ref-protected\`"; do
+              grep -qF -- "$want" red-tag-guards.err || fail "red-tag-guards.yml: not refused: $want"
+            done
+            [ "$(grep -c '^APT' red-tag-guards.err)" = 2 ] || fail "red-tag-guards.yml: expected 2 findings"
             red red-guards.yml 8 "job \`disjunction\`" "job \`unprotected-ref\`" "job \`ref-only\`" \
               "job \`glob-list\`" "job \`step-guard-only\`" "job \`all-secrets\`" \
               "job \`no-ref-protected\`" "job \`negated-ref-protected\`"

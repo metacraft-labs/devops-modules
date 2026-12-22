@@ -57,6 +57,7 @@ default .github/workflows). Exit 1 on any finding.
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -64,6 +65,16 @@ from pathlib import Path
 import yaml
 
 PROTECTED_BRANCHES = frozenset({"dev", "agents", "main", "live"})
+# The repositories that publish from a release tag, and the one prefix each
+# may publish from. A tag guard is accepted only here, only for that prefix,
+# and, like a branch guard, only together with github.ref_protected, which a
+# tag ruleset over the prefix makes true. Every other tag is refused.
+PROTECTED_TAG_PREFIXES = {
+    "metacraft-labs/reprobuild": frozenset({"refs/tags/v"}),
+    "agent-harbor/agent-harbor": frozenset({"refs/tags/v"}),
+}
+# The repository being checked (`--repo owner/name`, else GITHUB_REPOSITORY).
+REPOSITORY = ""
 PUSH_ENVIRONMENT = "attic-push"
 
 TOKEN_RE = re.compile(
@@ -76,6 +87,7 @@ SECRETS_USE_RE = re.compile(r"(?<![\w.-])secrets\b(\s*(?:\.\s*[A-Za-z_][\w-]*|\[
 REF_PROTECTED_RE = re.compile(r"^(github\.ref_protected|github\.ref_protected\s*==\s*true)$")
 EVENT_PUSH_RE = re.compile(r"^(github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$")
 REF_EQ_RE = re.compile(r"^(?:github\.ref\s*==\s*'([^']*)'|'([^']*)'\s*==\s*github\.ref)$")
+STARTS_WITH_RE = re.compile(r"^startsWith\(\s*github\.ref\s*,\s*'([^']*)'\s*\)$")
 CONTAINS_RE = re.compile(r"^contains\(\s*fromJSON\(\s*'(\[.*\])'\s*\)\s*,\s*github\.ref\s*\)$")
 GUARDED_MAPPING_RE = re.compile(r"^(.*)&&\s*secrets\s*\.\s*ATTIC_TOKEN\s*\|\|\s*''$", re.IGNORECASE)
 
@@ -210,7 +222,13 @@ def pins_protected_ref(term):
         return bool(refs) and all(isinstance(r, str) and protected_ref(r) for r in refs)
     alternatives = split_top(term, "||")
     for alt in alternatives:
-        m = REF_EQ_RE.match(strip_parens(alt))
+        alt = strip_parens(alt)
+        m = STARTS_WITH_RE.match(alt)
+        if m:
+            if m.group(1) not in PROTECTED_TAG_PREFIXES.get(REPOSITORY, ()):
+                return False
+            continue
+        m = REF_EQ_RE.match(alt)
         if not m or not protected_ref(m.group(1) or m.group(2)):
             return False
     return True
@@ -378,6 +396,13 @@ def check_file(path, findings, notes):
 
 
 def main(argv):
+    global REPOSITORY
+    REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "")
+    if argv[:1] == ["--repo"]:
+        if len(argv) < 2:
+            print("usage: check_attic_push_token_scope.py [--repo owner/name] [PATH ...]", file=sys.stderr)
+            return 2
+        REPOSITORY, argv = argv[1], argv[2:]
     paths = [Path(p) for p in argv] or [Path(".github/workflows")]
     files = []
     for p in paths:
