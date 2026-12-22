@@ -4,7 +4,17 @@ _: {
   # outlive the job: every Attic client command of a script that logs in must
   # set XDG_CONFIG_HOME to a private directory under RUNNER_TEMP or one an
   # EXIT trap removes, and such a script must not name a netrc or an Attic
-  # configuration under $HOME. This repository's workflows and actions pass.
+  # configuration under $HOME, other than to read it. Shell scripts are
+  # checked like `run:` steps, including a client run through an `attic`
+  # wrapper function or a variable. This repository's workflows, actions and
+  # scripts pass.
+  #
+  # The body of a here-document is checked as commands, unless the line that
+  # opens it hands it to `cat`, `tee` or `printf` as text, written to a file
+  # or the terminal: not piped on, not read by a command substitution, and
+  # with no shell, `source`, `.` or `eval` after it on that line. A
+  # here-string or a shift opens none, and a text here-document that no line
+  # closes is refused (ALS4) and the rest of the script checked.
   #
   # REDs: each refused shape in the fixtures is named, and five mutations of
   # the real files, each undoing one site, are each refused. GREENs: the
@@ -17,6 +27,7 @@ _: {
       fixtures = ../scripts/tests/fixtures/attic-login-scope;
       github = ../.github;
       modules = ../modules;
+      scripts = ../scripts;
     in
     {
       checks.t_ci_attic_login_scope =
@@ -41,10 +52,59 @@ _: {
             [ "$(grep -c '^ALS' red.err)" = 6 ] || fail "red-login.yml: expected 6 findings"
             scan ${fixtures}/green-login.yml || fail "green-login.yml was wrongly refused"
 
+            # Shell scripts: each RED file is refused once, with its code.
+            for red in red-script-function:ALS1 red-script-scalar:ALS1 red-script-export-home:ALS1 \
+              red-script-home-netrc:ALS3 red-script-here-string:ALS1 \
+              red-script-shell-variable:ALS1 red-script-source-stdin:ALS1 \
+              red-script-dot-stdin:ALS1 red-script-eval:ALS1; do
+              name=''${red%%:*} code=''${red#*:}
+              if scan ${fixtures}/$name.sh > "$name.out" 2> "$name.err"; then
+                fail "$name.sh was NOT refused"
+              fi
+              grep -qF -- "$code ${fixtures}/$name.sh: the script" "$name.err" || { cat "$name.err" >&2; fail "$name.sh: not refused with $code"; }
+              [ "$(grep -c '^ALS' "$name.err")" = 1 ] || { cat "$name.err" >&2; fail "$name.sh: expected 1 finding"; }
+            done
+            # A `local -a` client array left unscoped: one finding per command.
+            if scan ${fixtures}/red-script-local-array.sh > local-array.out 2> local-array.err; then
+              fail "red-script-local-array.sh was NOT refused"
+            fi
+            for want in "ALS1 ${fixtures}/red-script-local-array.sh: the script runs \`attic login\`" \
+              "ALS2 ${fixtures}/red-script-local-array.sh: the script runs \`attic push\`"; do
+              grep -qF -- "$want" local-array.err || { cat local-array.err >&2; fail "red-script-local-array.sh: not refused: $want"; }
+            done
+            [ "$(grep -c '^ALS' local-array.err)" = 2 ] || fail "red-script-local-array.sh: expected 2 findings"
+            # Here-documents: a shift or a here-string opens none, one with no
+            # closing line is reported and the rest is checked, and one that is
+            # not handed to a text command is checked as commands (the four
+            # single-finding fixtures above: "$SHELL", `source /dev/stdin`,
+            # `. /dev/stdin` and `eval`).
+            reds() {
+              local name=$1 count=$2; shift 2
+              if scan ${fixtures}/$name.sh > "$name.out" 2> "$name.err"; then
+                fail "$name.sh was NOT refused"
+              fi
+              for want in "$@"; do
+                grep -qF -- "$want ${fixtures}/$name.sh: the script" "$name.err" || { cat "$name.err" >&2; fail "$name.sh: not refused: $want"; }
+              done
+              [ "$(grep -c '^ALS' "$name.err")" = "$count" ] || { cat "$name.err" >&2; fail "$name.sh: expected $count findings"; }
+            }
+            reds red-script-arithmetic 2 ALS1 ALS2
+            reds red-script-unterminated 2 ALS4 ALS1
+            grep -qF 'opens a here-document `<<USAGE` that no line closes' red-script-unterminated.err \
+              || fail "red-script-unterminated.sh: the open here-document is not named"
+            reds red-script-shell-heredoc 3 ALS1 ALS2
+            for cmd in push use; do
+              grep -qF "runs \`attic $cmd\`" red-script-shell-heredoc.err || fail "red-script-shell-heredoc.sh: attic $cmd not refused"
+            done
+            for green in green-script.sh green-script-exported.sh green-script-heredocs.sh; do
+              scan ${fixtures}/$green || fail "$green was wrongly refused"
+            done
+
             cp -r ${github} github
             cp -r ${modules} modules
-            chmod -R u+w github modules
-            scan github modules || fail "the repository's workflows and actions were refused"
+            cp -r ${scripts} scripts
+            chmod -R u+w github modules scripts
+            scan github modules scripts || fail "the repository's workflows, actions and scripts were refused"
 
             # Each mutation undoes one site and must be refused, once per
             # Attic client command it leaves unscoped.
@@ -75,7 +135,7 @@ _: {
               "runs \`attic login\`"
             mutate deployment-netrc 1 github/workflows/reusable-flake-checks-ci-matrix.yml \
               'nix_netrc="''${MCL_JOB_CREDENTIALS_DIR:-$attic_config}/netrc"' 'nix_netrc="$HOME/.config/nix/netrc"' \
-              "names \`\$HOME/.config/nix/netrc\` under \$HOME"
+              "writes \`\$HOME/.config/nix/netrc\` under \$HOME"
             mutate flake-outputs-push 1 modules/attic-push-flake-outputs/action.yml \
               'XDG_CONFIG_HOME="$attic_config" attic push' 'attic push' \
               "step \`Push flake outputs to Attic\` runs \`attic push\`"

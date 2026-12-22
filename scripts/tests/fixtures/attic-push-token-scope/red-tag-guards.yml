@@ -1,0 +1,22 @@
+# RED: tag guards refused whatever the repository: a prefix broader than the
+# listed one, and a listed prefix without github.ref_protected.
+on:
+  push:
+    tags: ['v*']
+jobs:
+  broad-prefix:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_protected }}
+    environment: attic-push
+    runs-on: ubuntu-latest
+    env:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+    steps:
+      - run: true
+  no-ref-protected:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    environment: attic-push
+    runs-on: ubuntu-latest
+    env:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+    steps:
+      - run: true
