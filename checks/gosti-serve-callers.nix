@@ -17,8 +17,9 @@ top@{ ... }:
   #     credential entirely;
   #   * `legacyToken = "on"` / `legacyTokenScope` render their flags;
   #   * no credential, a bad caller name, `on` without a token, `off` without
-  #     callers are refused at evaluation; callers + a legacy token under
-  #     `auto` evaluate with a warning (the daemon will refuse the token).
+  #     callers, and a caller token in the store (a store path or a Nix path)
+  #     are refused at evaluation; callers + a legacy token under `auto`, and
+  #     a legacy token in the store, evaluate with a warning.
   #
   # No mocks: real module evaluation.
   perSystem =
@@ -228,6 +229,28 @@ top@{ ... }:
         ++ lib.optional (
           !refusedWith evalLinux (legacy // { legacyToken = "off"; }) "accepts no"
         ) "legacyToken = off without callers was not refused"
+        ++ lib.optional (
+          !refusedWith evalLinux {
+            callers.garm = {
+              scope = "provider";
+              tokenFile = "${builtins.storeDir}/00000000000000000000000000000000-token";
+            };
+          } "outside the Nix"
+        ) "a caller token in the store was not refused"
+        ++ lib.optional (
+          !refusedWith evalLinux {
+            callers.garm = {
+              scope = "provider";
+              tokenFile = ./gosti-serve-callers.nix;
+            };
+          } "outside the Nix"
+        ) "a caller token given as a Nix path was not refused"
+        ++ lib.optional (
+          !lib.any (lib.hasInfix "world-readable store")
+            (evalLinux {
+              authTokenFile = "${builtins.storeDir}/00000000000000000000000000000000-token";
+            }).warnings
+        ) "a legacy token in the store did not warn"
         ++ lib.optional ((builtins.tryEval (
           builtins.deepSeq (words (evalLinux {
             callers.x = {

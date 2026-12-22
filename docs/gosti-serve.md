@@ -201,6 +201,12 @@ while no caller is configured, so setting `callers` without
 `legacyToken = "on"` cuts every client still using the old token (the module
 warns). `legacyTokenScope` narrows the legacy token during the migration.
 
+A `tokenFile` must be a file outside the Nix store (a decrypted agenix
+secret), given as a string: a Nix path or a store path is refused at
+evaluation, because the token would sit in the world-readable store. The
+same for `authTokenFile` is a warning, so configurations that evaluate
+today keep evaluating.
+
 With none of these options set the unit is unchanged, and a gosti without
 `--caller` keeps working. Setting any of them needs a gosti that has the
 flags.

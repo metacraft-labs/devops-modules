@@ -35,6 +35,11 @@ let
   validName = name: builtins.match "[a-z0-9][a-z0-9_-]{0,62}" name != null && name != "legacy";
 
   credName = name: "caller-${name}";
+
+  # A token given as a Nix path, or as a path in the store, is copied into (or
+  # already is in) the world-readable store: any local user can read it.
+  inStore = p: builtins.isPath p || lib.hasPrefix "${builtins.storeDir}/" (toString p);
+  storeTokenCallers = cfg: lib.attrNames (lib.filterAttrs (_: c: inStore c.tokenFile) cfg.callers);
 in
 {
   options = {
@@ -140,6 +145,15 @@ in
       '';
     }
     {
+      assertion = storeTokenCallers cfg == [ ];
+      message = ''
+        services.gosti-serve.callers: a tokenFile must be a file outside the Nix
+        store (a decrypted agenix secret), given as a string. A Nix path or a
+        store path puts the token in the world-readable store (callers:
+        ${lib.concatStringsSep ", " (storeTokenCallers cfg)}).
+      '';
+    }
+    {
       assertion = cfg.legacyToken != "on" || cfg.authTokenFile != null;
       message = ''
         services.gosti-serve.legacyToken = "on" needs authTokenFile: there is no
@@ -165,6 +179,13 @@ in
       legacyToken is "auto", so the daemon REFUSES the legacy token. If clients
       still use it, set services.gosti-serve.legacyToken = "on" until they have
       moved; otherwise drop authTokenFile.
+    ''
+    # A warning for the legacy token, which predates this check, so that a
+    # configuration that already evaluates keeps evaluating.
+    ++ lib.optional (cfg.authTokenFile != null && inStore cfg.authTokenFile) ''
+      services.gosti-serve.authTokenFile is a Nix path or a store path, so the
+      token is in the world-readable store. Point it at a file outside the
+      store (a decrypted agenix secret), given as a string.
     '';
 
   # The `serve` arguments, as a list of words. `callerPath name` is where the
