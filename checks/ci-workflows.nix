@@ -949,7 +949,11 @@
       checks.reusable-cloudflare-import-source-identity =
         pkgs.runCommand "reusable-cloudflare-import-source-identity"
           {
-            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+            # bash runs the verify step's own script against each nixos_modules_ref case.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
           }
           ''
             python3 ${../scripts/tests/test_reusable_cloudflare_import_source_identity.py} \
