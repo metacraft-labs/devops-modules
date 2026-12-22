@@ -127,6 +127,7 @@ jobs:
           EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
           EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
           WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+          NIXOS_MODULES_REF: ${{ inputs.nixos_modules_ref }}
         run: |
           set -euo pipefail
 
@@ -140,6 +141,12 @@ jobs:
           fi
           if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
             echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          # The import tooling runs from nixos_modules_ref when it is given, so it
+          # must name a commit: a branch, tag or short SHA can move under the run.
+          if [ -n "$NIXOS_MODULES_REF" ] && [[ ! "$NIXOS_MODULES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::nixos_modules_ref must be empty or a full 40-character lowercase commit SHA, not '${NIXOS_MODULES_REF//[^A-Za-z0-9._\/-]/?}'."
             exit 1
           fi
           if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
@@ -260,6 +267,7 @@ jobs:
           EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
           EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
           WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+          NIXOS_MODULES_REF: ${{ inputs.nixos_modules_ref }}
         run: |
           set -euo pipefail
 
@@ -273,6 +281,12 @@ jobs:
           fi
           if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
             echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          # The import tooling runs from nixos_modules_ref when it is given, so it
+          # must name a commit: a branch, tag or short SHA can move under the run.
+          if [ -n "$NIXOS_MODULES_REF" ] && [[ ! "$NIXOS_MODULES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::nixos_modules_ref must be empty or a full 40-character lowercase commit SHA, not '${NIXOS_MODULES_REF//[^A-Za-z0-9._\/-]/?}'."
             exit 1
           fi
           if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
@@ -498,6 +512,7 @@ jobs:
           EXPECTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
           EXPECTED_WORKFLOW_SERVER_URL: ${{ github.server_url }}
           WORKFLOW_SOURCE: ${{ github.workspace }}/.mcl/reusable-cloudflare-import
+          NIXOS_MODULES_REF: ${{ inputs.nixos_modules_ref }}
         run: |
           set -euo pipefail
 
@@ -511,6 +526,12 @@ jobs:
           fi
           if [[ ! "$EXPECTED_WORKFLOW_SERVER_URL" =~ ^https?://[^/]+$ ]]; then
             echo "::error::GitHub server URL is empty or malformed."
+            exit 1
+          fi
+          # The import tooling runs from nixos_modules_ref when it is given, so it
+          # must name a commit: a branch, tag or short SHA can move under the run.
+          if [ -n "$NIXOS_MODULES_REF" ] && [[ ! "$NIXOS_MODULES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::nixos_modules_ref must be empty or a full 40-character lowercase commit SHA, not '${NIXOS_MODULES_REF//[^A-Za-z0-9._\/-]/?}'."
             exit 1
           fi
           if [ ! -d "$WORKFLOW_SOURCE/.git" ]; then
