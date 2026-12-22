@@ -9,6 +9,10 @@ _: {
   # wrapper function or a variable. This repository's workflows, actions and
   # scripts pass.
   #
+  # The body of a here-document is text, unless the line that opens it names
+  # a shell; a here-string or a shift opens none, and a here-document that no
+  # line closes is refused (ALS4) and the rest of the script checked.
+  #
   # REDs: each refused shape in the fixtures is named, and five mutations of
   # the real files, each undoing one site, are each refused. GREENs: the
   # accepted forms, and the repository.
@@ -47,7 +51,7 @@ _: {
 
             # Shell scripts: each RED file is refused once, with its code.
             for red in red-script-function:ALS1 red-script-scalar:ALS1 red-script-export-home:ALS1 \
-              red-script-home-netrc:ALS3; do
+              red-script-home-netrc:ALS3 red-script-here-string:ALS1; do
               name=''${red%%:*} code=''${red#*:}
               if scan ${fixtures}/$name.sh > "$name.out" 2> "$name.err"; then
                 fail "$name.sh was NOT refused"
@@ -64,7 +68,28 @@ _: {
               grep -qF -- "$want" local-array.err || { cat local-array.err >&2; fail "red-script-local-array.sh: not refused: $want"; }
             done
             [ "$(grep -c '^ALS' local-array.err)" = 2 ] || fail "red-script-local-array.sh: expected 2 findings"
-            for green in green-script.sh green-script-exported.sh; do
+            # Here-documents: a shift or a here-string opens none, one with no
+            # closing line is reported and the rest is checked, and one fed to
+            # a shell is checked as commands.
+            reds() {
+              local name=$1 count=$2; shift 2
+              if scan ${fixtures}/$name.sh > "$name.out" 2> "$name.err"; then
+                fail "$name.sh was NOT refused"
+              fi
+              for want in "$@"; do
+                grep -qF -- "$want ${fixtures}/$name.sh: the script" "$name.err" || { cat "$name.err" >&2; fail "$name.sh: not refused: $want"; }
+              done
+              [ "$(grep -c '^ALS' "$name.err")" = "$count" ] || { cat "$name.err" >&2; fail "$name.sh: expected $count findings"; }
+            }
+            reds red-script-arithmetic 2 ALS1 ALS2
+            reds red-script-unterminated 2 ALS4 ALS1
+            grep -qF 'opens a here-document `<<USAGE` that no line closes' red-script-unterminated.err \
+              || fail "red-script-unterminated.sh: the open here-document is not named"
+            reds red-script-shell-heredoc 3 ALS1 ALS2
+            for cmd in push use; do
+              grep -qF "runs \`attic $cmd\`" red-script-shell-heredoc.err || fail "red-script-shell-heredoc.sh: attic $cmd not refused"
+            done
+            for green in green-script.sh green-script-exported.sh green-script-heredocs.sh; do
               scan ${fixtures}/$green || fail "$green was wrongly refused"
             done
 

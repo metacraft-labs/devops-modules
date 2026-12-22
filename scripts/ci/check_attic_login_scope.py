@@ -21,6 +21,11 @@ ALS2  another Attic client command, in a script that logs in, without it.
 ALS3  a script that logs in and names a netrc or an Attic configuration
       under $HOME, other than to read it: a variable holding such a path may
       only be tested (`-f`, `-e`, `-s`, `-r`) or read with `<`.
+ALS4  a here-document that no line closes.
+
+The body of a here-document is text and is not checked, unless the line that
+opens it names a shell (`sh`, `bash`, `ssh`, ...), which runs it. A here-string
+(`<<<`) and a shift inside `((...))` open no here-document.
 
 A line that only prints (`echo`, `printf` to the terminal) is not a command
 of the client, so a hint that spells one out is not checked.
@@ -45,29 +50,97 @@ HOME_SECRET_RE = re.compile(r"(?:\$\{?HOME\b\}?|~)/[^\s\"';|)]*(?:netrc|\.config
 FUNCTION_RE = re.compile(r"^\s*(?:function\s+)?attic\s*\(\)\s*\{?\s*$")
 
 
-HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)(\w+)\2")
+HEREDOC_OP_RE = re.compile(r"""<<(-?)[ \t]*\\?(['"]?)([\w.-]+)\2""")
+# A here-document fed to a shell is commands, not text.
+SHELL_FEED_RE = re.compile(r"(?:^|[\s;&|(/])(?:ba|da|z|k|mk)?sh\b|\bssh\b")
+
+
+def heredoc_words(line, quote):
+    """The delimiters of the here-documents a line opens, and the quote left
+    open at its end. A here-string (`<<<`), a shift inside `((...))` or
+    `$((...))`, a quoted `<<` and one after a comment open nothing. Anything
+    unclear opens nothing, so the lines after it are checked as commands."""
+    words, i, n = [], 0, len(line)
+    while i < n:
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in "'\"":
+            quote = c
+        elif c == "\\":
+            i += 2
+            continue
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            break
+        elif line.startswith("((", i) or line.startswith("$((", i):
+            i += 1 if c == "$" else 0
+            depth = 0
+            while i < n:
+                if line.startswith("((", i):
+                    depth += 1
+                    i += 2
+                elif line.startswith("))", i):
+                    depth -= 1
+                    i += 2
+                    if depth == 0:
+                        break
+                else:
+                    i += 1
+            continue
+        elif line.startswith("<<<", i):
+            i += 3
+            continue
+        elif line.startswith("<<", i):
+            m = HEREDOC_OP_RE.match(line, i)
+            if m:
+                words.append(m.group(3))
+                i = m.end()
+                continue
+            i += 2
+            continue
+        i += 1
+    return words, quote
 
 
 def logical_lines(script):
-    """Lines with backslash continuations joined, without comments and
-    without the bodies of here-documents, which are text, not commands."""
-    out, cur, until = [], "", None
-    for line in script.splitlines():
-        if until is not None:
-            if line.strip() == until:
-                until = None
+    """Lines with backslash continuations joined and comments dropped, and
+    the delimiter of a here-document left open at the end of the script, or
+    None. The body of a here-document is text, not commands, and is dropped,
+    unless the line that opens it also names a shell (`sh`, `bash`, `ssh`,
+    ...), which runs the body. A here-document with no closing line is
+    reported, and the lines after its opening line are checked as
+    commands."""
+    raw = script.splitlines()
+    scan_from = len(raw)  # past this index nothing is dropped as text
+    while True:
+        out, cur, quote, pending, opened_at = [], "", None, [], None
+        for idx, line in enumerate(raw):
+            if pending:
+                if line.strip() == pending[0]:
+                    pending.pop(0)
+                continue
+            words, quote = heredoc_words(line, quote)
+            if words and idx < scan_from and not SHELL_FEED_RE.search(line):
+                pending, opened_at = list(words), idx
+            if line.rstrip().endswith("\\"):
+                cur += line.rstrip()[:-1] + " "
+                continue
+            out.append(cur + line)
+            cur = ""
+        if cur:
+            out.append(cur)
+        if pending and scan_from > opened_at:
+            # Unterminated: check the rest as commands, and report it.
+            scan_from, unterminated = opened_at, pending[0]
             continue
-        m = HEREDOC_RE.search(line)
-        if m and not line.lstrip().startswith("#"):
-            until = m.group(3)
-        if line.rstrip().endswith("\\"):
-            cur += line.rstrip()[:-1] + " "
-            continue
-        out.append(cur + line)
-        cur = ""
-    if cur:
-        out.append(cur)
-    return [l for l in out if not l.lstrip().startswith("#")]
+        lines = [l for l in out if not l.lstrip().startswith("#")]
+        return lines, (unterminated if scan_from < len(raw) else None)
 
 
 def scoped_dirs(lines):
@@ -159,7 +232,12 @@ def home_path_written(lines):
 
 
 def check_script(path, where, script, findings):
-    lines = logical_lines(script)
+    lines, unterminated = logical_lines(script)
+    if unterminated is not None:
+        findings.append(
+            f"ALS4 {path}: {where} opens a here-document `<<{unterminated}` that no line "
+            f"closes, so where its text ends is unclear; the lines after it are checked as commands"
+        )
     arrays, scalars = {}, set()
     for line in lines:
         m = re.match(r"\s*(?:(?:local|declare|typeset)\s+(?:-a\s+)?)?(\w+)=\((.*)\)\s*$", line)
