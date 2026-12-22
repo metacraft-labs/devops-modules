@@ -180,9 +180,16 @@ until curl -s -o /dev/null "$STATE_URL/api/v1/controller-info"; do sleep 1; done
 
 # ---- 2. init + App creds + org + scale set --------------------------------
 info "init GARM + wire the App + org + scale set"
+# The admin password reaches garm-cli in a 0600 file, never on argv, where
+# any local user could read it (scripts/ci/check_garm_password_argv.py).
+# --password-file needs a garm-cli built from cloudbase/garm 982e361b or
+# later; this flake's garm package is.
+admin_pw_file="$(mktemp)"
+printf '%s\n' 'M4-e2e-Adm!n-pw-2026-xZ' > "$admin_pw_file"
 sudo "$GARM_CLI_BIN" init --name m4-gate --url "$STATE_URL" \
   --username admin --email e2e@example.com --full-name "M4 gate" \
-  --password 'M4-e2e-Adm!n-pw-2026-xZ' >/dev/null
+  --password-file "$admin_pw_file" >/dev/null
+rm -f "$admin_pw_file"
 sudo "$GARM_CLI_BIN" github credentials add --name mcl-app --endpoint github.com \
   --auth-type app --app-id "$APP_ID" --app-installation-id "$INSTALLATION_ID" \
   --private-key-path "$APP_PEM" >/dev/null

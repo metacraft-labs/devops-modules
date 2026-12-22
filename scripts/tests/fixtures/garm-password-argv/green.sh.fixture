@@ -1,0 +1,10 @@
+# GREEN: every line here is accepted.
+# A comment may name garm-cli profile login --password "$pw" as history.
+garm-cli profile login reconcile --username admin --password-file "$CREDENTIALS_DIRECTORY/pw"
+garm-cli init --name gate --url "$u" --username admin --password-file "$f"
+printf '%s\n' "$pw" | garm-cli profile login --username admin
+mkdir -p "$HOME/.local/share/garm-cli"
+cli="${garmPackage}/bin/garm-cli"
+printf '%s' "$token" | tart login ghcr.io --username "$u" --password-stdin
+case "$1" in --password) echo refused ;; esac # garm-argv-gate: allow
+sudo -u garm garm admin password-reset --config /var/lib/garm/config.toml --new-password-file /dev/stdin admin < "$pw_file"

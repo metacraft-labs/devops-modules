@@ -1,0 +1,4 @@
+# RED: the flag on a continuation line of a garm-cli init.
+"$GARM_CLI_BIN" init --name gate --url "$STATE_URL" \
+  --username admin --email gate@example.com \
+  --password "$admin_pw" >/dev/null

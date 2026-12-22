@@ -1,0 +1,6 @@
+# RED: the command split over adjacent Python string literals.
+node.succeed(
+    "sudo -u garm env HOME=/var/lib/garm garm-cli init "
+    "--name reconcile --url http://127.0.0.1:9997 "
+    f"--username admin --email admin@example.com --password '{pw}'"
+)

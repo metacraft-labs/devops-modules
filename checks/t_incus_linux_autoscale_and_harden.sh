@@ -379,9 +379,16 @@ info "PASS: /metrics served ($(echo "$metrics_body" | grep -c '^garm_') garm_* s
 # 3. init + App creds + org + scale set.
 # =========================================================================
 info "init GARM + wire the App + org + scale set (max-runners=$MAX_RUNNERS, min-idle=0)"
+# The admin password reaches garm-cli in a 0600 file, never on argv, where
+# any local user could read it (scripts/ci/check_garm_password_argv.py).
+# --password-file needs a garm-cli built from cloudbase/garm 982e361b or
+# later; this flake's garm package is.
+admin_pw_file="$(mktemp)"
+printf '%s\n' 'IM4-e2e-Adm!n-pw-2026-xZ' > "$admin_pw_file"
 garm-cli init --name im4-gate --url "$STATE_URL" \
   --username admin --email im4@example.com --full-name "IM4 gate" \
-  --password 'IM4-e2e-Adm!n-pw-2026-xZ' >/dev/null
+  --password-file "$admin_pw_file" >/dev/null
+rm -f "$admin_pw_file"
 garm-cli github credentials add --name mcl-app --endpoint github.com \
   --description "IM4 autoscale+harden gate App creds" \
   --auth-type app --app-id "$APP_ID" --app-installation-id "$INSTALLATION_ID" \
