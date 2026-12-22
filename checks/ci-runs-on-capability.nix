@@ -163,6 +163,48 @@
             lint ${workflowsDir}/reusable-*.yml \
               || fail "a nixos-modules reusable workflow has an over-constrained static runs-on"
 
+            # ---- 3. ci.yml test-act asks for an ephemeral nested-capable pool ---
+            # The act step needs nested Docker. Only the ephemeral pools offer
+            # it (`nested`), and only they carry `ephemeral`. A bare RC4 triple
+            # or a retired single-name class must not satisfy this.
+            echo "[t_ci_runs_on_capability] ci.yml test-act runs-on includes ephemeral and nested"
+            cat > test_act_runs_on.py <<'PY'
+            import json, sys, yaml
+
+            REQUIRED = ["self-hosted", "linux", "x64", "ephemeral", "nested"]
+
+            def problems(runs_on):
+                labels = [runs_on] if isinstance(runs_on, str) else runs_on
+                if not isinstance(labels, list) or not all(isinstance(l, str) for l in labels):
+                    return [f"runs-on is not a label list: {runs_on!r}"]
+                missing = [l for l in REQUIRED if l not in labels]
+                return [f"runs-on {labels} lacks {missing}"] if missing else []
+
+            if sys.argv[1] == "--runs-on":
+                found = problems(json.loads(sys.argv[2]))
+            else:
+                wf = yaml.safe_load(open(sys.argv[1]))
+                found = problems(wf["jobs"]["test-act"].get("runs-on"))
+            for line in found:
+                print(f"test-act: {line}", file=sys.stderr)
+            sys.exit(1 if found else 0)
+            PY
+            python3 test_act_runs_on.py ${workflowsDir}/ci.yml \
+              || fail "ci.yml test-act runs-on must include ephemeral and nested"
+            python3 test_act_runs_on.py --runs-on '["self-hosted","linux","x64","ephemeral","nested"]' \
+              || fail "the required label set itself was refused"
+            red() { # name runs-on-json -> must be refused, naming the missing label
+              if python3 test_act_runs_on.py --runs-on "$2" 2>red.err; then
+                fail "RED '$1' ($2) was accepted"
+              fi
+              grep -q "lacks" red.err || { cat red.err >&2; fail "RED '$1' was refused for the wrong reason"; }
+              echo "[ok] RED $1 refused: $(cat red.err)"
+            }
+            red "bare RC4 triple" '["self-hosted","linux","x64"]'
+            red "retired single-name class" '"eph-linux-x64"'
+            red "ephemeral missing" '["self-hosted","linux","x64","nested"]'
+            red "nested missing" '["self-hosted","linux","x64","ephemeral"]'
+
             echo "[t_ci_runs_on_capability][PASS] reusable runs-on are minimal label sets; lint fires on too-narrow, passes minimal; matrix routes right"
             touch $out
           '';
