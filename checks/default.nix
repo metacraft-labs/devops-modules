@@ -77,6 +77,7 @@
     ./gosti-serve-darwin-posture.nix
     ./gosti-serve-identity.nix
     ./gosti-serve-runquota-classes.nix
+    ./gosti-serve-callers.nix
     ./gosti-serve-migrate-state.nix
     ./gosti-serve-survives-incus-blip.nix
     ./gosti-serve-win-libvirt.nix

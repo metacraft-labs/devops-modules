@@ -106,6 +106,10 @@
       # into a root-run periodic job.
       healthProbeURL = "http://${cfg.listenAddress}:${toString cfg.port}/v1/info";
 
+      # Named callers (`--caller`), shared with the Linux module. launchd has
+      # no LoadCredential, so each caller's token file is passed as is.
+      callersLib = import ./callers.nix lib;
+
       # launchd's own `/nix/store` race. On nix-darwin `/nix` is a separate
       # APFS volume that `org.nixos.darwin-store` mounts DURING boot, while
       # every `RunAtLoad` daemon is spawned at the same time. A job whose
@@ -421,7 +425,7 @@
       };
     in
     {
-      options.services.gosti-serve = {
+      options.services.gosti-serve = callersLib.options // {
         enable = mkEnableOption ''
           the `gosti serve` remoting daemon on darwin (launchd) — an
           authenticated network front-end exposing this host's VM/container
@@ -483,7 +487,12 @@
             Passed to the daemon via `--auth-token-file`. launchd has no
             `LoadCredential`, so the daemon reads this path directly; it must be
             readable by {option}`user` (root by default). Required when
-            {option}`enable` is true.
+            {option}`enable` is true and {option}`callers` is empty.
+
+            This is the LEGACY single token (the caller `legacy`); prefer one
+            token per client in {option}`callers` (each read directly, like
+            this one). Whether it is still accepted once callers exist is
+            {option}`legacyToken`.
           '';
         };
 
@@ -807,17 +816,13 @@
       };
 
       config = mkIf cfg.enable {
-        assertions = [
+        # A credential (the legacy token or a caller) is required; see
+        # callers.nix.
+        warnings = callersLib.warnings cfg;
+        assertions = callersLib.assertions cfg ++ [
           {
             assertion = pkgs.stdenv.hostPlatform.isDarwin;
             message = "services.gosti-serve (darwin) is only valid on a nix-darwin host.";
-          }
-          {
-            assertion = cfg.authTokenFile != null;
-            message = ''
-              services.gosti-serve.authTokenFile must be set — the daemon
-              refuses to start without a bearer token (an agenix secret path).
-            '';
           }
           {
             assertion = cfg.listenAddress != "0.0.0.0" && cfg.listenAddress != "::";
@@ -867,8 +872,14 @@
                 "${cfg.listenAddress}:${toString cfg.port}"
                 "--backend"
                 cfg.backend
+              ]
+              # The legacy token, when there is one. Same position as before,
+              # so a job without callers is byte-identical.
+              ++ optionals (cfg.authTokenFile != null) [
                 "--auth-token-file"
                 (toString cfg.authTokenFile)
+              ]
+              ++ [
                 "--port-file"
                 portFile
               ]
@@ -899,6 +910,9 @@
                 "--exec-deadline-sec"
                 (toString cfg.execDeadlineSec)
               ]
+              # Named callers (each token file read directly) and the
+              # legacy-token mode. Nothing when unset.
+              ++ callersLib.args cfg (name: toString cfg.callers.${name}.tokenFile)
             );
 
             EnvironmentVariables = {
