@@ -942,6 +942,21 @@
             touch "$out"
           '';
 
+      # reusable-cloudflare-import.yml runs only code fixed by a commit: every
+      # remote action by full commit, Setup Nix from the verified checkout of
+      # job.workflow_sha, and the import tooling defaulting to that commit. The
+      # test also refuses a branch, a tag or a missing check in that file.
+      checks.reusable-cloudflare-import-source-identity =
+        pkgs.runCommand "reusable-cloudflare-import-source-identity"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_cloudflare_import_source_identity.py} \
+              ${../.github/workflows/reusable-cloudflare-import.yml}
+            touch "$out"
+          '';
+
       # Every reusable Terraform job sets a provider cache under $HOME and
       # minutes-long download retries before its first `tofu init`, and never
       # lets the cache bypass the lock-file hashes.
