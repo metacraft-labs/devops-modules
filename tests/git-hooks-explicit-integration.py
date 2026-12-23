@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='mcl-explicit-hooks-host-') as temp:
     env['HOOK_TEST_RAN'] = str(temp / 'native-ran')
     log = temp / 'repro-argv'
     witness = temp / 'repro-witness'
-    witness.write_text('#!' + sys.executable + '\nimport json,os,sys\n'
+    witness.write_text('#!' + sys.executable + ' -I\nimport json,os,sys\n'
                        + 'with open(' + repr(str(log)) + ',"a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
                        + 'os.execv(' + repr(str(repro)) + ',[' + repr(str(repro)) + ',*sys.argv[1:]])\n')
     witness.chmod(0o755)
