@@ -47,6 +47,7 @@
     ./garm-reconcile.nix
     ./garm-password-argv.nix
     ./garm-repo-entities.nix
+    ./garm-repo-entity-isolation.nix
     ./garm-job-cache-self-heal.nix
     ./garm-busy-runner-not-reaped.nix
     ./garm-deleting-capacity.nix
