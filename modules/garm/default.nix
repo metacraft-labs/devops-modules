@@ -93,6 +93,46 @@
       enabledGithubApps = lib.filterAttrs (_: g: g.authType == "app") enabledGithub;
       enabledGithubPats = lib.filterAttrs (_: g: g.authType == "pat") enabledGithub;
 
+      # REPOSITORY-ONLY credentials: named by at least one declared repository
+      # entity (`repo = "owner/name"`) and by no organisation. Such a
+      # credential is a separate operator secret (a PAT, or the App key of a
+      # personal account's App), sealed and rotated apart from the
+      # organisations' keys, so a bad one must cost its own entities and
+      # nothing else. It is therefore kept OUT of garm.service — no
+      # LoadCredential, no AssertPathExists, no staging in the render, no
+      # `[[github]]` block — because a source missing there stops the daemon
+      # that serves every organisation. Instead `garm-credential-<name>`
+      # (a root oneshot the reconcile Wants) validates and stages it, and fails
+      # on its own when the source is missing, empty or malformed; the
+      # reconcile then reports that credential, and GARM's refusal of one, by
+      # name and converges everything else (see `repoOnly` in the manifest).
+      #
+      # A credential an organisation uses keeps the fatal path unchanged: the
+      # organisations fail closed exactly as before, and so does a repository
+      # entity that shares an organisation's credential. Only with the
+      # reconcile on: nothing else registers a PAT, and GARM 33ec0921 does not
+      # read `[[github]]` blocks at all.
+      repoOnlyGithub =
+        let
+          orgCreds = map (o: o.credentials) desiredOrgs;
+          repoCreds = map (r: r.credentials) desiredRepos;
+        in
+        lib.optionalAttrs cfg.reconcile.enable (
+          lib.filterAttrs (
+            _: g: lib.elem g.credentialsName repoCreds && !(lib.elem g.credentialsName orgCreds)
+          ) enabledGithub
+        );
+      # The credentials garm.service itself loads and stages.
+      serviceGithubApps = lib.filterAttrs (n: _: !(repoOnlyGithub ? ${n})) enabledGithubApps;
+      serviceGithubPats = lib.filterAttrs (n: _: !(repoOnlyGithub ? ${n})) enabledGithubPats;
+      # The unit that stages a repository-only credential.
+      credentialUnitName = name: "garm-credential-${name}";
+      # Prepended to every script below: an unlisted command stops the script
+      # with an err-level line instead of reading as "false" (see the file).
+      # t_garm_scripts_list_their_tools checks both that every command each
+      # script calls is on its PATH and that the guard stops a script.
+      missingToolGuard = builtins.readFile ./missing-tool-guard.sh;
+
       # Shell-safe token for a name (for sentinels / filenames).
       sanitizeName = name: lib.replaceStrings [ "-" "." "/" " " ":" ] [ "_" "_" "_" "_" "_" ] name;
       # TOML basic-string escape for a value interpolated into `key = "..."`.
@@ -111,6 +151,11 @@
       # The same pair for a PAT credential's token (`authType = "pat"`).
       patTokenCredName = name: "pat-token-${name}";
       stagedPatPath = name: "${stateDir}/pat-token-${sanitizeName name}.secret";
+      # Written by `garm-credential-<name>` when it refuses the SOURCE itself
+      # (missing, unreadable, empty, malformed, not PKCS#1): only a re-seal
+      # fixes that, so the reconcile counts it as a declaration error. Any
+      # other staging failure leaves no marker and stays retryable.
+      credentialDefectMarker = name: "${stateDir}/credential-defect-${sanitizeName name}";
 
       # RB2: systemd LoadCredential id + on-disk staged path for a REMOTE
       # provider's `gosti serve` bearer token. Mirrors the App-PEM staging
@@ -628,7 +673,7 @@
       # secret in config.toml; and the block is only read by GARM's one-shot
       # legacy import anyway (see above). PAT credentials are registered by the
       # reconcile through the API instead.
-      githubBlock = lib.concatStrings (lib.mapAttrsToList mkGithubBlock enabledGithubApps);
+      githubBlock = lib.concatStrings (lib.mapAttrsToList mkGithubBlock serviceGithubApps);
 
       # M6 controller URLs. GARM's guest-facing metadata/callback base URLs must
       # be reachable BY THE GUEST — on the libvirt NAT network that is the host's
@@ -702,7 +747,7 @@
             echo "garm-render-config: services.garm.github.${name}.enable is set but the App key credential '${appKeyCredName name}' was not staged (set services.garm.github.${name}.appKeyFile)" >&2
             exit 1
           fi
-        '') enabledGithubApps
+        '') serviceGithubApps
       );
 
       # PAT credentials: the token is staged the same way, whitespace-stripped,
@@ -716,7 +761,160 @@
             echo "garm-render-config: services.garm.github.${name} is a PAT credential but its token credential '${patTokenCredName name}' was not staged (set services.garm.github.${name}.tokenFile)" >&2
             exit 1
           fi
-        '') enabledGithubPats
+        '') serviceGithubPats
+      );
+
+      # ---- Repository-only credentials: one staging oneshot each ----------
+      # See `repoOnlyGithub`. The unit reads the operator's secret source,
+      # refuses a missing, unreadable, empty or malformed one, and stages a
+      # 0600 copy owned by the service user at the path the reconcile
+      # reads. On refusal it REMOVES any earlier copy, so the reconcile sees
+      # the credential as missing instead of registering a stale secret,
+      # and the unit stays failed (`systemctl --failed`, a unit-state alert)
+      # with an err-level journal line naming the credential. No secret
+      # content is ever printed.
+      #
+      # It runs as root because the source is whatever the operator sealed
+      # (agenix: root- or garm-owned 0400). It is not wanted by
+      # multi-user.target: garm-reconcile Wants it, and a oneshot without
+      # RemainAfterExit is inactive between runs, so every reconcile start
+      # (boot, a deploy's kick, a retry, a manual restart) stages afresh.
+      # That is the whole rotation: re-seal, then restart the reconcile;
+      # garm.service is never restarted for it.
+      stageRepoOnlyCredential =
+        name: g:
+        let
+          isPat = g.authType == "pat";
+          src = toString (if isPat then g.tokenFile else g.appKeyFile);
+          dst = if isPat then stagedPatPath name else stagedPemPath name;
+          what = if isPat then "PAT" else "App private key";
+        in
+        pkgs.writeShellApplication {
+          name = credentialUnitName (sanitizeName name);
+          runtimeInputs = [
+            pkgs.coreutils
+            pkgs.gnugrep
+          ]
+          ++ lib.optional (!isPat) pkgs.openssl;
+          text =
+            missingToolGuard
+            + ''
+              src=${lib.escapeShellArg src}
+              dst=${lib.escapeShellArg dst}
+              tmp=""
+              # <3> = err in the journal (SyslogLevelPrefix).
+              marker=${lib.escapeShellArg (credentialDefectMarker name)}
+              # fail REASON: a failure a retry may fix (no defect marker).
+              fail() {
+                trap - ERR
+                rm -f -- "$dst"
+                [ -z "$tmp" ] || rm -f -- "$tmp"
+                [ "''${defect:-0}" = 1 ] || rm -f -- "$marker"
+                echo "<3>${credentialUnitName name}: the ${what} of services.garm.github.${name}: $1; its repository entities are not converged until it is fixed" >&2
+                exit 1
+              }
+              # defect REASON: the source itself is unusable; only a re-seal
+              # fixes it. The marker (no secret in it) tells the reconcile so.
+              defect() {
+                defect=1
+                printf '%s\n' "$1" > "$marker" || true
+                chmod 0644 "$marker" 2>/dev/null || true
+                fail "$1"
+              }
+              # Any other failure (a read error, a failed chown) takes the
+              # retryable path: no half-written copy of the secret is left in
+              # the state directory, no earlier copy survives, and the line is
+              # logged.
+              trap 'fail "staging failed unexpectedly (line $LINENO)"' ERR
+              # The missing-tool guard's stop signal: clean up the same way.
+              trap 'fail "a required command is missing (logged above)"' USR1
+              umask 077
+              [ -d ${lib.escapeShellArg stateDir} ] || fail "state directory ${stateDir} does not exist yet (garm.service has not started)"
+              [ -e "$src" ] || defect "source '$src' does not exist (not sealed, or sealed to another key?)"
+              [ -r "$src" ] || defect "source '$src' is not readable"
+              tmp="$(mktemp ${lib.escapeShellArg stateDir}/.credential-staging.XXXXXX)"
+            ''
+            + (
+              if isPat then
+                ''
+                  tr -d '[:space:]' < "$src" > "$tmp"
+                  [ -s "$tmp" ] || defect "source '$src' is empty"
+                  # GitHub tokens (ghp_..., github_pat_...) are [A-Za-z0-9_].
+                  if LC_ALL=C grep -q '[^A-Za-z0-9_]' "$tmp"; then
+                    defect "source '$src' is malformed (characters other than A-Z a-z 0-9 _)"
+                  fi
+                ''
+              else
+                ''
+                  [ -s "$src" ] || defect "source '$src' is empty"
+                  if ! openssl rsa -in "$src" -noout -check >/dev/null 2>&1; then
+                    defect "source '$src' is malformed (not an RSA private key in PEM form)"
+                  fi
+                  # garm-cli and GARM accept only PKCS#1 (x509.ParsePKCS1PrivateKey).
+                  # A PKCS#8 key under its own label is refused here; one that is
+                  # merely relabelled passes openssl and is refused by garm-cli
+                  # at the reconcile's add or update, which reports it.
+                  # (Prefix match: a CRLF key, which garm-cli accepts, passes.)
+                  if ! grep -q -- '^-----BEGIN RSA PRIVATE KEY-----' "$src"; then
+                    defect "source '$src' is not a PKCS#1 RSA key (garm-cli needs -----BEGIN RSA PRIVATE KEY-----; convert it with openssl rsa -traditional)"
+                  fi
+                  cat -- "$src" > "$tmp"
+                ''
+            )
+            + ''
+              chmod 0600 "$tmp"
+              chown ${lib.escapeShellArg "${cfg.user}:${cfg.group}"} "$tmp"
+              mv -f -- "$tmp" "$dst"
+              rm -f -- "$marker"
+              echo "${credentialUnitName name}: staged the ${what} of services.garm.github.${name}"
+            '';
+        };
+      repoOnlyCredentialUnits = {
+        systemd.services = lib.mapAttrs' (
+          name: g:
+          lib.nameValuePair (credentialUnitName name) {
+            description = "Validate and stage the GARM repository-entity credential ${name}";
+            # garm.service creates the state directory.
+            after = [ "garm.service" ];
+            before = [ "garm-reconcile.service" ];
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = lib.getExe (stageRepoOnlyCredential name g);
+              ReadWritePaths = [ "-${stateDir}" ];
+              ProtectSystem = "strict";
+              ProtectHome = "read-only";
+              PrivateTmp = true;
+              PrivateNetwork = true;
+              PrivateDevices = true;
+              NoNewPrivileges = true;
+              ProtectKernelTunables = true;
+              ProtectKernelModules = true;
+              ProtectKernelLogs = true;
+              ProtectControlGroups = true;
+              ProtectClock = true;
+              ProtectHostname = true;
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              LockPersonality = true;
+              RestrictAddressFamilies = [ "AF_UNIX" ];
+              SystemCallArchitectures = "native";
+              SystemCallFilter = [ "@system-service" ];
+              # Read any source, write into the service user's 0700 state
+              # directory, hand the copy to the service user.
+              CapabilityBoundingSet = [
+                "CAP_DAC_OVERRIDE"
+                "CAP_DAC_READ_SEARCH"
+                "CAP_CHOWN"
+                "CAP_FOWNER"
+              ];
+              UMask = "0077";
+            };
+          }
+        ) repoOnlyGithub;
+      };
+      repoOnlyCredentialUnitNames = map (n: "${credentialUnitName n}.service") (
+        lib.attrNames repoOnlyGithub
       );
 
       # RB2: stage each remote provider's `gosti serve` bearer token from
@@ -769,7 +967,7 @@
       providerRenameScript = pkgs.writeShellApplication {
         name = "garm-rename-providers";
         runtimeInputs = [ pkgs.sqlite ];
-        text = ''
+        text = missingToolGuard + ''
           db=${lib.escapeShellArg dbFile}
           [ -f "$db" ] || exit 0
           sqlite3 -bail "$db" <<'SQL'
@@ -792,7 +990,7 @@
           pkgs.openssl
           pkgs.gnused
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
 
           state_dir="${stateDir}"
@@ -862,6 +1060,14 @@
           name = g.credentialsName;
           description = g.description;
           inherit (g) authType;
+        }
+        # Staged by `garm-credential-<name>`, not garm.service; a failure is
+        # this credential's alone (see `repoOnlyGithub`). Only on such
+        # credentials, so a host without one renders the manifest unchanged.
+        // lib.optionalAttrs (repoOnlyGithub ? ${name}) {
+          repoOnly = true;
+          stagingUnit = "${credentialUnitName name}.service";
+          defectMarker = credentialDefectMarker name;
         }
         // (
           if g.authType == "pat" then
@@ -1188,16 +1394,24 @@
           cfg.package
           cfg.labelToolPackage
           pkgs.coreutils
+          # grep and sed are used throughout; listed so the script does not
+          # depend on what the unit's default PATH happens to carry (awk is
+          # NOT there). t_garm_scripts_list_their_tools enforces the list.
+          pkgs.gnugrep
+          pkgs.gnused
           pkgs.jq
           pkgs.curl
           pkgs.openssl
           # toml2json / json2toml: update garm-cli's profile config in place.
           pkgs.remarshal
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
 
           state_dir="${stateDir}"
+          # A run that stops before its epilogue must not leave the previous
+          # run's drain report looking current (see report_drain).
+          rm -f "$state_dir/drain-status.json"
           manifest="${reconcileManifest}"
           api_url="http://127.0.0.1:${toString cfg.apiServer.port}"
           endpoint_name="${rcfg.forgeEndpoint}"
@@ -1389,6 +1603,36 @@
               --data-binary @-
           }
 
+          # repo_only_tag CRED-JSON — for a REPOSITORY-ONLY credential
+          # (`repoOnlyGithub`) whose staging unit refused the SOURCE itself
+          # (its defect marker exists), which only a re-seal and a reconcile
+          # restart fix: a declaration error, not something a retry fixes (see
+          # the epilogue). A staging failure without the marker stays
+          # retryable.
+          repo_only_tag() {
+            local m
+            m="$(echo "$1" | jq -r '.defectMarker // empty')"
+            if [ -n "$m" ] && [ -e "$m" ]; then
+              printf ' [declaration error]'
+            fi
+          }
+          # in_ledger NAME — whether NAME (`credential 'x'`, `repo 'o/r'`, …)
+          # already failed in this run. Compared as a string, never a pattern.
+          # (Process substitution, not a pipe: under pipefail an early exit of
+          # `grep -q` could fail `cut` with SIGPIPE and turn a match into a
+          # miss.)
+          in_ledger() {
+            grep -qxF -- "$1" <(cut -f1 -- "$failed_entities")
+          }
+          # key_refusal_tag ERRFILE — garm-cli refuses a key that is not
+          # PKCS#1 on the client, before any request (x509.ParsePKCS1PrivateKey);
+          # no retry changes that.
+          key_refusal_tag() {
+            if grep -q -e 'failed to parse private key' -e 'failed to decode PEM block' "$1"; then
+              printf ' [declaration error]'
+            fi
+          }
+
           jq -c '.credentials[]' "$manifest" | while read -r c; do
             cname="$(echo "$c" | jq -r '.name')"
             cdesc="$(echo "$c" | jq -r '.description')"
@@ -1404,7 +1648,7 @@
             if [ "$ctype" = "pat" ]; then
               ctok="$(echo "$c" | jq -r '.tokenPath')"
               if [ ! -s "$ctok" ]; then
-                entity_failed "credential '$cname'" "pat" "staged token '$ctok' is missing or empty"
+                entity_failed "credential '$cname'" "pat" "staged token '$ctok' is missing or empty (see $(echo "$c" | jq -r '.stagingUnit // "garm.service"'))$(repo_only_tag "$c")"
                 continue
               fi
               cid="$(echo "$existing_creds" | jq -r --arg n "$cname" 'first(.[]?|select(.name==$n)|.id) // empty')"
@@ -1433,6 +1677,40 @@
             capp="$(echo "$c" | jq -r '.appId')"
             cinst="$(echo "$c" | jq -r '.installationId')"
             cpem="$(echo "$c" | jq -r '.pemPath')"
+            if [ "$(echo "$c" | jq -r '.repoOnly // false')" = "true" ]; then
+              # A REPOSITORY-ONLY App credential (`repoOnlyGithub`): a missing
+              # staged key, or a key GARM refuses (it requires a PKCS#1 RSA
+              # PEM), costs this credential and the repositories that use it.
+              # It is recorded and the run goes on to the organisations. The
+              # organisations' own credentials keep the unguarded path below,
+              # so they still fail closed.
+              if [ ! -s "$cpem" ]; then
+                entity_failed "credential '$cname'" "app" "staged key '$cpem' is missing or empty (see $(echo "$c" | jq -r '.stagingUnit // "garm.service"'))$(repo_only_tag "$c")"
+                continue
+              fi
+              errf="$(mktemp)"
+              if [ -n "$have_type" ]; then
+                if garm-cli github credentials update --name "$cname" \
+                  --description "$cdesc" --app-id "$capp" \
+                  --app-installation-id "$cinst" --private-key-path "$cpem" \
+                  >/dev/null 2>"$errf"; then
+                  log "credential '$cname' present (updated app-id=$capp inst=$cinst)"
+                else
+                  entity_failed "credential '$cname'" "update" "$(cat "$errf")$(key_refusal_tag "$errf")"
+                fi
+              else
+                if garm-cli github credentials add --name "$cname" \
+                  --endpoint "$endpoint_name" --auth-type app --description "$cdesc" \
+                  --app-id "$capp" --app-installation-id "$cinst" \
+                  --private-key-path "$cpem" >/dev/null 2>"$errf"; then
+                  log "credential '$cname' created (app-id=$capp inst=$cinst)"
+                else
+                  entity_failed "credential '$cname'" "add" "$(cat "$errf")$(key_refusal_tag "$errf")"
+                fi
+              fi
+              rm -f "$errf"
+              continue
+            fi
             if [ -n "$have_type" ]; then
               # Present — reconcile app/installation ids + description + key.
               garm-cli github credentials update --name "$cname" \
@@ -1507,6 +1785,13 @@
                 garm-cli repository update "$rid" --webhook-secret "$webhook_secret" >/dev/null 2>&1 \
                   && log "repo '$rfull' webhook secret aligned to the shared value"
               fi
+            elif in_ledger "credential '$rcreds'" \
+              && ! echo "$existing_creds" | jq -e --arg n "$rcreds" 'any(.[]?; .name == $n)' >/dev/null; then
+              # Its credential failed this run and GARM does not hold it, so
+              # GARM would only refuse the add. (One GARM still holds from an
+              # earlier run is used as it is.) The credential's failure decides
+              # whether the run is retried, so this one follows from it.
+              entity_failed "repo '$rfull'" "add" "not created: its credential '$rcreds' did not converge (above) [follows from an earlier failure]"
             else
               if [ -n "$webhook_secret" ]; then
                 secret_flag="--webhook-secret=$webhook_secret"
@@ -1546,6 +1831,14 @@
           # entity_desc ORG REPO — human-readable name for log lines.
           entity_desc() {
             if [ -n "$2" ] && [ "$2" != "null" ]; then printf "repo '%s'" "$2"; else printf "org '%s'" "$1"; fi
+          }
+          # follows_tag ORG REPO — marks a pool whose entity is missing
+          # because the entity itself failed earlier in this run; that failure,
+          # not this one, decides whether the run is retried.
+          follows_tag() {
+            if in_ledger "$(entity_desc "$1" "$2")"; then
+              printf ' [follows from an earlier failure]'
+            fi
           }
 
           # ---- (4) Scale sets: create-missing / update-drifted ----------------
@@ -1766,6 +2059,59 @@
             return 0
           }
 
+          # ---- DRAIN REPORT for disabled pools --------------------------------
+          # A pool declared `enabled = false` (a retiring repository entity, an
+          # expansion capped to 0 on a host) creates no new runner, but runners
+          # it already started keep their host slot until their jobs end. The
+          # slot may only be handed back, and the declaration removed, once the
+          # pool is DRAINED. With `pruneUnmanaged` off, removing the declaration
+          # of a pool that is still enabled in GARM leaves it running at its old
+          # cap, so the operator disables first and waits for this report:
+          #   pool 'NAME' (id=ID) is disabled and drained (0 runners)
+          # GARM does not scale a DISABLED pool down (scaleDownOnePool returns
+          # at once), so a runner that is not running a job stays until it is
+          # deleted; the report names those (`notBusy`), and `busy` counts the
+          # ones whose runner_status is `active` (running a job). Runners GARM
+          # is already deleting are listed apart (`deleting`), not as work. It is also written to
+          # <stateDir>/drain-status.json, rewritten by every run that gets this
+          # far: { "generatedAt": ISO-8601, "pools": { "<pool name>":
+          # { "id", "runners": N|null, "busy": N|null, "deleting": [names],
+          # "notBusy": [names] } } }
+          # for every declared pool that is disabled. `null` = the runner list
+          # failed. The file is removed when a run starts, so one that stops
+          # earlier leaves no stale report.
+          drain_lines="$(mktemp)"
+          report_drain() {
+            local lname="$1" pid="$2" summary n busy idle ndel
+            # Over whatever garm-cli prints for "none" (`[]`, `null` or
+            # nothing); a failed list (pipefail) is reported as unknown.
+            if summary="$(gcli runner list "$pid" 2>/dev/null | jq -cs '
+                  map(if type == "array" then . else [] end) | add // []
+                  | (map(select(.status | IN("pending_delete", "pending_force_delete", "deleting"))) | map(.name)) as $del
+                  | { runners: length,
+                      busy: map(select(.runner_status == "active")) | length,
+                      deleting: $del,
+                      notBusy: map(select(.runner_status != "active" and (.name | IN($del[]) | not)) | .name) }')" \
+              && [ -n "$summary" ]; then
+              n="$(echo "$summary" | jq -r '.runners')"
+              busy="$(echo "$summary" | jq -r '.busy')"
+              idle="$(echo "$summary" | jq -r '.notBusy | join(" ")')"
+              ndel="$(echo "$summary" | jq -r '.deleting | length')"
+              if [ "$n" = 0 ]; then
+                log "pool '$lname' (id=$pid) is disabled and drained (0 runners)"
+              elif [ -z "$idle" ]; then
+                log "pool '$lname' (id=$pid) is disabled and draining ($n runner(s) left: $busy running a job, $ndel being deleted)"
+              else
+                log "pool '$lname' (id=$pid) is disabled and draining ($n runner(s) left: $busy running a job, $ndel being deleted); GARM does not scale a disabled pool down, so delete the others: garm-cli runner delete <name> for each of: $idle"
+              fi
+            else
+              summary='{"runners": null, "busy": null, "deleting": [], "notBusy": []}'
+              log "WARNING: pool '$lname' (id=$pid) is disabled; its runners could not be listed"
+            fi
+            echo "$summary" | jq -c --arg n "$lname" --arg id "$pid" '{name: $n, id: $id} + .' \
+              >> "$drain_lines"
+          }
+
           # pool_apply LNAME ENTITY PROVIDER TAGS IMAGE FLAVOR OSTYPE OSARCH MIN MAX PRIO BOOT ENABLED GROUP EXTRAS
           #   ENTITY is `org:<id>` or `repo:<id>` (see entity_for).
           pool_apply() {
@@ -1836,6 +2182,9 @@
               jq --arg n "$lname" --arg id "$pid" '.[$n]=$id' "$pool_state" > "$tmp" && mv "$tmp" "$pool_state"
               log "pool '$lname' created (id=$pid provider=$prov tags=[$tags] prio=$prio max=$maxr min=$minr)"
             fi
+            if [ "$enabled" != "true" ]; then
+              report_drain "$lname" "$pid"
+            fi
           }
 
           # (i) explicit on-prem capability pools (RC2)
@@ -1845,7 +2194,7 @@
             plrepo="$(echo "$pl" | jq -r '.repo // ""')"
             oid="$(entity_for "$plorg" "$plrepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$plname" "entity" "$(entity_desc "$plorg" "$plrepo") has no id in this controller"
+              pool_failed "$plname" "entity" "$(entity_desc "$plorg" "$plrepo") has no id in this controller$(follows_tag "$plorg" "$plrepo")"
               continue
             fi
             mf="$(echo "$pl" | jq -r '.manifestFile // ""')"
@@ -1887,7 +2236,7 @@
             cprepo="$(echo "$cp" | jq -r '.repo // ""')"
             oid="$(entity_for "$cporg" "$cprepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$cpname" "entity" "$(entity_desc "$cporg" "$cprepo") has no id in this controller"
+              pool_failed "$cpname" "entity" "$(entity_desc "$cporg" "$cprepo") has no id in this controller$(follows_tag "$cporg" "$cprepo")"
               continue
             fi
             req="$(echo "$cp" | jq -r '.requires | join(",")')"
@@ -1943,7 +2292,7 @@
             bprepo="$(echo "$bp" | jq -r '.repo // ""')"
             oid="$(entity_for "$bporg" "$bprepo")"
             if [ -z "$oid" ]; then
-              pool_failed "$bpname" "entity" "$(entity_desc "$bporg" "$bprepo") has no id in this controller"
+              pool_failed "$bpname" "entity" "$(entity_desc "$bporg" "$bprepo") has no id in this controller$(follows_tag "$bporg" "$bprepo")"
               continue
             fi
             tags="$(echo "$bp" | jq -r '.labels | join(",")')"
@@ -2039,6 +2388,25 @@
             done
           else
             log "prune disabled (default) — undeclared entries left untouched"
+            # Untouched is not harmless: a managed pool whose declaration went
+            # away while it was still ENABLED keeps starting runners at its old
+            # cap, on a host whose budget no longer counts it (retiring an
+            # entity by deleting its declaration; renaming a carved pool). Say
+            # so on every run, by name, with the remedy. Retire a pool by
+            # declaring it `enabled = false` and waiting for the drain report.
+            if [ -f "$pool_state" ]; then
+              jq -r 'keys[]' "$pool_state" | while read -r lname; do
+                grep -qxF "$lname" "$applied_pools" 2>/dev/null && continue
+                # A capability pool that failed before expansion is in the
+                # ledger by its own name, not as NAME@PROVIDER: still declared.
+                grep -qxF "''${lname%@*}" "$applied_pools" 2>/dev/null && continue
+                pid="$(jq -r --arg n "$lname" '.[$n] // ""' "$pool_state")"
+                [ -n "$pid" ] || continue
+                if [ "$(gcli pool show "$pid" 2>/dev/null | jq -r '.enabled // false')" = "true" ]; then
+                  log "WARNING: pool '$lname' (id=$pid) is no longer declared but is still ENABLED in GARM, and prune is off: it keeps starting runners. Disable it (garm-cli pool update $pid --enabled=false), or declare it enabled = false until it is drained"
+                fi
+              done
+            fi
           fi
 
           # ---- (6) EPILOGUE: the pool-failure ledger decides the exit code -----
@@ -2068,6 +2436,11 @@
           # stop retrying something a retry would have fixed.
           # Credentials and repositories that did not converge join the ledger.
           cat "$failed_entities" >> "$failed_pools"
+          # The drain report (see report_drain), written whatever the outcome.
+          jq -s --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{generatedAt: $t, pools: (map({(.name): {id, runners, busy, deleting, notBusy}}) | add // {})}' \
+            "$drain_lines" > "$state_dir/drain-status.json.tmp" \
+            && mv "$state_dir/drain-status.json.tmp" "$state_dir/drain-status.json"
           if [ -s "$failed_pools" ]; then
             nfail="$(wc -l < "$failed_pools" | tr -d ' ')"
             permanent=1
@@ -2081,7 +2454,7 @@
                 *"[400]"* | *"[404]"* | *"[409]"* | *"[422]"* \
                   | *"Bad Request"* | *"invalid OS type"* | *"invalid OS architecture"* \
                   | *"no such provider"* | *"no default template can be found"* \
-                  | *"[declaration error]"*) ;;
+                  | *"[declaration error]"* | *"[follows from an earlier failure]"*) ;;
                 *) permanent=0 ;;
               esac
             done < "$failed_pools"
@@ -2118,7 +2491,7 @@
           pkgs.coreutils
           pkgs.curl
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
           url="${healthProbeURL}"
           deadline=$(( $(date +%s) + ${toString hcfg.startupBindTimeout} ))
@@ -2151,7 +2524,7 @@
           pkgs.systemd
           pkgs.gnused
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
 
           url="${healthProbeURL}"
@@ -2247,10 +2620,11 @@
         name = "garm-db-backup";
         runtimeInputs = [
           pkgs.coreutils
+          pkgs.gnugrep
           pkgs.sqlite
           pkgs.gzip
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
 
           db="${dbFile}"
@@ -2321,11 +2695,12 @@
         name = "garm-db-restore";
         runtimeInputs = [
           pkgs.coreutils
+          pkgs.gnugrep
           pkgs.sqlite
           pkgs.gzip
           pkgs.systemd
         ];
-        text = ''
+        text = missingToolGuard + ''
           set -euo pipefail
 
           db="${dbFile}"
@@ -3802,6 +4177,10 @@
         };
     in
     {
+      # The repository-only credentials' staging units, as a separate module
+      # so `config` below stays one attrset literal.
+      imports = [ { config = mkIf cfg.enable repoOnlyCredentialUnits; } ];
+
       options.services.garm = {
         enable = mkEnableOption "the GARM (GitHub Actions Runner Manager) control-plane daemon";
 
@@ -5524,10 +5903,10 @@
               cfg.dbPassphraseFile != null
             ) "${cfg.dbPassphraseCredentialName}:${toString cfg.dbPassphraseFile}"
             ++ lib.mapAttrsToList (name: g: "${appKeyCredName name}:${toString g.appKeyFile}") (
-              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithubApps
+              lib.filterAttrs (_: g: g.appKeyFile != null) serviceGithubApps
             )
             ++ lib.mapAttrsToList (name: g: "${patTokenCredName name}:${toString g.tokenFile}") (
-              lib.filterAttrs (_: g: g.tokenFile != null) enabledGithubPats
+              lib.filterAttrs (_: g: g.tokenFile != null) serviceGithubPats
             )
             # RB2: one serve-token credential per remote provider that sources
             # its bearer token from a file (the central GARM topology).
@@ -5566,10 +5945,10 @@
             lib.optional (cfg.jwtSecretFile != null) (toString cfg.jwtSecretFile)
             ++ lib.optional (cfg.dbPassphraseFile != null) (toString cfg.dbPassphraseFile)
             ++ lib.mapAttrsToList (_: g: toString g.appKeyFile) (
-              lib.filterAttrs (_: g: g.appKeyFile != null) enabledGithubApps
+              lib.filterAttrs (_: g: g.appKeyFile != null) serviceGithubApps
             )
             ++ lib.mapAttrsToList (_: g: toString g.tokenFile) (
-              lib.filterAttrs (_: g: g.tokenFile != null) enabledGithubPats
+              lib.filterAttrs (_: g: g.tokenFile != null) serviceGithubPats
             )
             # RB2: the serve-token source paths, asserted present (AssertPathExists)
             # so a genuinely missing token is a legible failure one phase earlier.
@@ -6260,8 +6639,11 @@
           systemd.services.garm-reconcile = mkIf rcfg.enable {
             description = "Reconcile GARM DB state (orgs/credentials/scale sets) to the declared config";
             documentation = [ "https://github.com/cloudbase/garm" ];
-            after = [ "garm.service" ];
-            wants = [ "garm.service" ];
+            # The repository-only credentials' staging units (see
+            # `repoOnlyCredentialUnits`): wanted, not required, so a bad one
+            # fails on its own and this run reports it and goes on.
+            after = [ "garm.service" ] ++ repoOnlyCredentialUnitNames;
+            wants = [ "garm.service" ] ++ repoOnlyCredentialUnitNames;
             wantedBy = [ "multi-user.target" ];
             # A switch must not wait for this oneshot. It did: the switch
             # restarted it and waited for it to finish, so a reconcile that
@@ -6320,7 +6702,13 @@
             wantedBy = [ "multi-user.target" ];
             after = [ "garm.service" ];
             reloadIfChanged = true;
-            reloadTriggers = [ reconcileScript ];
+            # A repository-only credential's staging script embeds its source
+            # path, which the reconcile's manifest does not: a moved source
+            # must still queue a reconcile, which stages it afresh.
+            reloadTriggers = [
+              reconcileScript
+            ]
+            ++ lib.mapAttrsToList stageRepoOnlyCredential repoOnlyGithub;
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;

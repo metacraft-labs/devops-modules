@@ -344,8 +344,10 @@ and hostile pool `extra_specs` cannot change the remote create command.
   file under `stateDir`) but gets **no** `[[github]]` block, since that block
   would have to carry the token itself. `garm-reconcile` registers it through
   GARM's API (`POST`/`PUT /api/v1/github/credentials`) with the token in the
-  request body, never on a command line, and re-sends it on every run: rotating
-  the file and restarting `garm.service` is the whole rotation. A credential's
+  request body, never on a command line, and re-sends it on every run. Where
+  `garm.service` stages it, rotating the file and restarting `garm.service` is
+  the whole rotation; for a repository-only credential (below) it is
+  restarting `garm-reconcile`. A credential's
   auth type cannot change in place; declaring an existing name with the other
   type fails the reconcile (exit 3) naming the credential.
 
@@ -469,6 +471,60 @@ secret follows the org rules (shared `webhookSecretFile`, else random). Prune
 covers scale sets in declared repositories the same way as in declared orgs.
 Proven by `t_garm_repo_entities` (`checks/garm-repo-entities.nix`, GARM
 `33ec0921`).
+
+**A repository-only credential cannot stop the controller.** A credential that
+repository entities use and no org uses is a separate operator secret, so it is
+kept out of `garm.service` entirely (no `LoadCredential`, no
+`AssertPathExists`, no render staging, no `[[github]]` block). The root oneshot
+`garm-credential-<name>`, which `garm-reconcile` Wants and therefore re-runs on
+every reconcile start, validates and stages it:
+
+| The source is …                                                           | Result                                                                                    |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| missing, unreadable or empty                                              | `garm-credential-<name>` fails with an err-level line; any earlier staged copy is removed |
+| malformed (a PAT outside `[A-Za-z0-9_]`, a key that is not an RSA PEM)    | the same                                                                                  |
+| an App key that is not PKCS#1 (`-----BEGIN PRIVATE KEY-----`, PKCS#8)     | the same; convert it with `openssl rsa -traditional`                                      |
+| refused by `garm-cli` all the same (a PKCS#8 body under the PKCS#1 label) | the reconcile records `credential '<name>' NOT converged at stage 'add'` (or `'update'`)  |
+
+In every case the reconcile names the credential in its ERROR summary,
+converges everything else, and ends failed. A repository that cannot be created
+without the credential is reported with it, and so are its pools, as following
+from that failure. When every failure is one of these, and the staging unit marked the source
+itself as unusable (`<stateDir>/credential-defect-<name>`; a failure it may
+recover from, such as an unexpected error, leaves no marker and stays
+retryable), the reconcile exits 3
+(declaration error), so systemd does not re-run it: fix the secret, then
+restart `garm-reconcile`. A credential GARM already holds is kept as it was
+last registered, so a broken rotation does not take down runners that work.
+A credential an organisation uses keeps the fatal path: `garm.service` still
+asserts and loads it, and the reconcile still stops on a refused org App key,
+so the organisations fail closed exactly as before. Proven by
+`t_garm_repo_entity_isolation` (`checks/garm-repo-entity-isolation.nix`).
+
+**Every script lists its tools.** Each shell script of this module finds every
+command it calls on its own `PATH` (`runtimeInputs`), never on what the unit
+or the operator's shell happens to carry, and starts with
+`missing-tool-guard.sh`: a command that is missing anyway stops the script with
+an err-level line naming it, instead of returning 127 and reading as "false"
+inside a condition. `t_garm_scripts_list_their_tools` checks both, on all nine
+scripts.
+
+**Retiring an entity, or any pool: disable, drain, then remove.** With
+`pruneUnmanaged` off, a pool whose declaration is removed stays in GARM at its
+old cap and keeps starting runners; the reconcile names every such pool that
+is still enabled on every run. Declare it `enabled = false` instead: the
+reconcile disables it in place (same pool id) and, for every disabled pool,
+reports its drain state — `pool '<name>' (id=<id>) is disabled and drained (0
+runners)` or `… draining (<n> runner(s) left, <b> running a job)`. GARM does
+not scale a disabled pool down, so a runner that is not running a job stays
+until it is deleted (`garm-cli runner delete <name>`); the report names them,
+and lists apart the runners GARM is already deleting.
+The same report is written to `<stateDir>/drain-status.json`:
+`{ "generatedAt": …, "pools": { "<name>": { "id", "runners", "busy", "deleting": [names], "notBusy": [names] } } }`,
+with `null` counts when the runner list failed. The file is removed when a run
+starts, so it is absent, not stale, after a run that stopped early. Remove the
+declaration, and delete the pool, repository and credential with `garm-cli`,
+only once it is drained.
 
 ```nix
 services.garm.capabilityPools.zah-dotfiles-linux = {
