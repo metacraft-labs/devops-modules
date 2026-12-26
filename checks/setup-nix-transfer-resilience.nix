@@ -172,6 +172,18 @@
             ''
         );
 
+      # Every step that runs the Nix installer action gives it an empty
+      # github-token, so no job token is written to /etc/nix/nix.conf.
+      checks.setup-nix-installer-token =
+        pkgs.runCommand "setup-nix-installer-token"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            python3 ${../scripts/tests/test_nix_installer_token.py} ${../.github}
+            touch "$out"
+          '';
+
       # The two setup-nix actions (this repo's and metacraft-github-actions')
       # must write the same transfer settings and run the same preflight.
       # Offline half: this repo's action against a fixture of the other's.

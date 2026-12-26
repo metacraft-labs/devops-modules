@@ -373,6 +373,10 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
 
+    # Both install steps give the action an empty `github-token`: a value that is
+    # not empty is written to /etc/nix/nix.conf, where every later step of the
+    # job can read it. The input's default is the job's token. A caller that
+    # needs authenticated fetches passes `nix-github-token`.
     - name: Install Nix
       id: install-nix
       uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
@@ -388,6 +392,7 @@ runs:
         # tarball below, not the one the release bundles.
         source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: Revert the failed Nix install before retrying
@@ -407,6 +412,7 @@ runs:
         # tarball below, not the one the release bundles.
         source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: The installed Nix is the pinned Nix

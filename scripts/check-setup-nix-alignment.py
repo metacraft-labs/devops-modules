@@ -99,6 +99,12 @@ INTENTIONAL_WITH_DIFFERENCES = {
         "(otherwise its newest stable release); metacraft-github-actions "
         "still takes stable. Remove this entry once it pins the same tag"
     ),
+    "github-token": (
+        "devops-modules gives the installer an empty token, which "
+        "checks.setup-nix-installer-token requires; metacraft-github-actions "
+        "has the input on its agents branch, not on dev, and quotes the value "
+        "differently"
+    ),
 }
 
 # Keys the two actions set differently on purpose. Each needs a reason; adding
