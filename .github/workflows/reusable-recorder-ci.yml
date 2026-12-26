@@ -58,7 +58,10 @@ on:
           `contents: read` on these and nothing else. Name the siblings that
           setup-dev-env clones, and any private repository it fetches. A public
           repository may be left out: every installation token can read it. The
-          default is the two siblings that every recorder clones.
+          default is the two siblings that every recorder clones. The token
+          serves the setup steps only. It does not reach the prepare recipe,
+          `just lint` and `just test`, which can fetch public repositories
+          only.
         type: string
         default: |
           codetracer-trace-format
@@ -115,7 +118,7 @@ jobs:
 
       - name: Generate CI token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -124,13 +127,12 @@ jobs:
           permission-contents: read
 
       - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
         with:
           env-flavor: ${{ inputs.env-flavor }}
           gh-token: ${{ steps.app-token.outputs.token }}
-          # Newer versions refuse a gh-token that reads anything outside this
-          # list, or that can write. Older versions do not know the input and
-          # ignore it with a warning.
+          # setup-dev-env refuses a gh-token that reads anything outside this
+          # list, or that can write. It uses the token for its own steps only.
           repositories: ${{ inputs.repositories }}
           token-owner: ${{ inputs.token-owner }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -146,12 +148,12 @@ jobs:
         # Opt-in (`install-repro`). A recipe that calls `repro` stops with exit
         # 127 without it. The nix flavor of setup-dev-env installs none, and the
         # recorder flakes' dev shells do not provide one (locally the operator's
-        # own engine is used, the one that services their managed hooks). This is
-        # the action, and so the Reprobuild revision, that setup-dev-env installs
-        # for ci-reprobuild.yml. It prepends the CLI to PATH for later steps, and
-        # `dev-exec` (`nix develop --command`) keeps that PATH.
+        # own engine is used, the one that services their managed hooks). The
+        # Reprobuild revision is the one pinned in metacraft-github-actions at
+        # the commit below. The action prepends the CLI to PATH for later steps,
+        # and `dev-exec` (`nix develop --command`) keeps that PATH.
         if: inputs.install-repro
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
         with:
           gh-token: ${{ steps.app-token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -179,7 +181,7 @@ jobs:
       - name: Mirror test logs to S3 (non-blocking)
         if: failure()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-26
         with:
           path: ${{ inputs.log-path }}
           prefix: test-logs-${{ join(matrix.runner, '-') }}/${{ github.run_id }}

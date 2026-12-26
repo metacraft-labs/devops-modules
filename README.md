@@ -101,7 +101,7 @@ jobs:
     secrets: inherit
 ```
 
-The CI token can read only the repositories in the `repositories` input, by default `codetracer-trace-format` and `codetracer-trace-format-nim`. A recorder that needs another private repository passes the full list, one name per line.
+The CI token can read only the repositories in the `repositories` input, by default `codetracer-trace-format` and `codetracer-trace-format-nim`. A recorder whose setup clones another private repository passes the full list, one name per line. The token serves the setup steps only; it does not reach the prepare recipe, `just lint` and `just test`.
 
 A recorder whose `just lint` or `just test` calls `repro` passes `install-repro: true`; the workflow then installs the CLI before both. It is off by default, because on linux-arm64 and macOS the install can take 16 to 44 minutes.
 

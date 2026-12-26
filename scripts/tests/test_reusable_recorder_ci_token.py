@@ -13,6 +13,9 @@ unnoticed. `just test` is the only step that builds and tests the recorder; the
 prepare recipe may build what it needs. Lint and Test always run, and their
 failure fails the job.
 
+The token action and every action of metacraft-github-actions are named by a
+full commit.
+
 Usage: test_reusable_recorder_ci_token.py [WORKFLOW]
 Without WORKFLOW it checks this repository's file. After the file passes, each
 negative control weakens it in memory and must be refused.
@@ -36,6 +39,7 @@ TOKEN_EXPR = "${{ steps.app-token.outputs.token }}"
 MINT = "actions/create-github-app-token@"
 SETUP = "metacraft-labs/metacraft-github-actions/setup-dev-env@"
 REPRO = "metacraft-labs/metacraft-github-actions/setup-reprobuild@"
+PINNED = ("actions/create-github-app-token@", "metacraft-labs/")
 RECIPES = ("dev-exec just lint", "dev-exec just test")
 EMPTY = ("", " ", "\n", ",", " ,\n, ")
 
@@ -103,6 +107,9 @@ def validate(text: str) -> list[str]:
         errors.append(f"the token and setup-dev-env read the default differently: {default!r}")
 
     steps = [(job, step) for job, spec in workflow["jobs"].items() for step in spec.get("steps", [])]
+    for uses in (str(step.get("uses", "")) for _, step in steps):
+        if uses.startswith(PINNED) and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses):
+            errors.append(f"not named by a full commit: {uses}")
     mints = [i for i, (_, step) in enumerate(steps) if str(step.get("uses", "")).startswith(MINT)]
     setups = [i for i, (_, step) in enumerate(steps) if str(step.get("uses", "")).startswith(SETUP)]
     if len(mints) != 1 or len(setups) != 1:
@@ -168,6 +175,11 @@ CONTROLS = (
      "    runs-on: ${{ matrix.runner }}\n    continue-on-error: true\n"),
     ("a direct build beside just test", "      - name: Lint\n",
      "      - name: Build\n        run: dev-exec just build\n\n      - name: Lint\n"),
+    ("setup-dev-env by branch", f"{SETUP}34504b1dd1d8f5d67dee2c3c24026960e754d591", f"{SETUP}dev"),
+    ("setup-reprobuild by branch", f"{REPRO}34504b1dd1d8f5d67dee2c3c24026960e754d591", f"{REPRO}dev"),
+    ("mirror-artifacts-s3 by a short commit", "mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca",
+     "mirror-artifacts-s3@24155c68"),
+    ("the token action by tag", f"{MINT}acaece7d8da19e4b5d04e168913c70a76932682e", f"{MINT}v3"),
     ("no test step", "        run: dev-exec just test\n", "        run: dev-exec just t\n"),
 )
 
