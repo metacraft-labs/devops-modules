@@ -39,7 +39,7 @@ TOKEN_EXPR = "${{ steps.app-token.outputs.token }}"
 MINT = "actions/create-github-app-token@"
 SETUP = "metacraft-labs/metacraft-github-actions/setup-dev-env@"
 REPRO = "metacraft-labs/metacraft-github-actions/setup-reprobuild@"
-PINNED = ("actions/create-github-app-token@", "metacraft-labs/")
+PINNED = ("actions/", "metacraft-labs/")
 RECIPES = ("dev-exec just lint", "dev-exec just test")
 EMPTY = ("", " ", "\n", ",", " ,\n, ")
 
@@ -180,6 +180,8 @@ CONTROLS = (
     ("mirror-artifacts-s3 by a short commit", "mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca",
      "mirror-artifacts-s3@24155c68"),
     ("the token action by tag", f"{MINT}acaece7d8da19e4b5d04e168913c70a76932682e", f"{MINT}v3"),
+    ("checkout by tag", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7"),
+    ("upload-artifact by tag", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "actions/upload-artifact@v7"),
     ("no test step", "        run: dev-exec just test\n", "        run: dev-exec just t\n"),
 )
 
