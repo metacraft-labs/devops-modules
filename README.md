@@ -101,6 +101,8 @@ jobs:
     secrets: inherit
 ```
 
+The CI token can read only the repositories in the `repositories` input, by default `codetracer-trace-format` and `codetracer-trace-format-nim`. A recorder that needs another private repository passes the full list, one name per line.
+
 #### [`reusable-terraform-ci.yml`](.github/workflows/reusable-terraform-ci.yml)
 
 Terraform/OpenTofu CI for a single root, in one of three modes: `pr` (offline checks + plan), `apply` (apply on merge), `drift` (scheduled drift check). It has a large input surface (backends, credential modes, Checkov, smoke tests); see [`terraform/ci/README.md`](terraform/ci/README.md) for the root `metadata.json` contract and the `terraform-ci-matrix` generator that feeds it.

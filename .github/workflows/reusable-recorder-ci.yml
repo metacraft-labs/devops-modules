@@ -45,13 +45,24 @@ on:
       token-owner:
         description: >
           Whitespace-separated GitHub owner(s) whose repositories the CI token
-          authenticates, forwarded to setup-dev-env's `token-owner`. A recorder
-          whose `.github/sibling-repos` names an `owner/name` sibling outside
-          `metacraft-labs` (for example `aiken-lang/stdlib`) lists that owner
-          here too: setup-dev-env refuses a sibling owner the token does not
-          cover, so without this input the recorder could not clone it at all.
+          authenticates, forwarded to setup-dev-env's `token-owner`. A public
+          sibling of another owner (for example `aiken-lang/stdlib`) needs no
+          entry: setup-dev-env clones it without a credential. Any other owner
+          is listed after `metacraft-labs`.
         type: string
         default: 'metacraft-labs'
+      repositories:
+        description: >
+          The `metacraft-labs` repositories the CI token may read: names
+          separated by newlines or commas, not empty. The token gets
+          `contents: read` on these and nothing else. Name the siblings that
+          setup-dev-env clones, and any private repository it fetches. A public
+          repository may be left out: every installation token can read it. The
+          default is the two siblings that every recorder clones.
+        type: string
+        default: |
+          codetracer-trace-format
+          codetracer-trace-format-nim
       install-repro:
         description: >
           Install the `repro` CLI (setup-reprobuild) after setup-dev-env and the
@@ -88,6 +99,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Refuse an empty repository list
+        # create-github-app-token reads an empty list as every repository the
+        # App can read.
+        shell: bash
+        env:
+          REPOSITORIES: ${{ inputs.repositories }}
+        run: |
+          if [[ "$REPOSITORIES" != *[A-Za-z0-9]* ]]; then
+            echo "::error::reusable-recorder-ci: repositories must name at least one repository"
+            exit 1
+          fi
+
       - name: Generate CI token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -95,12 +118,18 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: ${{ inputs.repositories }}
+          permission-contents: read
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: ${{ inputs.env-flavor }}
           gh-token: ${{ steps.app-token.outputs.token }}
+          # Newer versions refuse a gh-token that reads anything outside this
+          # list, or that can write. Older versions do not know the input and
+          # ignore it with a warning.
+          repositories: ${{ inputs.repositories }}
           token-owner: ${{ inputs.token-owner }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}

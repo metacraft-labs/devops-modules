@@ -32,6 +32,23 @@
             touch "$out"
           '';
 
+      # reusable-recorder-ci.yml mints a read-only token for exactly the
+      # repositories it tells setup-dev-env about.
+      checks.reusable-recorder-ci-token =
+        pkgs.runCommand "reusable-recorder-ci-token"
+          {
+            # bash runs the guard step's own script against each list.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_recorder_ci_token.py} \
+              ${../.github/workflows/reusable-recorder-ci.yml}
+            touch "$out"
+          '';
+
       checks.reusable-flake-checks-cancellation =
         pkgs.runCommand "reusable-flake-checks-cancellation"
           {
