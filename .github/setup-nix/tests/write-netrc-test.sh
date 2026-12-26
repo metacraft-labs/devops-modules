@@ -633,7 +633,7 @@ check "concurrent rotations do not print the token" "$assertion_rc"
 # ── §8 reusable-workflow secret contract and precedence ────────────────────────
 for workflow_and_count in \
   'reusable-lint.yml:1' \
-  'reusable-flake-checks-ci-matrix.yml:5'; do
+  'reusable-flake-checks-ci-matrix.yml:6'; do
   workflow_name="${workflow_and_count%%:*}"
   expected_precedence_count="${workflow_and_count##*:}"
   workflow="$repo_root/.github/workflows/$workflow_name"

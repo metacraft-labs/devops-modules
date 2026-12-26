@@ -73,7 +73,7 @@
 
             workflow = Path("${flakeChecksWorkflow}").read_text()
             expressions = re.findall(r"nix-github-token:\s*\$\{\{(.*?)\}\}", workflow)
-            assert len(expressions) == 5, "every Nix setup job must be covered"
+            assert len(expressions) == 6, "every Nix setup job must be covered"
             for expression in expressions:
                 names = [part.strip() for part in expression.split("||")]
                 assert names == ["secrets.NIX_GITHUB_TOKEN",
