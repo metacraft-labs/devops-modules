@@ -555,6 +555,7 @@
           ''
             python3 - <<'PY'
             import os
+            import re
             import subprocess
             import tempfile
             from pathlib import Path
@@ -568,21 +569,39 @@
                 for index, line in enumerate(lines)
                 if line.strip() == f"- name: {step_name}"
             ]
-            assert len(step_indexes) == 1, (
-                f"expected exactly one {step_name!r} step, got {len(step_indexes)}"
+            # `build` has a twin, `build-push`, that may push to the cache. Each
+            # carries this step once, with the same text.
+            job_starts = [
+                index
+                for index, line in enumerate(lines)
+                if re.fullmatch(r"  [A-Za-z0-9_-]+:", line)
+            ]
+            step_jobs = [
+                lines[max(start for start in job_starts if start < index)].strip(" :")
+                for index in step_indexes
+            ]
+            assert step_jobs == ["build", "build-push"], (
+                f"expected one {step_name!r} step in build and one in build-push, "
+                f"found it in {step_jobs}"
             )
 
             step_start = step_indexes[0]
             step_indent = len(lines[step_start]) - len(lines[step_start].lstrip())
-            step_end = len(lines)
-            for index in range(step_start + 1, len(lines)):
-                if lines[index].strip() and (
-                    len(lines[index]) - len(lines[index].lstrip())
-                ) <= step_indent:
-                    step_end = index
-                    break
-            step_lines = lines[step_start:step_end]
-            step = "\n".join(step_lines)
+
+            def step_text(start):
+                end = start + 1
+                while end < len(lines) and (
+                    not lines[end].strip()
+                    or len(lines[end]) - len(lines[end].lstrip()) > step_indent
+                ):
+                    end += 1
+                return "\n".join(lines[start:end]).rstrip()
+
+            step = step_text(step_start)
+            assert step_text(step_indexes[1]) == step, (
+                f"the {step_name!r} steps of build and build-push differ"
+            )
+            step_lines = step.split("\n")
 
             env_index = next(
                 (
@@ -610,7 +629,9 @@
                 key, separator, value = line.strip().partition(":")
                 assert separator, f"invalid S3 mirror env entry: {line!r}"
                 step_env[key] = value.strip().strip("'\"")
-                step_env_line_indexes[key] = step_start + step_line_index
+                step_env_line_indexes[key] = [
+                    start + step_line_index for start in step_indexes
+                ]
 
             compatibility_env = {
                 "AWS_REQUEST_CHECKSUM_CALCULATION": "WHEN_REQUIRED",
@@ -625,9 +646,9 @@
                     for index, line in enumerate(lines)
                     if line.strip().startswith(f"{key}:")
                 ]
-                assert occurrences == [step_env_line_indexes[key]], (
-                    f"{key} must be declared exactly once and only in the credentialed "
-                    f"S3 mirror step; found workflow lines {[index + 1 for index in occurrences]}"
+                assert occurrences == step_env_line_indexes[key], (
+                    f"{key} must be declared once in each credentialed S3 mirror step "
+                    f"and nowhere else; found workflow lines {[index + 1 for index in occurrences]}"
                 )
 
             assert "secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID" in step_env.get(
