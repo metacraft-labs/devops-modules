@@ -66,10 +66,12 @@ on:
       install-repro:
         description: >
           Install the `repro` CLI (setup-reprobuild) after setup-dev-env and the
-          optional prep, before lint/test. A recorder whose tests qualify against
-          a real Repro engine sets this: the nix flavor of setup-dev-env installs
-          no `repro`, and the flake dev shells do not provide one. Off by default,
-          so recorders that do not need it pay nothing.
+          optional prep, before lint/test. Set it to true in the change that
+          makes `just lint` or `just test` call `repro`: the nix flavor of
+          setup-dev-env installs none, and the flake dev shells do not provide
+          one. The prepare recipe runs before the install and cannot use it.
+          Off by default, because where no prebuilt engine exists
+          (linux-arm64, macOS) the install compiles it on every run.
         type: boolean
         default: false
     secrets:
@@ -141,14 +143,12 @@ jobs:
         run: dev-exec just ${{ inputs.prepare-recipe }}
 
       - name: Install the repro CLI
-        # Opt-in (`install-repro`). Some recorders' `just lint` / `just test`
-        # qualify their managed-hook code against a real, selected Repro engine
-        # and deliberately fail without one rather than skipping. The recorder
-        # flakes' dev shells do not provide `repro` (locally the operator's own
-        # engine is used, the one that services their managed hooks), and the
-        # nix flavor of setup-dev-env installs none, so install it here with the
-        # same action and default release (`latest`) that setup-dev-env uses for
-        # ci-reprobuild.yml. It prepends the CLI to PATH for later steps, and
+        # Opt-in (`install-repro`). A recipe that calls `repro` stops with exit
+        # 127 without it. The nix flavor of setup-dev-env installs none, and the
+        # recorder flakes' dev shells do not provide one (locally the operator's
+        # own engine is used, the one that services their managed hooks). This is
+        # the action, and so the Reprobuild revision, that setup-dev-env installs
+        # for ci-reprobuild.yml. It prepends the CLI to PATH for later steps, and
         # `dev-exec` (`nix develop --command`) keeps that PATH.
         if: inputs.install-repro
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
@@ -163,6 +163,9 @@ jobs:
         run: dev-exec just lint
 
       - name: Test
+        # The only step that builds and tests the recorder: `just test` builds
+        # what it tests, and the prepare recipe only what it needs itself. Do
+        # not add a cargo or `just build` step beside it.
         run: dev-exec just test
 
       - name: Upload test logs on failure

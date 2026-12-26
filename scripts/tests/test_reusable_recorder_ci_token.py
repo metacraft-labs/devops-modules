@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Contract test: reusable-recorder-ci.yml hands setup-dev-env a scoped, read-only token.
+"""Contract test: reusable-recorder-ci.yml mints a scoped, read-only token and can install repro.
 
 Newer versions of setup-dev-env refuse a gh-token that comes without
 `repositories`, reads anything outside that list, or can write. So the token is
 minted for exactly the list that setup-dev-env is given, with `contents: read`
 alone, and an empty list, which would mint a token for every repository, is
 refused first.
+
+A caller whose `just` recipes call `repro` asks for the install. It is off by
+default, comes before the first recipe that needs it, and cannot fail
+unnoticed. `just test` is the only step that builds and tests the recorder; the
+prepare recipe may build what it needs. Lint and Test always run, and their
+failure fails the job.
 
 Usage: test_reusable_recorder_ci_token.py [WORKFLOW]
 Without WORKFLOW it checks this repository's file. After the file passes, each
@@ -29,6 +35,8 @@ LIST_EXPR = "${{ inputs.repositories }}"
 TOKEN_EXPR = "${{ steps.app-token.outputs.token }}"
 MINT = "actions/create-github-app-token@"
 SETUP = "metacraft-labs/metacraft-github-actions/setup-dev-env@"
+REPRO = "metacraft-labs/metacraft-github-actions/setup-reprobuild@"
+RECIPES = ("dev-exec just lint", "dev-exec just test")
 EMPTY = ("", " ", "\n", ",", " ,\n, ")
 
 
@@ -48,12 +56,44 @@ def accepted_names(text: str) -> list[str]:
     return [name for name in re.split(r"[\s,]+", text) if name]
 
 
+def repro_errors(workflow: dict) -> list[str]:
+    errors: list[str] = []
+    switch = (workflow.get(True) or workflow["on"])["workflow_call"]["inputs"].get("install-repro", {})
+    if switch.get("type") != "boolean" or switch.get("default") is not False:
+        errors.append(f"install-repro defaults to {switch.get('default')!r}")
+    steps = [step for spec in workflow["jobs"].values() for step in spec.get("steps", [])]
+    runs = [str(step.get("run", "")).strip() for step in steps]
+    installs = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith(REPRO)]
+    if len(installs) != 1:
+        return errors + [f"expected one setup-reprobuild, found {len(installs)}"]
+    install = steps[installs[0]]
+    if install.get("if") != "inputs.install-repro" or install.get("continue-on-error"):
+        errors.append("the repro install can be skipped or fail unnoticed")
+    if install["with"].get("gh-token") != TOKEN_EXPR:
+        errors.append("setup-reprobuild does not get the token minted here")
+    for name, spec in workflow["jobs"].items():
+        if "if" in spec or "continue-on-error" in spec:
+            errors.append(f"job {name!r} can be skipped or fail unnoticed")
+    for step, run in zip(steps, runs):
+        if run in RECIPES and set(step) != {"name", "run"}:
+            errors.append(f"{run!r} has more than a name and a command: {sorted(step)}")
+    for recipe in RECIPES:
+        if runs.count(recipe) != 1:
+            errors.append(f"{recipe!r} is not run exactly once")
+        elif runs.index(recipe) < installs[0]:
+            errors.append(f"{recipe!r} runs before repro is installed")
+    for run in runs:
+        if re.search(r"\bcargo\b|\bjust build\b|\brepro (build|test)\b", run):
+            errors.append(f"a step builds or tests beside `just test`: {run!r}")
+    return errors
+
+
 def validate(text: str) -> list[str]:
     try:
         workflow = yaml.safe_load(text)
     except yaml.YAMLError as error:
         return [f"not YAML: {error}"]
-    errors: list[str] = []
+    errors = repro_errors(workflow)
     default = str(
         (workflow.get(True) or workflow["on"])["workflow_call"]["inputs"].get("repositories", {}).get("default", "")
     )
@@ -117,7 +157,24 @@ CONTROLS = (
      "        default: ''\n"),
     ("guard that passes everything", "            exit 1\n", "            exit 0\n"),
     ("guard that can be skipped", f"      - name: {GUARD}\n", f"      - name: {GUARD}\n        if: false\n"),
+    ("repro on by default", "        type: boolean\n        default: false\n", "        type: boolean\n        default: true\n"),
+    ("repro install that never runs", "        if: inputs.install-repro\n", "        if: false\n"),
+    ("repro install that may fail", "        if: inputs.install-repro\n",
+     "        if: inputs.install-repro\n        continue-on-error: true\n"),
+    ("a test step that never runs", "        run: dev-exec just test\n", "        if: false\n        run: dev-exec just test\n"),
+    ("a lint step whose failure is ignored", "        run: dev-exec just lint\n",
+     "        continue-on-error: true\n        run: dev-exec just lint\n"),
+    ("a job whose failure is ignored", "    runs-on: ${{ matrix.runner }}\n",
+     "    runs-on: ${{ matrix.runner }}\n    continue-on-error: true\n"),
+    ("a direct build beside just test", "      - name: Lint\n",
+     "      - name: Build\n        run: dev-exec just build\n\n      - name: Lint\n"),
+    ("no test step", "        run: dev-exec just test\n", "        run: dev-exec just t\n"),
 )
+
+
+LINT = "      - name: Lint\n        run: dev-exec just lint\n\n"
+INSTALL = "      - name: Install the repro CLI\n"
+TOO_EARLY = "'dev-exec just lint' runs before repro is installed"
 
 
 def main() -> int:
@@ -130,10 +187,13 @@ def main() -> int:
                 failures.append(f"control {name!r}: its text occurs {text.count(old)} times")
             elif not validate(text.replace(old, new)):
                 failures.append(f"control {name!r} was accepted")
+        moved = text.replace(LINT, "").replace(INSTALL, LINT + INSTALL)
+        if (text.count(LINT), text.count(INSTALL)) != (1, 1) or validate(moved) != [TOO_EARLY]:
+            failures.append(f"control 'lint before repro': {validate(moved)}")
     for failure in failures:
         print(f"FAIL: {failure}", file=sys.stderr)
     if not failures:
-        print(f"PASS: {path.name}, {len(CONTROLS)} weakened versions refused")
+        print(f"PASS: {path.name}, {len(CONTROLS) + 1} weakened versions refused")
     return 1 if failures else 0
 
 

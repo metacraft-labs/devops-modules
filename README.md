@@ -103,6 +103,8 @@ jobs:
 
 The CI token can read only the repositories in the `repositories` input, by default `codetracer-trace-format` and `codetracer-trace-format-nim`. A recorder that needs another private repository passes the full list, one name per line.
 
+A recorder whose `just lint` or `just test` calls `repro` passes `install-repro: true`; the workflow then installs the CLI before both. It is off by default, because on linux-arm64 and macOS the install can take 16 to 44 minutes.
+
 #### [`reusable-terraform-ci.yml`](.github/workflows/reusable-terraform-ci.yml)
 
 Terraform/OpenTofu CI for a single root, in one of three modes: `pr` (offline checks + plan), `apply` (apply on merge), `drift` (scheduled drift check). It has a large input surface (backends, credential modes, Checkov, smoke tests); see [`terraform/ci/README.md`](terraform/ci/README.md) for the root `metadata.json` contract and the `terraform-ci-matrix` generator that feeds it.
