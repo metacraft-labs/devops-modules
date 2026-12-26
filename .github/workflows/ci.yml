@@ -18,9 +18,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A job that runs on our own runners, or calls a workflow that does, runs for a
+  # pull request only when its branch is in this repository.
+
   # Secrets are named rather than inherited: this workflow runs on pull
   # requests, so it passes the read-only Attic token and never the push one.
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/reusable-lint.yml
     secrets:
       ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
@@ -31,6 +35,7 @@ jobs:
       CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
   test-mcl:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Measured over the last 100 CI runs: successful runs take 2-3 minutes.
     # Without a bound, a hung test (see mcl.utils.process) held a self-hosted
     # runner for the 6-hour default on every PR, starving other repos' jobs.
@@ -61,6 +66,7 @@ jobs:
   # exported to $GITHUB_ENV. Uses the fixture flake under
   # `.github/setup-nix/tests/devshell-fixture/`.
   test-setup-nix-devshell:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Validate setup-nix devShell build-failure detection
     # Successful runs: at most 5 minutes (last 100 CI runs).
     timeout-minutes: 20
@@ -181,6 +187,7 @@ jobs:
   # wrong in either direction — too strict, or not checking at all — one of
   # these real platform contracts says so.
   test-setup-nix-verification:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Validate setup-nix verification (${{ matrix.system }})
     # Successful runs: at most 1 minute; failures at most 10 (last 100 CI runs).
     timeout-minutes: 20
@@ -313,6 +320,7 @@ jobs:
   # deletes the bridge from a copy of the Justfile and requires the bound to
   # fail ("MUTATION KILLED"), which is what shows the first step can fail.
   test-runquota-bridge:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 30
     runs-on: [self-hosted, linux, x64]
     steps:
@@ -339,6 +347,7 @@ jobs:
         run: bash tests/test_runquota_bridge.sh --mutate
 
   test-mcl-secret-integration:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Successful runs: at most 20 minutes (last 100 CI runs).
     timeout-minutes: 45
     runs-on: [self-hosted, linux, x64]
@@ -361,6 +370,7 @@ jobs:
         run: nix run .#checks.x86_64-linux.secret-integration
 
   ci:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/reusable-flake-checks-ci-matrix.yml
     permissions:
       contents: read
@@ -421,6 +431,7 @@ jobs:
   # this job to both labels.
   # `nested`: the act step runs Docker inside the job's own container.
   test-act:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
     runs-on: [self-hosted, linux, x64, ephemeral, nested]
