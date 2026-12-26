@@ -961,6 +961,24 @@
             touch "$out"
           '';
 
+      # The apply job of reusable-cloudflare-import.yml refuses an
+      # environment_name outside its list in its first step, before anything
+      # that uses a credential.
+      checks.reusable-cloudflare-import-environment =
+        pkgs.runCommand "reusable-cloudflare-import-environment"
+          {
+            # bash runs the guard step's own script against each name.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_cloudflare_import_environment.py} \
+              ${../.github/workflows/reusable-cloudflare-import.yml}
+            touch "$out"
+          '';
+
       # Every reusable Terraform job sets a provider cache under $HOME and
       # minutes-long download retries before its first `tofu init`, and never
       # lets the cache bypass the lock-file hashes.

@@ -22,7 +22,10 @@ on:
           GitHub Environment the apply job runs in: the credential boundary for
           the apply secrets, and the subject of its OIDC token. Callers that
           keep their apply credentials in a reviewer-protected environment
-          (e.g. `terraform-apply`) name it here.
+          (e.g. `terraform-apply`) name it here. Only `production` and
+          `terraform-apply` are accepted; the apply job refuses any other name
+          in its first step. That step cannot tell whether the environment is
+          protected: its reviewers and branch policy are the caller's to set.
         type: string
         required: false
         default: production
@@ -490,6 +493,24 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner) }}
     environment: ${{ inputs.environment_name }}
     steps:
+      # First, before the checkouts (they use the job's token) and every step
+      # that uses a secret or requests an OIDC token. GitHub has already
+      # resolved `environment:` by now, so its rules have applied and a
+      # deployment is recorded even for a refused name.
+      - name: Refuse an unlisted environment
+        shell: bash
+        env:
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT_NAME" in
+            production | terraform-apply) ;;
+            *)
+              echo "::error::environment_name must be production or terraform-apply, not '${ENVIRONMENT_NAME//[^A-Za-z0-9._\/-]/?}'."
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
