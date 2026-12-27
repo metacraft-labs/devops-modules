@@ -307,7 +307,9 @@ def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, s
     withs = [step_block(all_steps[i], "with") for i in installs]
 
     def running(mode: str) -> list[int]:
-        return [i for i, s in enumerate(all_steps) if f'pinned-nix.sh" {mode}' in s]
+        # The whole mode: `fetch` is not `fetch-installer`.
+        mode_re = re.compile(rf'pinned-nix\.sh" {re.escape(mode)}(?![\w-])')
+        return [i for i, s in enumerate(all_steps) if mode_re.search(s)]
 
     fetch, check, report = running("fetch"), running("check"), running("report")
     if len(fetch) != 1:

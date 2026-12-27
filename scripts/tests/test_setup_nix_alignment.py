@@ -155,6 +155,21 @@ def main() -> int:
         lambda d: edit(d / "action.yml", 'pinned-nix.sh" fetch', 'true" fetch'),
         "expected exactly one pinned-nix.sh fetch step, found 0",
     )
+    fetch_run = '      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch\n'
+    another = "\n    - name: Another download\n      shell: bash\n"
+    expect_drift(
+        "the pinned tarball is downloaded twice",
+        lambda d: edit(d / "action.yml", fetch_run, fetch_run + another + fetch_run),
+        "expected exactly one pinned-nix.sh fetch step, found 2",
+    )
+    # `fetch-installer` is another mode of the script, not a second `fetch`.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fetch_installer = fetch_run.replace(" fetch\n", " fetch-installer\n")
+        edit(make_mga(root) / "action.yml", fetch_run, fetch_run + another + fetch_installer)
+        result = run(root)
+        assert result.returncode == 0, f"fetch-installer counted as a fetch:\n{result.stdout}{result.stderr}"
+        print("ok   a fetch-installer step is not a second fetch step")
     expect_drift(
         "the installed version is not checked",
         lambda d: edit(d / "action.yml", 'pinned-nix.sh" check', 'true" check'),
