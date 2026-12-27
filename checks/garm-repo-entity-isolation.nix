@@ -119,7 +119,7 @@ top@{ ... }:
 
       dummyProvider = mf: {
         backend = "qemu-windows-arm";
-        gostiPath = "/nonexistent/gosti";
+        vmHarnessPath = "/nonexistent/gosti";
         stateDir = "/var/lib/garm-provider-gosti";
         images.golden.sourceImage = "/nonexistent/golden";
         manifestFile = mf;
