@@ -35,7 +35,7 @@ let
   excludedTests = (
     lib.concatStringsSep "|" [
       "(nix\\.(build|run|eval))"
-      "fetchJson|(coda\.)"
+      "fetchJson"
       "isCached"
       "generateShardMatrix"
     ]

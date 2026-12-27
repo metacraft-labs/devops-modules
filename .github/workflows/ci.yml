@@ -58,7 +58,7 @@ jobs:
           devshell: default
 
       - name: Build and test the `mcl-devops` command
-        run: dub test --root packages/mcl-devops -- -e 'fetchJson|(coda\.)|nix.run|nix.build'
+        run: dub test --root packages/mcl-devops -- -e 'fetchJson|nix.run|nix.build'
 
   # Regression test for the setup-nix action: a devShell that fails to build
   # must make the action fail (not silently report success and surface later as
