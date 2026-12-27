@@ -123,7 +123,7 @@ capability label sets, so a consumer that just calls them inherits the migration
 | `reusable-merge.yml`                  | `runner`                                        | `["self-hosted","linux","x64"]`                                                                                        |
 | `reusable-nix-diff.yml`               | `runner`                                        | `["self-hosted","linux","x64"]`                                                                                        |
 | `reusable-flake-checks-ci-matrix.yml` | `runners` / `non-nix-runner` / `results-runner` | label sets per Nix system (`x86_64-linux` → `[self-hosted,linux,x64]`, `aarch64-darwin` → `[self-hosted,macos,arm64]`) |
-| `reusable-recorder-ci.yml`            | `runners`                                       | `[[self-hosted,linux,x64],[self-hosted,linux,arm64],[self-hosted,macos,arm64]]`                                        |
+| `reusable-recorder-ci.yml`            | `runners`                                       | `[[self-hosted,linux,x64],[self-hosted,macos,arm64]]`                                                                  |
 
 The RD3 `reusable-choose-runner.yml` preflight already emits its self-hosted
 target as a capability label set (`fallback` default

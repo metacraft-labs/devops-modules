@@ -92,7 +92,7 @@ jobs:
 
 #### [`reusable-recorder-ci.yml`](.github/workflows/reusable-recorder-ci.yml)
 
-Shared lint-and-test CI for the CodeTracer recorder fleet: `setup-dev-env`, an optional recorder-specific `just` prep recipe (`prepare-recipe`), then `just lint` / `just test`, with failure logs uploaded to GitHub and mirrored to the S3 artifact store.
+Shared lint-and-test CI for the CodeTracer recorder fleet: `setup-dev-env`, an optional recorder-specific `just` prep recipe (`prepare-recipe`), then `just lint` / `just test`, with failure logs uploaded to GitHub and mirrored to the S3 artifact store. For a public repository, Linux arm64 runs as a job of its own on a GitHub-hosted runner; it names no secret, reads its siblings and flake inputs anonymously and does not mirror its logs.
 
 ```yml
 jobs:

@@ -16,6 +16,10 @@ failure fails the job.
 The token action and every action of metacraft-github-actions are named by a
 full commit.
 
+Linux arm64 is a job of its own for a public calling repository. It names no
+secret, its own token can only read, and its steps are those of `lint-and-test`
+without the token and the log mirror.
+
 Usage: test_reusable_recorder_ci_token.py [WORKFLOW]
 Without WORKFLOW it checks this repository's file. After the file passes, each
 negative control weakens it in memory and must be refused.
@@ -23,6 +27,7 @@ negative control weakens it in memory and must be refused.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import subprocess
@@ -41,6 +46,17 @@ SETUP = "metacraft-labs/metacraft-github-actions/setup-dev-env@"
 REPRO = "metacraft-labs/metacraft-github-actions/setup-reprobuild@"
 PINNED = ("actions/", "metacraft-labs/")
 RECIPES = ("dev-exec just lint", "dev-exec just test")
+MIRROR = "metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@"
+MAIN = "lint-and-test"
+ARM = "lint-and-test-linux-arm64"
+CHOOSE = "choose-linux-arm64"
+PUBLIC = "github.event.repository.visibility == 'public'"
+CHOOSER = {
+    "if": PUBLIC,
+    "permissions": {"contents": "read"},
+    "uses": "metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml",
+    "with": {"preferred": "ubuntu-24.04-arm", "fallback": '["self-hosted","linux","arm64"]'},
+}
 EMPTY = ("", " ", "\n", ",", " ,\n, ")
 
 
@@ -92,11 +108,60 @@ def repro_errors(workflow: dict) -> list[str]:
     return errors
 
 
+def arm_steps(steps: list[dict]) -> list[dict]:
+    """The steps of `lint-and-test` as the Linux arm64 job runs them."""
+    expected = []
+    for step in copy.deepcopy(steps):
+        uses = str(step.get("uses", ""))
+        if step.get("name") == GUARD or uses.startswith((MINT, MIRROR)):
+            continue
+        if uses.startswith(SETUP):
+            step["with"] = {key: step["with"][key] for key in ("env-flavor", "token-owner")}
+        elif uses.startswith(REPRO):
+            del step["with"]
+        elif uses.startswith("actions/upload-artifact@"):
+            step["with"]["name"] = "test-logs-linux-arm64"
+        expected.append(step)
+    return expected
+
+
+def arm_errors(workflow: dict) -> list[str]:
+    errors: list[str] = []
+    jobs = workflow["jobs"]
+    if set(jobs) != {MAIN, CHOOSE, ARM}:
+        return [f"unexpected jobs: {sorted(jobs)}"]
+    default = (workflow.get(True) or workflow["on"])["workflow_call"]["inputs"]["runners"]["default"]
+    if any({"linux", "arm64"} <= set(labels) for labels in yaml.safe_load(default)):
+        errors.append("the default runners name Linux arm64, which has its own job")
+    # `env`, `defaults` or `permissions` of the workflow would reach every job.
+    if {"on" if key is True else key for key in workflow} != {"name", "on", "jobs"}:
+        errors.append(f"unexpected keys in the workflow: {sorted(map(str, workflow))}")
+    path, _, commit = str(jobs[CHOOSE].get("uses", "")).partition("@")
+    if {**jobs[CHOOSE], "uses": path} != CHOOSER or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        errors.append(f"the runner is chosen by {jobs[CHOOSE]}")
+    arm = jobs[ARM]
+    if arm.get("if") != PUBLIC:
+        errors.append(f"job {ARM!r} is not limited to public repositories")
+    if arm.get("permissions") != {"contents": "read"}:
+        errors.append(f"job {ARM!r} has the permissions {arm.get('permissions')}")
+    if re.search(r"\bsecrets\b|github\.token|app-token", str(arm)):
+        errors.append(f"job {ARM!r} names a secret or a token")
+    if set(arm) != {"name", "if", "needs", "permissions", "runs-on", "timeout-minutes", "steps"}:
+        errors.append(f"unexpected keys in job {ARM!r}: {sorted(arm)}")
+    if arm.get("needs") != CHOOSE or arm.get("runs-on") != "${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}":
+        errors.append(f"job {ARM!r} does not run on the chosen runner")
+    if arm.get("steps") != arm_steps(jobs[MAIN]["steps"]):
+        errors.append(f"the steps of {ARM!r} are not those of {MAIN!r}")
+    return errors
+
+
 def validate(text: str) -> list[str]:
+    """The rules of `lint-and-test`; `arm_errors` holds those of Linux arm64."""
     try:
         workflow = yaml.safe_load(text)
     except yaml.YAMLError as error:
         return [f"not YAML: {error}"]
+    workflow["jobs"] = {name: spec for name, spec in workflow["jobs"].items() if name not in (CHOOSE, ARM)}
     errors = repro_errors(workflow)
     default = str(
         (workflow.get(True) or workflow["on"])["workflow_call"]["inputs"].get("repositories", {}).get("default", "")
@@ -186,6 +251,32 @@ CONTROLS = (
 )
 
 
+# Each weakens only the Linux arm64 jobs, or what they take over from the default.
+ARM_CONTROLS = (
+    ("arm64 back in the default runners", '["self-hosted","linux","x64"], ', '["self-hosted","linux","arm64"], '),
+    ("a chooser by branch", "@146ea35853f859bcf78cc5da7fa53705a825da30", "@dev"),
+    ("a job token that can write", "    needs: choose-linux-arm64\n    permissions:\n      contents: read\n",
+     "    needs: choose-linux-arm64\n    permissions:\n      contents: write\n"),
+    ("the default job token", "    needs: choose-linux-arm64\n    permissions:\n      contents: read\n",
+     "    needs: choose-linux-arm64\n"),
+    ("private repositories too", f"    if: {PUBLIC}\n    needs:", "    needs:"),
+    ("a cache token", "          token-owner: ${{ inputs.token-owner }}\n\n",
+     "          token-owner: ${{ inputs.token-owner }}\n          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}\n\n"),
+    ("every secret in the environment", "    needs: choose-linux-arm64\n",
+     "    needs: choose-linux-arm64\n    env:\n      ALL: ${{ toJSON(secrets) }}\n"),
+    ("a fixed runner", "    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}\n",
+     "    runs-on: [self-hosted, linux, arm64]\n"),
+    ("no test step", "      - name: Test\n        run: dev-exec just test\n\n", ""),
+    ("every secret in the workflow's environment", "\njobs:\n", "\nenv:\n  ALL: ${{ toJSON(secrets) }}\n\njobs:\n"),
+    ("a workflow shell that hides failures", "\njobs:\n",
+     "\ndefaults:\n  run:\n    shell: bash {0} || true\n\njobs:\n"),
+    ("workflow permissions", "\njobs:\n", "\npermissions: write-all\n\njobs:\n"),
+    ("a chooser for x64", "      preferred: ubuntu-24.04-arm\n", "      preferred: ubuntu-24.04\n"),
+    ("a chooser of another owner", "uses: metacraft-labs/devops-modules/", "uses: example/devops-modules/"),
+    ("a chooser given the secrets", "    with:\n      preferred:", "    secrets: inherit\n    with:\n      preferred:"),
+)
+
+
 LINT = "      - name: Lint\n        run: dev-exec just lint\n\n"
 INSTALL = "      - name: Install the repro CLI\n"
 TOO_EARLY = "'dev-exec just lint' runs before repro is installed"
@@ -194,20 +285,28 @@ TOO_EARLY = "'dev-exec just lint' runs before repro is installed"
 def main() -> int:
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else WORKFLOW_PATH
     text = path.read_text(encoding="utf-8")
-    failures = validate(text)
+    failures = validate(text) + arm_errors(yaml.safe_load(text))
     if not failures:
+        # The two jobs share step texts: a control changes only its own part.
+        main_part, arm_part = text[: text.index(f"  {CHOOSE}:\n")], text[text.index(f"  {CHOOSE}:\n") :]
         for name, old, new in CONTROLS:
-            if text.count(old) != 1:
-                failures.append(f"control {name!r}: its text occurs {text.count(old)} times")
-            elif not validate(text.replace(old, new)):
+            if main_part.count(old) != 1:
+                failures.append(f"control {name!r}: its text occurs {main_part.count(old)} times")
+            elif not validate(main_part.replace(old, new) + arm_part):
                 failures.append(f"control {name!r} was accepted")
-        moved = text.replace(LINT, "").replace(INSTALL, LINT + INSTALL)
-        if (text.count(LINT), text.count(INSTALL)) != (1, 1) or validate(moved) != [TOO_EARLY]:
+        for name, old, new in ARM_CONTROLS:
+            head, part = (main_part, arm_part) if old in arm_part else ("", text)
+            if part.count(old) != 1:
+                failures.append(f"arm64 control {name!r}: its text occurs {part.count(old)} times")
+            elif not arm_errors(yaml.safe_load(head + part.replace(old, new))):
+                failures.append(f"arm64 control {name!r} was accepted")
+        moved = main_part.replace(LINT, "").replace(INSTALL, LINT + INSTALL) + arm_part
+        if (main_part.count(LINT), main_part.count(INSTALL)) != (1, 1) or validate(moved) != [TOO_EARLY]:
             failures.append(f"control 'lint before repro': {validate(moved)}")
     for failure in failures:
         print(f"FAIL: {failure}", file=sys.stderr)
     if not failures:
-        print(f"PASS: {path.name}, {len(CONTROLS) + 1} weakened versions refused")
+        print(f"PASS: {path.name}, {len(CONTROLS) + len(ARM_CONTROLS) + 1} weakened versions refused")
     return 1 if failures else 0
 
 
