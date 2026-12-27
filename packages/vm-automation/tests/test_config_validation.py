@@ -10,7 +10,11 @@ ignores unknown fields, so `click: {text: ..., xoffset: 50}` clicks the text
 centre with no offset and nothing fails, and it passes any modifier name on
 to the VNC client.
 
-STATUS: expected failure. Both defect cases carry
+Every structured command type is covered (`click` and its `offset`,
+`wait`, `click_at`, `hotkey`, `move_mouse`), so the check cannot stay green
+while any one of them still drops an undefined field.
+
+STATUS: expected failure. The defect cases carry
 `unittest.expectedFailure`, which reports an unexpected success as a
 failure, so the suite turns red once the runner validates: remove the
 decorators then. The control (the schema's own forms parse) is checked in
@@ -41,6 +45,19 @@ def load_engine():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+# One case per structured command type, each with one field its type does
+# not define (or, for `click`, an `offset` that is not an {x, y} mapping).
+UNDEFINED_FIELD_CASES = (
+    {"click": {"text": "Agree", "index": -1, "button": "left"}},
+    {"click": {"text": "Agree", "offset": {"x": 1, "z": 2}}},
+    {"click": {"text": "Agree", "offset": 5}},
+    {"wait": {"text": "Agree", "timout": 5}},
+    {"click_at": {"x": 1, "y": 2, "button": "right"}},
+    {"hotkey": {"modifiers": ["shift"], "key": "r", "repeat": 2}},
+    {"move_mouse": {"x": 1, "y": 2, "button": 1}},
+)
 
 
 class RunnerRefusesWhatTheSchemaDoesNotDefine(unittest.TestCase):
@@ -76,6 +93,21 @@ class RunnerRefusesWhatTheSchemaDoesNotDefine(unittest.TestCase):
     def test_a_modifier_outside_the_schema_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             self.setup.parse_command({"hotkey": {"modifiers": ["win"], "key": "r"}})
+
+    @unittest.expectedFailure
+    def test_a_modifier_that_is_not_a_listed_name_is_refused(self) -> None:
+        # Names match exactly, in lowercase, as the schema lists them.
+        for modifiers in (["Shift"], ["CMD"], [1], ["shift", None]):
+            with self.subTest(modifiers=modifiers), self.assertRaises(ValueError):
+                self.setup.parse_command(
+                    {"hotkey": {"modifiers": modifiers, "key": "r"}}
+                )
+
+    @unittest.expectedFailure
+    def test_every_command_type_refuses_a_field_it_does_not_define(self) -> None:
+        for cmd in UNDEFINED_FIELD_CASES:
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                self.setup.parse_command(cmd)
 
 
 if __name__ == "__main__":
