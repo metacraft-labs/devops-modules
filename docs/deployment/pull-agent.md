@@ -125,6 +125,24 @@ Retry handling is bounded:
 
 - Source read or fetch failures are retryable.
 - Apply failures are retryable until `maxAttempts` is reached.
+- A closure restore that fails transiently (the `agent-restore` event's
+  `cache_restore_failed` error is `retryable`: HTTP 5xx, a timeout, a
+  connection reset) does not increment `attempts`. The agent records
+  `deferred` with error code `cache_restore_backoff` and adds `retryAt` (Unix
+  seconds), `backoffSeconds` and `restoreFailures` (consecutive transient
+  failures) to its status. Runs before `retryAt` do not touch the cache. The
+  delay starts at two minutes and doubles per consecutive transient failure up
+  to one hour, plus up to the same again in jitter derived from the target and
+  the failure time, so hosts that miss the cache together retry apart. There is
+  no transient budget: a cache that stays broken keeps the host `deferred` and
+  retrying about hourly, and every failed restore still emits
+  `cache_restore_failed` (`mcl_deployment_cache_restore_failures_total`) for
+  alerting. The backoff is kept per target in
+  `<stateDir>/cache-restore-backoff/<target>.json`, so a newer manifest waits
+  for it too. A successful restore or a non-retryable restore failure (HTTP
+  4xx, unrecognised output) clears it; the latter is an ordinary failed attempt.
+  A direct `deploy-apply` run has no retry loop: a transient restore failure
+  fails it with exit 1, as before.
 - A pre-switch readiness hook that exits with status 75 records `deferred`,
   remains retryable, and does not increment `attempts`. Other hook failures are
   ordinary apply failures and consume an attempt.

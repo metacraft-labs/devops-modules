@@ -11,6 +11,15 @@ name: 'Cloudflare Import (reusable)'
 on:
   workflow_call:
     inputs:
+      environment_name:
+        description: >-
+          GitHub Environment the apply job runs in: the credential boundary for
+          the apply secrets, and the subject of its OIDC token. Callers that
+          keep their apply credentials in a reviewer-protected environment
+          (e.g. `terraform-apply`) name it here.
+        type: string
+        required: false
+        default: production
       root_config:
         description: 'Root under terraform/, e.g. cloudflare/<name>-prod'
         type: string
@@ -301,13 +310,13 @@ jobs:
         run: rm -f "$RUNNER_TEMP/ci-key" "$RUNNER_TEMP/cloudflare-token"
 
   # ---------------------------------------------------------------------------
-  # Apply: import-only apply (dispatch mode=apply, production environment).
+  # Apply: import-only apply (dispatch mode=apply, inputs.environment_name).
   # ---------------------------------------------------------------------------
   apply:
     needs: offline
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'apply'
     runs-on: ${{ fromJSON(inputs.runner) }}
-    environment: production
+    environment: ${{ inputs.environment_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

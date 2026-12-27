@@ -7,7 +7,7 @@
 # reproducible VM images. Uses native YAML format for validation and IDE support.
 #
 # Usage:
-#   yaml-automation-runner --config macos-sequoia.yml --vnc localhost:5902
+#   yaml-automation-runner --config macos-sequoia.yml --vnc-host localhost --vnc-port 5902
 #
 # Prerequisites:
 #   - macOS Sequoia BaseSystem.img (from fetchMacOSBaseSystem)

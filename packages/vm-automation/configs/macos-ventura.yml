@@ -8,7 +8,7 @@
 # validation and IDE support.
 #
 # Usage:
-#   yaml-automation-runner --config macos-ventura.yml --vnc localhost:5900
+#   yaml-automation-runner --config macos-ventura.yml --vnc-host localhost --vnc-port 5900
 #
 # Prerequisites:
 #   - macOS Ventura BaseSystem.img (from fetchMacOSBaseSystem)

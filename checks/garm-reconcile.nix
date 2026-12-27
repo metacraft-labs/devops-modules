@@ -522,6 +522,26 @@ top@{ ... }:
                     assert dss.get("enabled", False) is False, \
                         f"declared enabled=false scale set is ENABLED (enabled_flag bug): {dss}"
 
+            with subtest("(a2) a switch reaches the reconcile through garm-reconcile-kick, without waiting for it"):
+                node = pruneoff
+                # The switch reloads the kick (reloadIfChanged); the reload must
+                # queue a fresh reconcile and return at once, and the reconcile
+                # itself must not be restarted by the switch (restartIfChanged).
+                node.succeed(
+                    "grep -qx 'X-RestartIfChanged=false' \"$(systemctl show garm-reconcile.service -p FragmentPath --value)\""
+                )
+                node.succeed(
+                    "grep -qx 'X-ReloadIfChanged=true' \"$(systemctl show garm-reconcile-kick.service -p FragmentPath --value)\""
+                )
+                before = node.succeed("systemctl show garm-reconcile.service -p InvocationID --value").strip()
+                node.succeed("timeout 20 systemctl reload garm-reconcile-kick.service")
+                node.wait_until_succeeds(
+                    f"[ \"$(systemctl show garm-reconcile.service -p InvocationID --value)\" != {before!r} ]",
+                    timeout=60,
+                )
+                node.wait_for_unit("garm-reconcile.service")
+                print("ok: reloading garm-reconcile-kick queued a new garm-reconcile run")
+
             with subtest("(b) IDEMPOTENT: a second reconcile run makes zero changes"):
                 node = pruneoff
                 oid = org_id(node, "metacraft-labs")

@@ -7,7 +7,7 @@
 # reproducible VM images. Uses native YAML format for validation and IDE support.
 #
 # Usage:
-#   yaml-automation-runner --config macos-tahoe.yml --vnc localhost:5903
+#   yaml-automation-runner --config macos-tahoe.yml --vnc-host localhost --vnc-port 5903
 #
 # Prerequisites:
 #   - macOS Tahoe BaseSystem.img (from fetchMacOSBaseSystem)

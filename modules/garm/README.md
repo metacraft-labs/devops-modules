@@ -338,6 +338,24 @@ and hostile pool `extra_specs` cannot change the remote create command.
   > `garm-reconcile` oneshot adds the credential when absent and updates it when
   > drifted, from the same declared App id / installation id / staged PEM.
 
+- **PAT credentials** (`github.<name>.authType = "pat"`, `tokenFile`) are the
+  form a repository owned by a personal account needs: no org App installation
+  covers it. The token is staged like the App PEM (LoadCredential, then a `0600`
+  file under `stateDir`) but gets **no** `[[github]]` block, since that block
+  would have to carry the token itself. `garm-reconcile` registers it through
+  GARM's API (`POST`/`PUT /api/v1/github/credentials`) with the token in the
+  request body, never on a command line, and re-sends it on every run: rotating
+  the file and restarting `garm.service` is the whole rotation. A credential's
+  auth type cannot change in place; declaring an existing name with the other
+  type fails the reconcile (exit 3) naming the credential.
+
+  ```nix
+  services.garm.github.zah-dotfiles = {
+    authType = "pat";
+    tokenFile = config.age.secrets."github-runners/zah-dotfiles-credential".path;
+  };
+  ```
+
 - **Controller URLs** (`metadata_url`, `callback_url`) go in `[default]` and must be
   guest-reachable (host bridge IP).
 - **Provider** is a `[[provider]]` external block pointing at the
@@ -441,6 +459,25 @@ scale sets to the declared shape — creating what is missing, updating what has
 drifted, and doing nothing on a second run. Undeclared entities are left alone
 unless `reconcile.pruneUnmanaged` is also set. `garm-cli controller update
 --minimum-job-age-backoff 0` makes scale-to-zero react eagerly.
+
+**Repository entities.** Every scale set, pool, capability pool and burst pool
+belongs to an org (`org = "<org>"`) or a repository (`repo = "owner/name"`),
+never both (asserted). For a `repo`, the reconcile runs `garm-cli repository
+add --owner … --name … --credentials …` (a DB operation; GARM does not call
+GitHub) and creates the pool or scale set with `--repo <id>`. The webhook
+secret follows the org rules (shared `webhookSecretFile`, else random). Prune
+covers scale sets in declared repositories the same way as in declared orgs.
+Proven by `t_garm_repo_entities` (`checks/garm-repo-entities.nix`, GARM
+`33ec0921`).
+
+```nix
+services.garm.capabilityPools.zah-dotfiles-linux = {
+  requires = [ "linux" "x64" ];
+  repo = "zah/dotfiles";
+  credentials = "zah-dotfiles";   # a PAT or an App credential
+  policyLabels = [ "ephemeral" "repo:zah/dotfiles" ];
+};
+```
 
 ---
 
