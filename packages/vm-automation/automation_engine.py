@@ -11,7 +11,7 @@ commands via VNC, using OCR for text recognition.
 
 Uses native YAML structures for type safety, IDE support, and validation.
 
-Schema: nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md
+Schema: packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md
 Architecture: specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md
 Reference: vendor/vm-research/cua/libs/lume/src/Unattended/*.swift
 """
@@ -229,7 +229,7 @@ class UnattendedSetup:
             raise ValueError(
                 f"Invalid command type: {type(cmd)}. Expected dict.\n"
                 "Commands must use native YAML format. "
-                "See nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md for details."
+                "See packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md for details."
             )
 
         return self._parse_native_command(cmd)
