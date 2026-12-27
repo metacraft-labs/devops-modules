@@ -94,11 +94,6 @@ INTENTIONAL_WITH_DIFFERENCES = {
         "devops-modules adds allow-symlinked-store when the runner's /nix is a "
         "symlink; metacraft-github-actions has no such case"
     ),
-    "source-tag": (
-        "devops-modules pins the nix-installer release the action downloads "
-        "(otherwise its newest stable release); metacraft-github-actions "
-        "still takes stable. Remove this entry once it pins the same tag"
-    ),
     "github-token": (
         "devops-modules gives the installer an empty token, which "
         "checks.setup-nix-installer-token requires; metacraft-github-actions "

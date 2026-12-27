@@ -1,41 +1,25 @@
 name: Setup Nix Environment
 description: >
-  Install the pinned Nix (pins/nix.json), configure nix.conf with access-tokens
-  and netrc for private GitHub repos, set up Git URL rewrites for authenticated
-  submodule cloning, and configure the caller-provided binary caches.
+  Install the pinned Nix (pins/nix.json) and configure the caller-provided
+  binary caches. It installs no GitHub credential for later steps: a step that
+  fetches private GitHub repositories runs inside refresh-build-auth (`run:`),
+  which hands a token scoped to the named repositories to that step only.
 
 inputs:
   gh-token:
-    description: GitHub token for accessing private repos
-    required: true
-  token-owner:
     description: >
-      Whitespace-separated GitHub owner(s) whose repositories `gh-token` is
-      allowed to authenticate. The Git CLI credential is installed as a
-      `credential.https://github.com/<owner>/.helper` that reads the job's
-      current token from `$MCL_JOB_CREDENTIALS_DIR/git-token` when GitHub
-      challenges a request, so it covers those owners' repositories and nothing
-      else — not nixpkgs, not `nim-lang/*`, not any other third party a build
-      happens to fetch from github.com. While setup-dev-env's credential broker
-      owns that file (a job that did not declare `git-access: write`), the
-      broker's token is kept rather than `gh-token`.
+      Ignored. setup-nix used to install this token for every later step (in
+      nix.conf access-tokens, a netrc and the job's Git credential); it now
+      installs no GitHub credential at all, and warns when one is passed. Run
+      a step that fetches private repositories inside refresh-build-auth.
+    required: false
+    default: ""
+  token-owner:
+    description: Ignored, with `gh-token`.
     required: false
     default: "metacraft-labs"
   extra-token-url-prefixes:
-    description: >
-      Optional whitespace/newline-separated extra `https://github.com/...` URL
-      prefixes the Git CLI credential should also cover. This is the deliberate
-      path for a cross-org PRIVATE clone authenticated by a per-repo minted
-      secret: name the repository (e.g.
-      `https://github.com/some-partner/one-repo.git`) or that owner's prefix
-      (`https://github.com/some-partner/`). Matching is by slash-delimited path
-      prefix, so naming one repository does not authenticate its neighbours.
-      A second, easily missed use: a cross-org PUBLIC fetch that must stop
-      being anonymous. GitHub accepts any VALID credential on a public
-      repository without requiring it to be scoped there, so this org's App
-      token declared for `https://github.com/status-im/` lifts those fetches
-      off the per-IP unauthenticated budget the ephemeral fleet shares (see
-      `reprobuild-provision/provision-reprobuild-siblings.sh`).
+    description: Ignored, with `gh-token`.
     required: false
     default: ""
   substituters:
@@ -105,7 +89,6 @@ runs:
       id: nix_check
       shell: bash
       run: |
-        printf 'nix-auth-module=%s\n' "${GITHUB_ACTION_PATH}/../refresh-build-auth/nix-auth.cjs" >> "$GITHUB_OUTPUT"
         if command -v nix >/dev/null 2>&1; then
           echo "preinstalled=true" >> "$GITHUB_OUTPUT"
         else
@@ -147,27 +130,53 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
 
+    # The installer binary is pinned too, by release tag and SHA-256
+    # (pins/nix.json `installer`), and verified before it is made executable.
+    # Without `local-root` the action downloads the newest nix-installer, or
+    # runs one from its tool cache, and runs it as root unverified. The
+    # action itself is held to the commit of its v22 tag.
+    - name: Download the pinned nix-installer
+      id: pinned-installer
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch-installer
+
+    # Both install steps give the action an empty `github-token`. The input's
+    # default is the job's token, and the action writes a non-empty value into
+    # Nix's system configuration (`access-tokens`), where every later step can
+    # read it. The install needs no token: the installer and the Nix tarball
+    # are the local files downloaded above. tests/no-job-credential-test.py
+    # holds this.
     - name: Install Nix
       id: install-nix
       if: steps.nix_check.outputs.preinstalled != 'true'
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ""
 
     - name: Revert the failed Nix install before retrying
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
       shell: bash
+      env:
+        SETUP_NIX_INSTALLER: ${{ steps.pinned-installer.outputs.installer }}
+        SETUP_NIX_INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ""
 
     - name: The installed Nix is the pinned Nix
       if: steps.nix_check.outputs.preinstalled != 'true'
@@ -199,7 +208,7 @@ runs:
         # `${{ }}` interpolation is textual substitution into the command file
         # the runner writes to disk and executes, so the secret ends up in that
         # file and in any `set -x` trace of it. An env var is neither.
-        GH_TOKEN: ${{ inputs.gh-token }}
+        GH_TOKEN_GIVEN: ${{ inputs.gh-token != '' }}
         EXTRA_SUBSTITUTERS: ${{ inputs.substituters }}
         EXTRA_TRUSTED_PUBLIC_KEYS: ${{ inputs.trusted-public-keys }}
         # The cache credential belongs here and not only in the Attic step
@@ -221,32 +230,22 @@ runs:
           fi
         }
         trap 'report_exit "$?" "$BASH_COMMAND"' EXIT
-        echo "::add-mask::$GH_TOKEN"
+        if [ "$GH_TOKEN_GIVEN" = true ]; then
+          echo "::warning::setup-nix: gh-token is ignored. No GitHub credential is installed for later steps; run a step that fetches private repositories inside refresh-build-auth (run:), with the repositories it reads."
+        fi
         # `if`, not `[ … ] && echo`: under `set -e` the latter exits the step
         # with status 1 on the empty-token path, which is every caller today.
         if [ -n "${ATTIC_TOKEN:-}" ]; then echo "::add-mask::$ATTIC_TOKEN"; fi
 
-        # The SECRETS do not go into $HOME. On the persistent self-hosted
-        # runners $HOME outlives the job, and a token written there was
-        # inherited by later jobs that never set up credentials of their own:
-        # an hour after it was minted it answered `401 Bad credentials`, three
-        # minutes into an unrelated job (codetracer-launcher job 126423778474).
-        # The token goes into a private directory under RUNNER_TEMP, which the
-        # runner empties between jobs; nix.conf reaches it through `!include`
-        # (Nix ignores a missing `!include` file), and the include also points
-        # `netrc-file` at the job netrc. Once the directory is gone that means
-        # no credential, rather than a dead one. (Not a symlink in $HOME: a
-        # link left dangling into a deleted directory breaks the next action
-        # that `touch`es the netrc, as devops-modules' setup-nix does.) Keeping the token in files rather than in
-        # NIX_CONFIG is also what lets refresh-build-auth and the credential
-        # broker (setup-dev-env `app-id`) replace it in place for steps, and
-        # daemons, that started before the refresh.
-        # `umask 077` still matters: these files must be mode 600.
+        # The cache credential (attic-token) does not go into $HOME: on the
+        # persistent self-hosted runners $HOME outlives the job. It goes into a
+        # private directory under RUNNER_TEMP, which the runner empties between
+        # jobs; nix.conf reaches it through `!include` (Nix ignores a missing
+        # `!include` file), which points `netrc-file` at the job netrc. No
+        # GitHub token is written anywhere: every later step could read it.
         umask 077
         mkdir -p "$HOME/.config/nix"
         cred_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-        # Reuse the directory the credential broker (setup-dev-env `app-id`)
-        # already rotates, if this job has one.
         if [ -n "${MCL_JOB_CREDENTIALS_DIR:-}" ] && [ -d "$MCL_JOB_CREDENTIALS_DIR" ] && [ ! -L "$MCL_JOB_CREDENTIALS_DIR" ]; then
           cred_dir="$MCL_JOB_CREDENTIALS_DIR"
         else
@@ -259,87 +258,6 @@ runs:
           exit 1
           ;;
         esac
-        # A credential broker running in this directory owns its GitHub token
-        # (refresh-build-auth/job-credentials.cjs, brokerGithubToken; keep the
-        # two tests in step). Its token is never older than gh-token, and
-        # writing gh-token over it left a job on a token that expired 18
-        # minutes before the broker's next mint (2026-11-12, 401 at minute 60).
-        # No `broker.stop`, and `broker.pid` a positive decimal naming a
-        # process we can signal whose argv (where /proc shows it) ends in
-        # `job-credentials.cjs daemon`, so a reused pid is no owner. An empty
-        # gh-token is unchanged.
-        tokens_file="$cred_dir/nix-access-tokens.conf"
-        broker_owns_token() {
-          local pid pid_text="" argv=()
-          [ -n "$GH_TOKEN" ] && [ ! -e "$cred_dir/broker.stop" ] && [ -f "$tokens_file" ] || return 1
-          # `read`, never the command-substitution file-read shortcut (the
-          # regression test forbids the form): when broker.pid is missing --
-          # every job with no broker that runs setup-nix twice, e.g. the
-          # workflow's and setup-reprobuild's source-build fallback -- bash
-          # 5.2 under `set -e` exits the whole step on the failed redirection,
-          # even in a condition, and the `2>/dev/null` that line carried hid
-          # the message too. A `read` whose input cannot be opened just
-          # fails. It reads the whole file (`-d ''` stops at EOF only).
-          [ -f "$cred_dir/broker.pid" ] || return 1
-          IFS= read -r -d '' pid_text 2>/dev/null <"$cred_dir/broker.pid" || :
-          [[ $pid_text =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]] || return 1
-          pid="${BASH_REMATCH[1]}"
-          kill -0 "$pid" 2>/dev/null || return 1
-          [ -e /proc/self ] || return 0
-          mapfile -d '' -t argv 2>/dev/null <"/proc/$pid/cmdline" || return 1
-          [ "${#argv[@]}" -ge 2 ] && [ "${argv[-1]}" = daemon ] && [ "${argv[-2]##*/}" = job-credentials.cjs ]
-        }
-        # Bash builtins only, here and in broker_owns_token: a runner's PATH
-        # need not carry sed, tr or even cat (macOS mcl-bench-001 had no sed,
-        # codetracer-ruby-recorder job 131126540101, "sed: command not found").
-        if broker_owns_token; then
-          broker_entries=" "
-          while IFS= read -r tokens_line || [ -n "$tokens_line" ]; do
-            if [[ $tokens_line =~ ^[[:space:]]*access-tokens[[:space:]]*=(.*)$ ]]; then
-              broker_entries+="${BASH_REMATCH[1]} "
-            fi
-          done <"$tokens_file"
-          broker_entries="${broker_entries//[[:space:]]/ }"
-          if [[ $broker_entries =~ \ github\.com=([^[:space:]]+)\  ]]; then
-            GH_TOKEN="${BASH_REMATCH[1]}"
-            echo "::add-mask::$GH_TOKEN"
-            echo "setup-nix: the job credential broker owns this job's GitHub token; keeping it rather than gh-token"
-          fi
-        fi
-
-        # NOTE (scoping): unlike the Git CLI credential installed below, these
-        # two mechanisms are HOST-granular and stay that way here, deliberately:
-        #
-        #   * `netrc` has no path granularity at all — `machine github.com` is
-        #     the finest scope the format has.
-        #   * `access-tokens` DOES support `github.com/<owner>=<token>` (Nix
-        #     matches the entry as a slash-delimited prefix of host+path), but
-        #     that landed in Nix 2025-02. This action deliberately SKIPS
-        #     installing Nix when one is already present (pre-installed
-        #     ephemeral images, NixOS runners), so the running Nix version is not
-        #     something this action controls, and an older one would read
-        #     `github.com/<owner>=` as an entry matching nothing — silently
-        #     unauthenticating every private flake input in the org.
-        #
-        # Both send the token only to github.com, which issued it, and both
-        # reach only Nix's OWN HTTP traffic (`github:` inputs, tarballs,
-        # `builtins.fetch*` downloads); the exposure is that a third-party
-        # `github:` input gets it too. Narrowing them needs a Nix version
-        # floor, which is a separate change.
-        #
-        # They do NOT reach a `git+https://` input, and reading this note as if
-        # they did sends a diagnosis the wrong way. That fetcher execs the `git`
-        # binary with no credential of any kind (intercepted argv+env on Nix
-        # 2.25.2/2.28.5/2.28.7; `netrc`, `accessToken` and `extraHeader` occur
-        # nowhere in libfetchers/{git,git-utils}.cc through 2.35.2), so it is
-        # authenticated by the process's git configuration -- the Git CLI
-        # credential below -- or not at all, and a third-party one rides the
-        # fleet's shared per-IP anonymous budget. Its 401 prints `fatal: could
-        # not read Username for 'https://github.com'`, which does NOT prove
-        # that no credential was sent: with no credential helper reachable
-        # (GIT_CONFIG_GLOBAL=/dev/null), a REJECTED preemptive header prints
-        # the identical line. Diagnose by asking which configured scope matches
-        # the failing URL, not by the message.
         cat << EOF > "$HOME/.config/nix/nix.conf"
           # Enable flakes + nix-command additively, so this holds even when the
           # DeterminateSystems installer is skipped because Nix is pre-installed
@@ -381,14 +299,12 @@ runs:
           # this job brings a credential of its own (see the include below).
           extra-substituters = https://cache.nixos.org $EXTRA_SUBSTITUTERS
           extra-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= $EXTRA_TRUSTED_PUBLIC_KEYS
-          !include $cred_dir/nix-access-tokens.conf
+          !include $cred_dir/nix-job.conf
         EOF
 
-        # The job netrc. It carries github.com — for Nix's
-        # internal git fetcher, needed by `?submodules=1` flake references that
-        # clone via git — and, when `attic-token` is supplied, the private
-        # binary cache the caller just added to `substituters`. Without that
-        # second entry nix has no credential for a cache it has been told to
+        # The job netrc. It carries, when `attic-token` is supplied, the private
+        # binary cache the caller just added to `substituters`, and nothing
+        # else (no github.com entry). Without that entry nix has no credential for a cache it has been told to
         # use, gets 401 from `nix-cache-info`, disables it and builds
         # everything not on cache.nixos.org from source.
         #
@@ -412,27 +328,20 @@ runs:
           job_netrc="$cred_dir/netrc"
         fi
         NETRC_PATH="$job_netrc" bash "${GITHUB_ACTION_PATH}/write-nix-netrc.sh"
-        # The include nix.conf reads last: the token, and the job netrc when
-        # it is the one in force. $HOME keeps an EMPTY netrc, replacing the
-        # credentials earlier versions of this action (and devops-modules'
-        # setup-nix) left there.
-        {
-          printf 'access-tokens = github.com=%s\n' "$GH_TOKEN"
-          if [ "$job_netrc" = "$cred_dir/netrc" ]; then printf 'netrc-file = %s\n' "$job_netrc"; fi
-        } >"$cred_dir/nix-access-tokens.conf"
+        # The include nix.conf reads last: the job netrc when it is the one in
+        # force. $HOME keeps an EMPTY netrc, replacing the credentials earlier
+        # versions of this action (and devops-modules' setup-nix) left there.
+        # An access-tokens file an earlier version left in a reused directory
+        # is removed with it.
+        rm -f "$cred_dir/nix-access-tokens.conf" "$cred_dir/git-token"
+        if [ "$job_netrc" = "$cred_dir/netrc" ]; then
+          printf 'netrc-file = %s\n' "$job_netrc" >"$cred_dir/nix-job.conf"
+        else
+          : >"$cred_dir/nix-job.conf"
+        fi
         rm -f "$HOME/.config/nix/netrc"
         : >"$HOME/.config/nix/netrc"
         echo "MCL_JOB_CREDENTIALS_DIR=$cred_dir" >>"$GITHUB_ENV"
-
-    - name: Select job-scoped Nix GitHub authentication
-      uses: actions/github-script@v7
-      env:
-        GH_TOKEN: ${{ inputs.gh-token }}
-        TOKEN_OWNERS: ${{ inputs.token-owner }}
-        GHA_NIX_AUTH_MODULE: ${{ steps.nix_check.outputs.nix-auth-module }}
-      with:
-        script: |
-          require(process.env.GHA_NIX_AUTH_MODULE).refreshNix();
 
     # Prove the caches nix was just told about are READABLE, with the netrc it
     # will use, before any step asks it to substitute. An unreadable cache is
@@ -470,21 +379,12 @@ runs:
         SETUP_NIX_PROBE_NIX_CONF="$HOME/.config/nix/nix.conf" \
           bash "${{ github.action_path }}/probe-substituters.sh"
 
-    - name: Configure Git authentication
-      # Scoped to the org's own repositories and to this job. See the long
-      # rationale in configure-git-auth.sh; in short, the credential this used
-      # to install was a global, URL-embedded, catch-all rewrite, and each of
-      # those three words was a separate problem. It is now a credential
-      # helper reading the job's Git token file, which this step writes
-      # (unless the broker owns it) in the credential directory the Nix step
-      # above created or reused, so the broker and refresh-build-auth can
-      # rotate it for later steps. Contract suite:
-      # setup-nix/configure-git-auth-test.sh.
+    - name: Configure Git
+      # Credential-free: the ssh -> https URL rewrites, and removal of the
+      # credentials earlier jobs left in $HOME or in a reused job credential
+      # directory. No Git credential is installed for later steps; see
+      # configure-git-auth.sh. Contract suite: setup-nix/configure-git-auth-test.sh.
       shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.gh-token }}
-        TOKEN_OWNERS: ${{ inputs.token-owner }}
-        EXTRA_TOKEN_URL_PREFIXES: ${{ inputs.extra-token-url-prefixes }}
       run: bash "${{ github.action_path }}/configure-git-auth.sh"
 
     - name: Start Attic watch-store
@@ -494,11 +394,15 @@ runs:
         ATTIC_TOKEN: ${{ inputs.attic-token }}
         ATTIC_CACHE: ${{ inputs.attic-cache }}
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: |
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # The fleet's locked Nixpkgs, not the registry's `nixpkgs`: the client
+        # that receives the cache token is the one the pin names.
+        nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"
+        attic=(nix shell --accept-flake-config "$nixpkgs#attic-client" -c attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend

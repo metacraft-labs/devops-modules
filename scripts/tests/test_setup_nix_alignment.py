@@ -6,9 +6,12 @@ is metacraft-labs/metacraft-github-actions `setup-nix/action.yml` at a515a0a,
 refreshed after both actions moved the job credentials out of HOME and began
 appending to the host's caches (this repository's 0c51dda, its aaea729), with
 its Nix install steps then replaced by the DNS wait and the revert-then-retry
-that both actions gained together (2026-11-25). It was last refreshed, as a
+that both actions gained together (2026-11-25). It was refreshed, as a
 whole copy, when both actions began installing the pinned Nix
-(metacraft-github-actions pins/nix.json, 2026-12-08).
+(metacraft-github-actions pins/nix.json, 2026-12-08), and again, as a whole
+copy of metacraft-github-actions `agents` f703abc, when both began running
+the pinned nix-installer binary (`local-root`, pins/nix.json `installer`)
+and building their fallbacks from the locked Nixpkgs (2026-12-27).
 
 It is compared against THIS repository's real action, so the first test also
 works as an offline drift guard from this side: change a nix.conf setting or
@@ -103,11 +106,13 @@ def main() -> int:
     )
     expect_drift("probe suite missing", lambda d: (d / "tests/probe-substituters-test.sh").unlink(), "missing setup-nix/tests/probe-substituters-test.sh")
 
-    # The Nix install retry.
+    # The Nix install retry. The fixture pins the installer action by commit,
+    # with its tag in a comment, as this side does.
+    installer = "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22"
     retry_if = "    - name: Install Nix (second attempt)\n      if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'\n"
     expect_drift(
         "install retry removed",
-        lambda d: edit(d / "action.yml", retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n", retry_if + "      uses: ./no-installer\n"),
+        lambda d: edit(d / "action.yml", retry_if + "      uses: " + installer + "\n", retry_if + "      uses: ./no-installer\n"),
         "expected two nix-installer-action steps",
     )
     expect_drift(
@@ -132,7 +137,7 @@ def main() -> int:
     )
     expect_drift(
         "installer version differs",
-        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("nix-installer-action@v22", "nix-installer-action@v99")),
+        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace(installer, "DeterminateSystems/nix-installer-action@v99")),
         "installer action differs",
     )
     expect_drift(
@@ -144,7 +149,8 @@ def main() -> int:
 
     # The pinned Nix.
     package = "        nix-package-url: ${{ steps.pinned-nix.outputs.path }}\n"
-    retry_with = retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n      with:\n        determinate: false\n"
+    retry_with = (retry_if + "      uses: " + installer + "\n      with:\n        determinate: false\n"
+                  "        local-root: ${{ steps.pinned-installer.outputs.root }}\n")
     expect_drift(
         "the retry installs the bundled Nix",
         lambda d: edit(d / "action.yml", retry_with + package, retry_with),
@@ -152,7 +158,7 @@ def main() -> int:
     )
     expect_drift(
         "the pinned tarball is not downloaded",
-        lambda d: edit(d / "action.yml", 'pinned-nix.sh" fetch', 'true" fetch'),
+        lambda d: edit(d / "action.yml", 'pinned-nix.sh" fetch\n', 'true" fetch\n'),
         "expected exactly one pinned-nix.sh fetch step, found 0",
     )
     fetch_run = '      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch\n'
@@ -209,10 +215,9 @@ def main() -> int:
         assert result.returncode == 1 and "which does not run read-locked-nix-pin.sh" in result.stdout, result.stdout
         print("ok   devops-modules reads the pin through read-locked-nix-pin.sh")
 
-    # The installer action pinned by commit. This side pins it as
-    # `@<commit> # v22` while the fixture still says `@v22`; the aligned case
-    # above is that pair. Each case below rewrites this side's two install
-    # steps.
+    # The installer action pinned by commit. Both sides pin it as
+    # `@<commit> # v22`; the aligned case above is that pair. Each case below
+    # rewrites this side's two install steps.
     pinned = "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22"
 
     def devops_installer(new: str, needle: str | None, name: str) -> None:
@@ -232,7 +237,7 @@ def main() -> int:
                 assert result.returncode == 1 and needle in result.stdout, f"{name}: expected {needle!r} in:\n{result.stdout}"
             print(f"ok   {name}")
 
-    devops_installer(pinned, None, "the right commit with `# v22` is aligned with the other side's @v22")
+    devops_installer(pinned, None, "the right commit with `# v22` is aligned with the other side's pin")
     devops_installer(
         "DeterminateSystems/nix-installer-action@0000000000000000000000000000000000000000 # v22",
         "but v22 is recorded as ef8a148080ab6020fd15196c2084a2eea5ff2d25",
@@ -259,16 +264,30 @@ def main() -> int:
         devops = root / "devops"
         shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
         action = devops / ".github/setup-nix/action.yml"
-        lines = [line for line in action.read_text().splitlines(keepends=True) if not line.startswith("        source-tag: ")]
-        text = "".join(lines)
-        anchor = "        determinate: false\n"
-        assert text.count(anchor) == 2, "expected this side's install and retry to set determinate: false"
-        first, second = text.split(anchor, 2)[0:2], text.split(anchor, 2)[2]
-        text = first[0] + anchor + "        source-tag: v3.25.0\n" + first[1] + anchor + "        source-tag: v0.0.0\n" + second
-        action.write_text(text)
+        text = action.read_text()
+        extra = [line for line in text.splitlines(keepends=True) if line.startswith("        extra-conf: ")]
+        assert len(extra) == 2 and extra[0] == extra[1], "expected this side's install and retry to set the same extra-conf"
+        head, tail = text.rsplit(extra[1], 1)
+        action.write_text(head + "        extra-conf: allow-symlinked-store = true\n" + tail)
         result = run(root, devops)
-        assert result.returncode == 1 and "the install and its retry set source-tag differently" in result.stdout, result.stdout
-        print("ok   the install and its retry pin the same installer release")
+        assert result.returncode == 1 and "the install and its retry set extra-conf differently" in result.stdout, result.stdout
+        print("ok   the install and its retry set the same intentional input")
+
+    # Both sides run the pinned installer binary (`local-root`); a release tag
+    # set on one side only is drift again, not an intentional difference.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        make_mga(root)
+        devops = root / "devops"
+        shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
+        action = devops / ".github/setup-nix/action.yml"
+        text = action.read_text()
+        anchor = "        local-root: ${{ steps.pinned-installer.outputs.root }}\n"
+        assert text.count(anchor) == 2, "expected this side's install and retry to set local-root"
+        action.write_text(text.replace(anchor, anchor + "        source-tag: v3.25.0\n"))
+        result = run(root, devops)
+        assert result.returncode == 1 and "installer install step: source-tag differs" in result.stdout, result.stdout
+        print("ok   a source-tag on one side only is drift")
 
     # Caller-supplied extras are interpolated differently on each side
     # (`${{ inputs.substituters }}` vs `$EXTRA_SUBSTITUTERS`); that alone is
