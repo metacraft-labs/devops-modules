@@ -32,6 +32,9 @@
   #
   # Runs in the build sandbox; no VM. The scripts are real build outputs, not
   # copies, so a change to any of them re-runs this check.
+  #
+  # Linux only: the scripts come from the nodes of three VM tests, which exist
+  # on Linux only.
   perSystem =
     { pkgs, self', ... }:
     let
@@ -109,100 +112,102 @@
       '';
     in
     {
-      checks.t_garm_scripts_list_their_tools =
-        pkgs.runCommand "t_garm_scripts_list_their_tools"
-          {
-            nativeBuildInputs = [
-              pkgs.python3
-              pkgs.coreutils
-              pkgs.gnugrep
-              pkgs.gnused
-              pkgs.util-linux
-            ];
-          }
-          ''
-            set -euo pipefail
-            fail() { echo "[t_garm_scripts_list_their_tools][FAIL] $1" >&2; exit 1; }
-            scan() { python3 -I ${checker} ${pkgs.shfmt}/bin/shfmt "$@"; }
-
-            # (1) GREEN on every module script, with anti-vacuity.
-            # render-config is built twice (with and without a provider
-            # rename); both builds are checked, and nine scripts are distinct.
-            n="$(for s in ${lib.escapeShellArgs scripts}; do basename "$s"; done | sort -u | wc -l)"
-            [ "$n" = 9 ] || fail "expected 9 distinct module scripts, found $n"
-            scan ${lib.escapeShellArgs scripts} | tee green.out || fail "a module script calls a command its PATH lacks"
-            grep -q '^garm-reconcile: OK ' green.out || fail "garm-reconcile was not checked"
-            checked="$(sed -n 's/^garm-reconcile: OK \([0-9]*\)$/\1/p' green.out)"
-            [ "$checked" -ge 20 ] || fail "only $checked commands resolved in garm-reconcile"
-            echo "[1] all $n module scripts list their tools"
-
-            # (2) RED: the real reconcile without gnugrep on its PATH.
-            grepdir="${pkgs.gnugrep}/bin"
-            grep -qF "$grepdir" ${reconcile} || fail "gnugrep is not on garm-reconcile's PATH line"
-            sed "/^export PATH=/s|$grepdir:||" ${reconcile} > garm-reconcile
-            if scan garm-reconcile > mut.out; then cat mut.out; fail "the mutant reconcile was accepted"; fi
-            grep -Eq '^garm-reconcile: MISSING [0-9]+: (.* )?grep( |$)' mut.out || { cat mut.out; fail "the mutant was not refused for grep"; }
-            echo "[2] the reconcile without gnugrep is refused"
-
-            # (3) RED: a fixture that calls awk unlisted.
-            if scan ${lib.getExe awkFixture} > awk.out; then cat awk.out; fail "the awk fixture was accepted"; fi
-            grep -q ': MISSING 1: awk$' awk.out || { cat awk.out; fail "the awk fixture was not refused for awk"; }
-            echo "[3] an unlisted awk is refused"
-
-            # (3b) wrappers, trap bodies, quoting, inline shells.
-            for f in ${lib.concatMapStringsSep " " lib.getExe wrapperFixtures}; do
-              if scan "$f" > w.out; then cat w.out; fail "$f was accepted"; fi
-              case "$f" in
-                *inline-shell) grep -q ': MISSING .*bash (runs a command string' w.out ;;
-                *opaque-wrapper) grep -q ': MISSING .*flock (runs a command this check does not unwrap)' w.out ;;
-                *) grep -Eq ': MISSING [0-9]+: awk$' w.out ;;
-              esac || { cat w.out; fail "$f was refused for the wrong reason"; }
-            done
-            scan ${lib.getExe trapReset} > reset.out || { cat reset.out; fail "trap - ERR or command -v was taken for a requirement"; }
-            echo "[3b] wrapped, trapped and quoted commands are checked; bash -c and flock are refused; command -v is a probe"
-
-            # (4) GUARD, then its negative control. run NAME EXE LEADER runs
-            # a probe directly, or as its process group's leader (setsid -w).
-            run() {
-              local name=$1 exe=$2 leader=$3 rc=0
-              if [ "$leader" = 1 ]; then
-                setsid -w "$exe" > "$name.out" 2> "$name.err" || rc=$?
-              else
-                "$exe" > "$name.out" 2> "$name.err" || rc=$?
-              fi
-              echo "$rc" > "$name.rc"
+      checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        t_garm_scripts_list_their_tools =
+          pkgs.runCommand "t_garm_scripts_list_their_tools"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.coreutils
+                pkgs.gnugrep
+                pkgs.gnused
+                pkgs.util-linux
+              ];
             }
-            stopped() {
-              local name=$1
-              [ "$(cat "$name.rc")" = 127 ] || { cat "$name.out" "$name.err"; fail "$name: exit status $(cat "$name.rc"), expected 127"; }
-              grep -qF "<3>missing-tool-probe: required command 'no-such-tool-for-this-check' is not on PATH" "$name.err" \
-                || { cat "$name.err"; fail "$name: the guard did not name the missing command"; }
-              grep -qx cleaned-up "$name.err" || { cat "$name.err"; fail "$name: the EXIT trap did not run"; }
-              if grep -q after "$name.out"; then cat "$name.out"; fail "$name: the script carried on"; fi
-              # Without a pipeline nothing the user sees dies of the signal:
-              # the handler ignores it. (With one, bash names the loop it
-              # stopped, which is the point.)
-              case "$name" in
-                cond*)
-                  if grep -q 'User defined signal' "$name.err"; then cat "$name.err"; fail "$name: the stop signal was reported as a crash"; fi ;;
-              esac
-            }
-            run cond ${lib.getExe (probe true condition)} 0
-            stopped cond
-            [ ! -s cond.out ] || { cat cond.out; fail "cond: the condition was read as an answer"; }
-            run cond-leader ${lib.getExe (probe true condition)} 1
-            stopped cond-leader
-            run loop-leader ${lib.getExe (probe true loop)} 1
-            stopped loop-leader
-            [ ! -s loop-leader.out ] || { cat loop-leader.out; fail "loop-leader: the loop body carried on"; }
-            run loop ${lib.getExe (probe true loop)} 0
-            stopped loop
-            run unguarded ${lib.getExe (probe false condition)} 0
-            [ "$(cat unguarded.rc)" = 0 ] || fail "the unguarded probe failed"
-            [ "$(cat unguarded.out)" = "$(printf 'no\nafter')" ] || { cat unguarded.out; fail "negative control: expected the hazard (no, after)"; }
-            echo "[4] the guard stops a script, and as group leader its loop, at a missing command; its cleanup runs; unguarded, the command reads as false"
+            ''
+              set -euo pipefail
+              fail() { echo "[t_garm_scripts_list_their_tools][FAIL] $1" >&2; exit 1; }
+              scan() { python3 -I ${checker} ${pkgs.shfmt}/bin/shfmt "$@"; }
 
-            touch $out
-          '';
+              # (1) GREEN on every module script, with anti-vacuity.
+              # render-config is built twice (with and without a provider
+              # rename); both builds are checked, and nine scripts are distinct.
+              n="$(for s in ${lib.escapeShellArgs scripts}; do basename "$s"; done | sort -u | wc -l)"
+              [ "$n" = 9 ] || fail "expected 9 distinct module scripts, found $n"
+              scan ${lib.escapeShellArgs scripts} | tee green.out || fail "a module script calls a command its PATH lacks"
+              grep -q '^garm-reconcile: OK ' green.out || fail "garm-reconcile was not checked"
+              checked="$(sed -n 's/^garm-reconcile: OK \([0-9]*\)$/\1/p' green.out)"
+              [ "$checked" -ge 20 ] || fail "only $checked commands resolved in garm-reconcile"
+              echo "[1] all $n module scripts list their tools"
+
+              # (2) RED: the real reconcile without gnugrep on its PATH.
+              grepdir="${pkgs.gnugrep}/bin"
+              grep -qF "$grepdir" ${reconcile} || fail "gnugrep is not on garm-reconcile's PATH line"
+              sed "/^export PATH=/s|$grepdir:||" ${reconcile} > garm-reconcile
+              if scan garm-reconcile > mut.out; then cat mut.out; fail "the mutant reconcile was accepted"; fi
+              grep -Eq '^garm-reconcile: MISSING [0-9]+: (.* )?grep( |$)' mut.out || { cat mut.out; fail "the mutant was not refused for grep"; }
+              echo "[2] the reconcile without gnugrep is refused"
+
+              # (3) RED: a fixture that calls awk unlisted.
+              if scan ${lib.getExe awkFixture} > awk.out; then cat awk.out; fail "the awk fixture was accepted"; fi
+              grep -q ': MISSING 1: awk$' awk.out || { cat awk.out; fail "the awk fixture was not refused for awk"; }
+              echo "[3] an unlisted awk is refused"
+
+              # (3b) wrappers, trap bodies, quoting, inline shells.
+              for f in ${lib.concatMapStringsSep " " lib.getExe wrapperFixtures}; do
+                if scan "$f" > w.out; then cat w.out; fail "$f was accepted"; fi
+                case "$f" in
+                  *inline-shell) grep -q ': MISSING .*bash (runs a command string' w.out ;;
+                  *opaque-wrapper) grep -q ': MISSING .*flock (runs a command this check does not unwrap)' w.out ;;
+                  *) grep -Eq ': MISSING [0-9]+: awk$' w.out ;;
+                esac || { cat w.out; fail "$f was refused for the wrong reason"; }
+              done
+              scan ${lib.getExe trapReset} > reset.out || { cat reset.out; fail "trap - ERR or command -v was taken for a requirement"; }
+              echo "[3b] wrapped, trapped and quoted commands are checked; bash -c and flock are refused; command -v is a probe"
+
+              # (4) GUARD, then its negative control. run NAME EXE LEADER runs
+              # a probe directly, or as its process group's leader (setsid -w).
+              run() {
+                local name=$1 exe=$2 leader=$3 rc=0
+                if [ "$leader" = 1 ]; then
+                  setsid -w "$exe" > "$name.out" 2> "$name.err" || rc=$?
+                else
+                  "$exe" > "$name.out" 2> "$name.err" || rc=$?
+                fi
+                echo "$rc" > "$name.rc"
+              }
+              stopped() {
+                local name=$1
+                [ "$(cat "$name.rc")" = 127 ] || { cat "$name.out" "$name.err"; fail "$name: exit status $(cat "$name.rc"), expected 127"; }
+                grep -qF "<3>missing-tool-probe: required command 'no-such-tool-for-this-check' is not on PATH" "$name.err" \
+                  || { cat "$name.err"; fail "$name: the guard did not name the missing command"; }
+                grep -qx cleaned-up "$name.err" || { cat "$name.err"; fail "$name: the EXIT trap did not run"; }
+                if grep -q after "$name.out"; then cat "$name.out"; fail "$name: the script carried on"; fi
+                # Without a pipeline nothing the user sees dies of the signal:
+                # the handler ignores it. (With one, bash names the loop it
+                # stopped, which is the point.)
+                case "$name" in
+                  cond*)
+                    if grep -q 'User defined signal' "$name.err"; then cat "$name.err"; fail "$name: the stop signal was reported as a crash"; fi ;;
+                esac
+              }
+              run cond ${lib.getExe (probe true condition)} 0
+              stopped cond
+              [ ! -s cond.out ] || { cat cond.out; fail "cond: the condition was read as an answer"; }
+              run cond-leader ${lib.getExe (probe true condition)} 1
+              stopped cond-leader
+              run loop-leader ${lib.getExe (probe true loop)} 1
+              stopped loop-leader
+              [ ! -s loop-leader.out ] || { cat loop-leader.out; fail "loop-leader: the loop body carried on"; }
+              run loop ${lib.getExe (probe true loop)} 0
+              stopped loop
+              run unguarded ${lib.getExe (probe false condition)} 0
+              [ "$(cat unguarded.rc)" = 0 ] || fail "the unguarded probe failed"
+              [ "$(cat unguarded.out)" = "$(printf 'no\nafter')" ] || { cat unguarded.out; fail "negative control: expected the hazard (no, after)"; }
+              echo "[4] the guard stops a script, and as group leader its loop, at a missing command; its cleanup runs; unguarded, the command reads as false"
+
+              touch $out
+            '';
+      };
     };
 }
