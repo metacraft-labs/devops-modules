@@ -154,23 +154,47 @@
           '';
 
       # setup-nix installs metacraft-github-actions' pins/nix.json at the
-      # revision flake.lock locks. A lock on a revision without that file
-      # would fail every job that installs Nix, so fail here instead.
+      # revision flake.lock locks, runs the nix-installer binary its
+      # `installer` object pins (pinned-nix.sh fetch-installer), and builds its
+      # fallbacks from its `fleet.nixpkgs` (pinned-nix.sh nixpkgs). A lock on
+      # a revision without one of them would fail every job that installs Nix,
+      # so fail here instead.
       checks.setup-nix-locked-nix-pin =
         let
           pins = inputs.metacraft-github-actions.pins;
+          missing =
+            if !(pins ? nix) then
+              "pins/nix.json, which setup-nix installs Nix from"
+            else if !(pins.nix ? installer && pins.nix.installer ? tag) then
+              "'installer' object in pins/nix.json, the nix-installer binary setup-nix runs"
+            else if !(pins.nix ? fleet && pins.nix.fleet ? nixpkgs) then
+              "'fleet.nixpkgs' in pins/nix.json, the Nixpkgs setup-nix builds its fallbacks from"
+            else
+              null;
         in
         pkgs.runCommand "setup-nix-locked-nix-pin" { } (
-          if pins ? nix then
+          if missing == null then
             ''
-              echo "metacraft-github-actions pins/nix.json: Nix ${pins.nix.version}" > "$out"
+              echo "metacraft-github-actions pins/nix.json: Nix ${pins.nix.version}, nix-installer ${pins.nix.installer.tag}" > "$out"
             ''
           else
             ''
-              echo "the locked metacraft-github-actions has no pins/nix.json, which setup-nix installs Nix from; relock it to a revision that has one" >&2
+              echo "the locked metacraft-github-actions has no ${missing}; relock it to a revision that has it" >&2
               exit 1
             ''
         );
+
+      # Every step that runs the Nix installer action gives it an empty
+      # github-token, so no job token is written to /etc/nix/nix.conf.
+      checks.setup-nix-installer-token =
+        pkgs.runCommand "setup-nix-installer-token"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            python3 ${../scripts/tests/test_nix_installer_token.py} ${../.github}
+            touch "$out"
+          '';
 
       # The two setup-nix actions (this repo's and metacraft-github-actions')
       # must write the same transfer settings and run the same preflight.

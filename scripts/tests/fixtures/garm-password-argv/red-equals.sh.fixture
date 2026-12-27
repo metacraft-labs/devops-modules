@@ -1,0 +1,2 @@
+# RED: --password=VALUE.
+sudo -u garm garm-cli profile add --name r --url http://127.0.0.1:9997 --username admin --password="$(cat "$pw_file")"

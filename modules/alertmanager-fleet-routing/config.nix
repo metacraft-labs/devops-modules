@@ -68,9 +68,26 @@
   controllerDownSourceMatchers ? [ ''alertname="GarmControllerDown"'' ],
   extraInhibitRules ? [ ],
 
-  # Additional first-level routes (evaluated before the severity catch-alls), for
-  # concrete per-team / per-org routing an operator layers on top.
+  # Additional first-level routes, for concrete per-team / per-org routing an
+  # operator layers on top. They sit AFTER the `component` subtree and before
+  # the severity catch-alls. The subtree does not continue, so an alert of
+  # `component` never reaches them; for routing that must see every alert, use
+  # `copyRoutes`.
   extraRoutes ? [ ],
+
+  # COPY ROUTES: first-level routes placed after the dead-man route and BEFORE
+  # the `component` subtree, each rendered with `continue = true` (forced, even
+  # if the entry says otherwise). An alert that matches one is ALSO delivered to
+  # the routes after it, so its usual pager / CI-ops receiver still gets it: a
+  # copy never replaces a page. For a receiver that must see every alert, such
+  # as an agent-dispatch webhook (alerting-methodology.md: agent dispatch runs
+  # beside the human path, never instead of it), give an entry
+  # `matchers = [ ]`; `group_by = [ "..." ]` makes it one notification per
+  # alert. The Watchdog stops at the dead-man route and reaches none of them.
+  # Each entry is an Alertmanager route (`receiver`, `matchers`, `group_by`,
+  # timing); its receiver must be a key of `receivers`. Empty => the tree is
+  # exactly the one rendered without this parameter.
+  copyRoutes ? [ ],
 
   # DEAD-MAN'S SWITCH (alerting-methodology.md). When `deadManReceiver` names a
   # receiver, the always-firing Watchdog alert is routed to it on a SHORT cadence
@@ -125,6 +142,9 @@ let
     continue = false;
   };
 
+  # Copy routes, with `continue` forced on (see the parameter).
+  renderedCopyRoutes = map (r: r // { continue = true; }) copyRoutes;
+
   inhibitRules =
     (optional severityInhibit {
       source_matchers = [ (matcher "severity" "critical") ];
@@ -150,7 +170,7 @@ in
     group_wait = groupWait;
     group_interval = groupInterval;
     repeat_interval = repeatInterval;
-    routes = deadManRoutes ++ [ fleetRoute ] ++ extraRoutes ++ severityRoutes;
+    routes = deadManRoutes ++ renderedCopyRoutes ++ [ fleetRoute ] ++ extraRoutes ++ severityRoutes;
   };
 
   receivers = mapAttrsToList (name: cfg: { inherit name; } // cfg) receivers;

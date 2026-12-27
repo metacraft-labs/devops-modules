@@ -373,28 +373,52 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
 
+    # The installer binary is pinned too, by release tag and SHA-256
+    # (pins/nix.json `installer`), and verified before it is made executable.
+    # Without `local-root` the action downloads the newest nix-installer, or
+    # runs one from its tool cache, and runs it as root unverified. The
+    # action itself is held to the commit of its v22 tag.
+    - name: Download the pinned nix-installer
+      id: pinned-installer
+      if: steps.check-nix.outputs.has_nix != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch-installer
+
+    # Both install steps give the action an empty `github-token`: a value that is
+    # not empty is written to /etc/nix/nix.conf, where every later step of the
+    # job can read it. The input's default is the job's token. A caller that
+    # needs authenticated fetches passes `nix-github-token`.
     - name: Install Nix
       id: install-nix
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true'
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: Revert the failed Nix install before retrying
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       shell: bash
+      env:
+        SETUP_NIX_INSTALLER: ${{ steps.pinned-installer.outputs.installer }}
+        SETUP_NIX_INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: The installed Nix is the pinned Nix
@@ -691,11 +715,25 @@ runs:
         ATTIC_TOKEN: ${{ inputs.attic-token }}
         ATTIC_CACHE: ${{ inputs.attic-cache }}
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
       run: |
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # `attic login` writes the token into the client's configuration,
+        # $XDG_CONFIG_HOME/attic/config.toml. On persistent self-hosted
+        # runners $HOME outlives the job, so the configuration goes into a
+        # private directory under RUNNER_TEMP, which the runner empties
+        # between jobs. It is set for the client alone, not for Nix. The
+        # directory outlives this step: watch-store reads it, and a later
+        # step can push with it (SETUP_NIX_ATTIC_CONFIG_HOME).
+        attic_config="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/attic-config.XXXXXXXX")"
+        chmod 700 "$attic_config"
+        echo "SETUP_NIX_ATTIC_CONFIG_HOME=$attic_config" >>"$GITHUB_ENV"
+        # The fleet's locked Nixpkgs, not the registry's `nixpkgs`: the client
+        # that receives the cache token is the one the pin names.
+        nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"
+        attic=(nix shell --accept-flake-config "$nixpkgs#attic-client" -c env "XDG_CONFIG_HOME=$attic_config" attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend
@@ -706,9 +744,10 @@ runs:
         # file table (kern.maxfiles 524288), so every job on the host failed
         # with ENFILE while it ran. Linux uses inotify, one watch for the
         # directory. The login above stays, so a macOS job can still push what
-        # it built with `attic push "$ATTIC_CACHE" <paths>`.
+        # it built with
+        # `XDG_CONFIG_HOME="$SETUP_NIX_ATTIC_CONFIG_HOME" attic push "$ATTIC_CACHE" <paths>`.
         if [ "${RUNNER_OS:-}" = macOS ]; then
-          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
+          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'XDG_CONFIG_HOME=\$SETUP_NIX_ATTIC_CONFIG_HOME attic push $ATTIC_CACHE <paths>'."
           exit 0
         fi
 
@@ -727,7 +766,7 @@ runs:
         rm -rf "$cache_dir"/gitv3 "$cache_dir"/tarballs
 
     - name: Restore/Save Nix Store GHA Cache
-      uses: nix-community/cache-nix-action@v7
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       if: ${{ fromJSON(inputs.use-nix-cache || 'false') }}
       with:
         primary-key: ${{ inputs.nix-cache-key }}
@@ -789,8 +828,14 @@ runs:
     - name: Activate the Nix DevShell
       if: ${{ fromJSON(inputs.use-direnv || 'false') || inputs.devshell != '' }}
       shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
       run: |
-        direnv() { nix run --inputs-from . nixpkgs#direnv -- "$@"; }
+        # direnv from the fleet's locked Nixpkgs, not a `nixpkgs` the caller's
+        # flake or the registry resolves (`--inputs-from .` fell back to the
+        # registry when the caller had no `nixpkgs` input).
+        nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"
+        direnv() { nix run "$nixpkgs#direnv" -- "$@"; }
 
         if [ "${{ inputs.devshell }}" != "" ]; then
           # Function to restore .envrc

@@ -627,7 +627,6 @@ top@{ ... }:
                 # reconcile and asserts it changes NOTHING (same ids, same count,
                 # same enabled flags) — i.e. it adopts rather than recreates.
                 node = adopt
-                pw = "correct-horse-battery-staple-9!"
 
                 node.wait_for_unit("multi-user.target")
                 node.wait_for_unit("mock-github.service")
@@ -643,11 +642,13 @@ top@{ ... }:
                 # does the POST /first-run AND saves the logged-in CLI profile
                 # (exactly what the reconcile would otherwise do). Do NOT also
                 # curl /first-run separately — that makes garm-cli init's own
-                # first-run 409.
+                # first-run 409. The password comes from a file, never from
+                # argv (scripts/ci/check_garm_password_argv.py refuses that).
                 node.succeed(
                     "sudo -u garm env HOME=/var/lib/garm garm-cli init "
                     "--name reconcile --url http://127.0.0.1:9997 "
-                    f"--username admin --email admin@example.com --password '{pw}'"
+                    "--username admin --email admin@example.com "
+                    "--password-file ${adminPwFile}"
                 )
                 # Controller URLs (urlsRequired gate) — set to the mock.
                 base = "http://127.0.0.1:${toString mockPort}"
@@ -782,9 +783,8 @@ top@{ ... }:
                     assert "WARNING: admin login" not in j, j
 
                 # Operator-supplied password (LoadCredential) on the adopt node:
-                # audit only what happened after the test's own `garm-cli init
-                # --password` above, by re-running the reconcile on a fresh
-                # offset of the log.
+                # audit only what the reconcile does when it is re-run, on a
+                # fresh offset of the log.
                 node = adopt
                 audit_log = "/var/log/audit/audit.log"
                 off = int(node.succeed(f"stat -c %s {audit_log}").strip())
@@ -811,6 +811,48 @@ top@{ ... }:
                 caught = count_in(node, audit_text(node, "/tmp/control.log"),
                                   "/var/lib/garm/reconcile-admin-password.secret")
                 assert caught >= 1, "the argv detector missed a deliberate password-on-argv exec"
+
+            with subtest("(h) ROTATE: the admin password is reset from a file, never from argv"):
+                # How an operator rotates the admin password: write it to a
+                # 0600 file and run `garm admin password-reset
+                # --new-password-file` (packages/garm/patches/
+                # admin-password-reset-from-file.patch). Upstream takes it only
+                # as --new-password, on argv. Runs last: the adopt node's
+                # reconcile still holds the old password afterwards.
+                node = adopt
+                audit_log = "/var/log/audit/audit.log"
+                off = int(node.succeed(f"stat -c %s {audit_log}").strip())
+                new_pw = "/var/lib/garm/rotated-admin-password"
+                node.succeed(
+                    f"install -m 0600 -o garm -g garm /dev/null {new_pw} && "
+                    f"{{ head -c 24 /dev/urandom | base64 | tr -d '/+=\\n'; echo -Rot9!; }} > {new_pw}"
+                )
+                node.succeed(
+                    "sudo -u garm garm admin password-reset --config /var/lib/garm/config.toml "
+                    f"--new-password-file {new_pw} admin"
+                )
+
+                # The new password logs in and the old one no longer does,
+                # both through garm-cli's --password-file.
+                def logs_in(pw_file):
+                    home = node.succeed("mktemp -d /tmp/garm-login.XXXXXX").strip()
+                    node.succeed(f"chown garm {home}")
+                    ok = node.execute(
+                        f"sudo -u garm env HOME={home} garm-cli profile add --name v "
+                        f"--url http://127.0.0.1:9997 --username admin --password-file {pw_file}"
+                    )[0] == 0
+                    node.succeed(f"rm -rf {home}")
+                    return ok
+
+                assert logs_in(new_pw), "the reset password does not log in"
+                assert not logs_in("${adminPwFile}"), "the old password still logs in after the reset"
+
+                node.succeed(f"tail -c +{off + 1} {audit_log} > /tmp/after-rotate.log")
+                seg = audit_text(node, "/tmp/after-rotate.log")
+                assert int(node.succeed(f"{{ {seg}; }} | grep -c 'password-reset' || true").strip()) >= 1, \
+                    "audit did not capture the password-reset exec"
+                assert count_in(node, seg, new_pw) == 0, "the new admin password appeared on a command line"
+                assert "lost 0" in node.succeed("auditctl -s")
           '';
         };
       };

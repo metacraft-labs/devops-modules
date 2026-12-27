@@ -90,10 +90,12 @@ virtualisation.desktopVMs = {
     count = 8192;     # total_vm_memory / hugepage_size
   };
 
-  # Firewall ports
-  firewallPorts = {
-    spice = true;     # Open 5900-5999 for SPICE
-    vnc = false;      # Open 5900-5999 for VNC
+  # Consoles never listen on a network address, so no firewall port is
+  # opened (`firewallPorts.spice` / `.vnc` are deprecated and only warn).
+  # A socket console's directory and group:
+  displaySocket = {
+    directory = "/run/libvirt-display";
+    group = "libvirtd";
   };
 
   # Storage configuration
@@ -127,6 +129,10 @@ virtualisation.desktopVMs.vms.my-vm = {
 
   # Display
   display = "spice";  # or "vnc" or "looking-glass"
+  # "none" (default): no listener, connect through libvirt;
+  # "socket": UNIX socket in displaySocket.directory, group-accessible;
+  # "loopback": TCP on 127.0.0.1 (any local process can connect; warns)
+  displayListen = "none";
 
   # Shared folders (VirtIO-FS)
   sharedFolders = {
@@ -295,9 +301,14 @@ With static hugepages, memory cannot be dynamically reclaimed. Switch to `profil
 
 ### SPICE display not connecting
 
-1. Check firewall: `sudo iptables -L | grep 590`
-2. Ensure `firewallPorts.spice = true`
-3. Try connecting locally first: `virt-viewer --connect qemu:///system my-vm`
+The console has no TCP port. Connect through libvirt, as a member of the
+`libvirtd` group:
+
+1. `virt-viewer --connect qemu:///system --attach my-vm`, or open the VM in
+   virt-manager (both use libvirt to hand the client the display).
+2. For a client that must connect by itself (the Looking Glass client's SPICE
+   input channel), set `displayListen = "socket"` and point it at
+   `/run/libvirt-display/my-vm.sock` (`spice:host=<path> spice:port=0`).
 
 ## See Also
 

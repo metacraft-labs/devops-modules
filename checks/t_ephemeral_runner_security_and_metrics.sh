@@ -307,9 +307,16 @@ info "PASS: /metrics served ($(echo "$metrics_body" | grep -c '^garm_') garm_* s
 # 4. init + wire org + scale set (App creds already imported from config.toml).
 # =========================================================================
 info "init GARM + wire org + scale set"
+# The admin password reaches garm-cli in a 0600 file, never on argv, where
+# any local user could read it (scripts/ci/check_garm_password_argv.py).
+# --password-file needs a garm-cli built from cloudbase/garm 982e361b or
+# later; this flake's garm package is.
+admin_pw_file="$(mktemp)"
+printf '%s\n' 'M6-e2e-Adm!n-pw-2026-xZ' > "$admin_pw_file"
 garm-cli init --name m6-gate --url "$STATE_URL" \
   --username admin --email m6@example.com --full-name "M6 gate" \
-  --password 'M6-e2e-Adm!n-pw-2026-xZ' >/dev/null
+  --password-file "$admin_pw_file" >/dev/null
+rm -f "$admin_pw_file"
 
 # DECLARATIVE App WIRING — with a documented GARM constraint.
 #

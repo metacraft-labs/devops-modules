@@ -1,0 +1,13 @@
+# GREEN (positive control): only a push to protected branches triggers this.
+on:
+  push:
+    branches: [dev, main]
+    paths: ['flake.lock']
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: attic-push
+    steps:
+      - run: attic push cache ./result
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}

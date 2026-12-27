@@ -15,6 +15,7 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#s
 https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation
 """
 
+import itertools
 import json
 import os
 import re
@@ -43,13 +44,13 @@ def evaluate(value, context):
     """Evaluate only the Boolean subset used by the guards under test.
 
     This is a local expression double: GitHub's scheduler is a hosted service.
-    It covers documented status functions, comparisons, Boolean operators and
-    contains; it does not simulate job scheduling or runner cancellation.
+    It covers documented status functions, comparisons, Boolean operators,
+    fromJSON and contains; it does not simulate job scheduling or runner cancellation.
     Structural assertions additionally require the cancellation status function
     so Python evaluation cannot hide GitHub's implicit success() behavior.
     """
     value = expression(value)
-    value = re.sub(r"needs\.[\w*-]+\.(?:outputs\.[\w-]+|result)|inputs\.[\w-]+",
+    value = re.sub(r"needs\.[\w*-]+\.(?:outputs\.[\w-]+|result)|inputs\.[\w-]+|github\.\w+",
                    lambda match: repr(context[match.group()]), value)
     value = value.replace("&&", " and ").replace("||", " or ")
     value = re.sub(r"!(?!=)", " not ", value)
@@ -59,7 +60,18 @@ def evaluate(value, context):
         "success": lambda: all(result == "success" for result in context["needs.*.result"]),
         "failure": lambda: "failure" in context["needs.*.result"],
         "contains": lambda values, value: value in values,
+        "fromJSON": json.loads,
     }))
+
+
+# The runs that push to the Attic cache. `build-push` takes them, `build` takes
+# every other run.
+PUSH_RUN = (
+    "github.event_name=='push'&&"
+    "contains(fromJSON('[\"refs/heads/dev\",\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'),github.ref)&&"
+    "github.ref_protected&&"
+    "(inputs.push-check-caches=='true'||inputs.push-deployment-caches)"
+)
 
 
 class CancellationContract(unittest.TestCase):
@@ -72,19 +84,41 @@ class CancellationContract(unittest.TestCase):
                         "cancelled": cancelled, "needs.*.result": [upstream],
                         "inputs.build-max-jobs": cap, "inputs.build-systems": systems,
                     }
-                    for name in ("build", "results", "plan-build-matrix"):
+                    for name in ("results", "plan-build-matrix"):
                         with self.subTest(job=name, cancelled=cancelled, upstream=upstream,
                                           cap=cap, systems=systems):
                             opted_in = cap not in ("", "{}") or bool(systems)
                             expected = not cancelled and (name != "plan-build-matrix" or opted_in)
                             self.assertEqual(evaluate(JOBS[name]["if"], context), expected)
 
+    def test_exactly_one_build_job_runs_unless_cancelled(self):
+        for cancelled, upstream, event, ref, protected, checks, deployment in itertools.product(
+            (False, True), ("success", "failure", "skipped", "cancelled"),
+            ("push", "pull_request", "merge_group", "workflow_dispatch"),
+            ("refs/heads/dev", "refs/heads/agents", "refs/heads/main", "refs/heads/live", "refs/heads/topic"),
+            (False, True), ("", "true", "false"), (False, True),
+        ):
+            context = {
+                "cancelled": cancelled, "needs.*.result": [upstream], "github.event_name": event,
+                "github.ref": ref, "github.ref_protected": protected,
+                "inputs.push-check-caches": checks, "inputs.push-deployment-caches": deployment,
+            }
+            with self.subTest(**context):
+                pushes = (event == "push" and ref != "refs/heads/topic" and protected
+                          and (checks == "true" or deployment))
+                self.assertEqual(evaluate(JOBS["build-push"]["if"], context), not cancelled and pushes)
+                self.assertEqual(evaluate(JOBS["build"]["if"], context), not cancelled and not pushes)
+
     def test_build_and_results_stop_on_cancellation_but_accept_upstream_failure(self):
-        for name in ("build", "results"):
+        # The exact guards also reject success(), failure(), and needs.result
+        # filters that suppress ordinary failure reports.
+        for name, guard in (
+            ("results", "!cancelled()"),
+            ("build", f"!cancelled()&&!({PUSH_RUN})"),
+            ("build-push", f"!cancelled()&&{PUSH_RUN}"),
+        ):
             with self.subTest(job=name):
-                # Requiring just !cancelled() also rejects success(), failure(),
-                # and needs.result filters that suppress ordinary failure reports.
-                self.assertEqual(expression(JOBS[name]["if"]), "!cancelled()")
+                self.assertEqual(expression(JOBS[name]["if"]), guard)
 
     def test_opt_in_planner_stops_on_cancellation(self):
         self.assertEqual(
@@ -100,7 +134,12 @@ class CancellationContract(unittest.TestCase):
                     self.assertNotRegex(job.get("if", ""), r"\balways\s*\(")
 
     def test_non_cancelled_empty_matrix_retains_successful_noop(self):
-        matrix = JOBS["build"]["strategy"]["matrix"]
+        for name in ("build", "build-push"):
+            with self.subTest(job=name):
+                self.check_noop(JOBS[name])
+
+    def check_noop(self, job):
+        matrix = job["strategy"]["matrix"]
         fallback = re.search(r"format\(\s*'([^']+)'", matrix).group(1)
         labels = ["self-hosted", "linux", "x64"]
         entry = json.loads(fallback.format(json.dumps(labels)))["include"][0]
@@ -109,8 +148,8 @@ class CancellationContract(unittest.TestCase):
             "ghRunner": labels, "allowedToFail": False, "noop": True,
         })
         self.assertIn("toJSON(fromJSON(inputs.runners).x86_64-linux)", matrix)
-        self.assertIn("matrix.ghRunner", JOBS["build"]["runs-on"])
-        steps = JOBS["build"]["steps"]
+        self.assertIn("matrix.ghRunner", job["runs-on"])
+        steps = job["steps"]
         noop = next(step for step in steps if step.get("name") == "No builds required")
         self.assertEqual(expression(noop["if"]), "matrix.noop")
         for step in steps:
@@ -127,7 +166,7 @@ class CancellationContract(unittest.TestCase):
         ))
         self.assertFalse(reporter.get("continue-on-error", False))
         self.assertFalse(JOBS["results"].get("continue-on-error", False))
-        self.assertIn("build", JOBS["results"]["needs"])
+        self.assertLessEqual({"build", "build-push"}, set(JOBS["results"]["needs"]))
 
     def test_final_results_exit_step_for_success_failure_and_cancelled_prerequisite(self):
         reporter = next(step for step in JOBS["results"]["steps"] if step.get("run") == "exit 1")

@@ -73,7 +73,6 @@ const wantPreW1 = `<domain type='kvm'>
       <source network='garmnet'/>
       <model type='virtio'/>
     </interface>
-    <graphics type='vnc' port='-1'/>
     <video>
       <model type='qxl'/>
     </video>
@@ -200,5 +199,26 @@ func TestBuildDomainXMLCurrentMemoryUEFIPath(t *testing.T) {
 		!strings.Contains(got, "<smm state='on'/>") ||
 		!strings.Contains(got, "device='cdrom'") {
 		t.Errorf("UEFI path: expected blocks missing:\n%s", got)
+	}
+}
+
+// TestBuildDomainXMLHasNoGraphicalListener: a runner guest is reached over
+// SSH and its pty serial console; no VNC/SPICE listener is defined, not even
+// on loopback, whatever the firmware path.
+func TestBuildDomainXMLHasNoGraphicalListener(t *testing.T) {
+	for _, uefi := range []bool{false, true} {
+		a := baseArgs()
+		if uefi {
+			a.UEFILoader = "/run/libvirt/nix-ovmf/edk2-x86_64-code.fd"
+			a.UEFINVRAM = "/var/lib/libvirt/images/garm-x.nvram.fd"
+			a.UEFINVRAMTemplate = "/run/libvirt/nix-ovmf/edk2-i386-vars.fd"
+		}
+		got := buildDomainXML(a, "<meta/>", "/tmp/cfg.iso")
+		if strings.Contains(got, "<graphics") {
+			t.Errorf("uefi=%v: domain XML defines a graphical console:\n%s", uefi, got)
+		}
+		if !strings.Contains(got, "<console type='pty'/>") {
+			t.Errorf("uefi=%v: domain XML lost its serial console:\n%s", uefi, got)
+		}
 	}
 }

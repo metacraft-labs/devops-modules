@@ -37,12 +37,52 @@
                 rendered = "; ".join(error.message for error in errors)
                 raise AssertionError(f"{event_log}:{index}: {rendered}")
       '';
+      # nix-darwin's own `activate` starts with `#!/usr/bin/env -i <shell>`
+      # (modules/system/activation-scripts.nix): the kernel runs it with an
+      # EMPTY environment, so `checkActivation=1` (or anything else) set by the
+      # caller never reaches it, and its check-only exit never fires. The fake
+      # starts the same way. Linux hands a shebang's arguments over as ONE
+      # string (macOS splits them), so the interpreter is this `env` wrapper,
+      # which splits it and runs the real `env -i`. It keeps only the test's
+      # own root, which the real script does not need.
+      fakeEnvClearing = pkgs.writeScript "env" ''
+        #!${pkgs.bash}/bin/bash
+        # "$1" is the kernel's single string "-i <shell>"; the assignment
+        # must come before the command for env to apply it.
+        read -r -a parts <<<"$1"
+        shift
+        exec ${pkgs.coreutils}/bin/env "''${parts[0]}" \
+          MCL_DARWIN_TEST_ROOT="$MCL_DARWIN_TEST_ROOT" "''${parts[@]:1}" "$@"
+      '';
+      # Every invocation is counted in activation-runs, before anything else,
+      # so an extra "check" of a generation (a full activation in disguise)
+      # shows. The refusing generation aborts in its system.checks with the
+      # users module's Full Disk Access refusal (modules/users/default.nix,
+      # ensurePerms), in every mode, as the real one does.
       generationActivation =
-        name: shouldFail:
-        pkgs.writeShellScript "mcl-darwin-generation-${name}-activate" ''
+        name: shouldFail: refuseChecks:
+        pkgs.writeScript "mcl-darwin-generation-${name}-activate" ''
+          #!${fakeEnvClearing} -i ${pkgs.bash}/bin/bash
           set -eu
+          # As the real script does right after its shebang (its env is empty).
+          export PATH=${pkgs.coreutils}/bin
           generation=$(dirname "$0")
           printf '%s\n' "$generation" >> "$MCL_DARWIN_TEST_ROOT/activation-runs"
+          ${
+            if refuseChecks then
+              ''
+                printf '\033[1;31merror: users cannot be create over SSH without Full Disk Access, aborting activation\033[0m\n' >&2
+                printf 'The user runquota could not be create as `darwin-rebuild` was not executed with Full Disk Access over SSH.\n' >&2
+                exit 1
+              ''
+            else
+              ""
+          }
+          if [ "''${checkActivation:-0}" = 1 ]; then
+            printf '%s\n' "$generation" >> "$MCL_DARWIN_TEST_ROOT/check-runs"
+            echo ok >&2
+            exit 0
+          fi
           ${
             if shouldFail then
               ''
@@ -52,23 +92,28 @@
             else
               ''
                 printf '%s\n' "$generation" > "$MCL_DARWIN_TEST_ROOT/active-generation"
+                # What nix-darwin's /run/current-system does at the end of a
+                # completed activation; the agent reads it to verify a rollback.
+                ln -sfn "$generation" "$MCL_DARWIN_TEST_ROOT/current-system"
               ''
           }
         '';
       generation =
-        name: shouldFail:
+        name: shouldFail: refuseChecks:
         pkgs.runCommand "mcl-darwin-generation-${name}" { } ''
           mkdir -p "$out"
-          cp ${generationActivation name shouldFail} "$out/activate"
+          cp ${generationActivation name shouldFail refuseChecks} "$out/activate"
         '';
-      previousGeneration = generation "previous" false;
-      desiredGeneration = generation "desired" false;
-      failingGeneration = generation "failing" true;
+      previousGeneration = generation "previous" false false;
+      desiredGeneration = generation "desired" false false;
+      failingGeneration = generation "failing" true false;
+      refusingGeneration = generation "refusing" false true;
       profileClosure = pkgs.closureInfo {
         rootPaths = [
           previousGeneration
           desiredGeneration
           failingGeneration
+          refusingGeneration
         ];
       };
       preSwitchHook = pkgs.writeShellScript "mcl-darwin-pre-switch-test" ''
@@ -176,6 +221,10 @@
             test "$(sed -n '2p' "$MCL_DARWIN_TEST_ROOT/success.post")" = ${previousGeneration}
             test "$(sed -n '3p' "$MCL_DARWIN_TEST_ROOT/success.post")" = succeeded
             test "$(find "$success_state/converged" -name '*.json' | wc -l | tr -d ' ')" = 1
+            # The desired generation ran exactly once: the real activation,
+            # never an extra "check" of it.
+            test "$(grep -cxF ${desiredGeneration} "$MCL_DARWIN_TEST_ROOT/activation-runs")" = 1
+            test ! -e "$MCL_DARWIN_TEST_ROOT/check-runs"
             validate_event_log "$success_events"
             jq -e -s '
               length > 0 and
@@ -217,6 +266,89 @@
               any(.[]; .phase == "rollback" and .command.status == "succeeded") and
               any(.[]; .metadata.lifecycleStage? == "post-switch" and .metadata.outcome == "switch-failed")
             ' "$failure_events" >/dev/null
+
+            # The real activation is refused (an account nix-darwin cannot
+            # create without Full Disk Access): it is rolled back like any
+            # failed activation, so the host is never left half-switched; only
+            # this condition is non-retryable, no attempt is spent, and the
+            # next poll of the same generation runs nothing at all.
+            nix-env --profile "$profile" --set ${previousGeneration}
+            ${previousGeneration}/activate
+            export MCL_TEST_SCENARIO=fda-refused
+            refused_manifest="$MCL_DARWIN_TEST_ROOT/fda-refused.json"
+            refused_state="$MCL_DARWIN_TEST_ROOT/fda-refused-state"
+            refused_events="$MCL_DARWIN_TEST_ROOT/fda-refused-events.jsonl"
+            make_manifest ${refusingGeneration} 6 "$refused_manifest"
+            agent_poll() {
+              if mcl-devops deploy-agent \
+                --manifest "$refused_manifest" \
+                --target m3 \
+                --trusted-manifest-public-key ${pkgs.lib.escapeShellArg manifestPublicKey} \
+                --state-dir "$refused_state" \
+                --event-log "$refused_events" \
+                --max-attempts 3 \
+                --activation-mode nix-darwin \
+                --system-profile "$profile" \
+                --current-system-link "$MCL_DARWIN_TEST_ROOT/current-system" \
+                --pre-switch-hook ${preSwitchHook} \
+                --post-switch-hook ${postSwitchHook}; then
+                echo "a Full Disk Access refusal unexpectedly converged" >&2
+                exit 1
+              fi
+            }
+            runs_before=$(wc -l < "$MCL_DARWIN_TEST_ROOT/activation-runs" | tr -d ' ')
+            agent_poll
+            # The refusing generation ran once (the real activation, aborted in
+            # its checks), then the previous one (the rollback): two runs.
+            test "$(wc -l < "$MCL_DARWIN_TEST_ROOT/activation-runs" | tr -d ' ')" = "$((runs_before + 2))"
+            test "$(sed -n "$((runs_before + 1))p" "$MCL_DARWIN_TEST_ROOT/activation-runs")" = ${refusingGeneration}
+            test "$(sed -n "$((runs_before + 2))p" "$MCL_DARWIN_TEST_ROOT/activation-runs")" = ${previousGeneration}
+            test "$(nix-store --realise "$profile")" = ${previousGeneration}
+            test "$(cat "$MCL_DARWIN_TEST_ROOT/active-generation")" = ${previousGeneration}
+            test "$(readlink -f "$MCL_DARWIN_TEST_ROOT/current-system")" = ${previousGeneration}
+            test ! -e "$MCL_DARWIN_TEST_ROOT/check-runs"
+            status="$refused_state/agent-status/m3.json"
+            test "$(jq -r .currentState "$status")" = non-retryable
+            test "$(jq -r .errorCode "$status")" = needs_full_disk_access
+            test "$(jq -r .attempts "$status")" = 0
+            test "$(jq -r .retryable "$status")" = false
+            jq -r .message "$status" | grep -qF needs-full-disk-access:runquota
+            # The second poll of the same generation runs nothing: no restore,
+            # hook, profile write or activation.
+            profile_link_before=$(readlink "$profile")
+            events_before=$(wc -l < "$refused_events" | tr -d ' ')
+            # The hook overwrites its record, so remove it: a rerun recreates it.
+            rm "$MCL_DARWIN_TEST_ROOT/fda-refused.pre"
+            runs_before=$(wc -l < "$MCL_DARWIN_TEST_ROOT/activation-runs" | tr -d ' ')
+            agent_poll
+            test "$(wc -l < "$MCL_DARWIN_TEST_ROOT/activation-runs" | tr -d ' ')" = "$runs_before"
+            test "$(readlink "$profile")" = "$profile_link_before"
+            test ! -e "$MCL_DARWIN_TEST_ROOT/fda-refused.pre"
+            test "$(wc -l < "$refused_events" | tr -d ' ')" = "$events_before"
+            test "$(jq -r .errorCode "$status")" = needs_full_disk_access
+            # The operator command clears the record (and only that).
+            test -e "$refused_state/m3.full-disk-access-refused.json"
+            mcl-devops deploy-agent --target m3 --state-dir "$refused_state" \
+              --clear-full-disk-access-refusal > "$MCL_DARWIN_TEST_ROOT/clear.json"
+            jq -e '.cleared == true and .reason == "needs-full-disk-access:runquota"' \
+              "$MCL_DARWIN_TEST_ROOT/clear.json" >/dev/null
+            test ! -e "$refused_state/m3.full-disk-access-refused.json"
+            test "$(readlink "$profile")" = "$profile_link_before"
+            validate_event_log "$refused_events"
+            jq -e -s '
+              all(.[]; .target.kind == "darwin") and
+              ([.[] | select(.command.name? == "nix-darwin activation checks")] | length == 0) and
+              any(.[]; .phase == "switch" and .command.name == "nix-darwin profile activation" and .command.status == "failed") and
+              any(.[]; .phase == "rollback" and .command.status == "succeeded") and
+              ([.[] | select(.phase == "complete")] | length == 1 and all(.[];
+                  .command.status == "failed" and
+                  .error.code == "needs_full_disk_access" and
+                  .error.retryable == false and
+                  .metadata.reason == "needs-full-disk-access:runquota"))
+            ' "$refused_events" >/dev/null || {
+              jq -s . "$refused_events" >&2
+              exit 1
+            }
 
             nix-env --profile "$profile" --set ${previousGeneration}
             ${previousGeneration}/activate

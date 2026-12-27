@@ -32,6 +32,23 @@
             touch "$out"
           '';
 
+      # reusable-recorder-ci.yml mints a read-only token for exactly the
+      # repositories it tells setup-dev-env about.
+      checks.reusable-recorder-ci-token =
+        pkgs.runCommand "reusable-recorder-ci-token"
+          {
+            # bash runs the guard step's own script against each list.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_recorder_ci_token.py} \
+              ${../.github/workflows/reusable-recorder-ci.yml}
+            touch "$out"
+          '';
+
       checks.reusable-flake-checks-cancellation =
         pkgs.runCommand "reusable-flake-checks-cancellation"
           {
@@ -73,7 +90,7 @@
 
             workflow = Path("${flakeChecksWorkflow}").read_text()
             expressions = re.findall(r"nix-github-token:\s*\$\{\{(.*?)\}\}", workflow)
-            assert len(expressions) == 5, "every Nix setup job must be covered"
+            assert len(expressions) == 6, "every Nix setup job must be covered"
             for expression in expressions:
                 names = [part.strip() for part in expression.split("||")]
                 assert names == ["secrets.NIX_GITHUB_TOKEN",
@@ -339,6 +356,7 @@
           }
           ''
             python3 - <<'PY'
+            import re
             from pathlib import Path
 
             workflow = Path("${flakeChecksWorkflow}").read_text()
@@ -360,20 +378,36 @@
                     blocks.append("\n".join(lines[start:end]))
                 return blocks
 
+            def named_steps_all():
+                blocks = []
+                for start, line in enumerate(lines):
+                    if not line.lstrip().startswith("- name: "):
+                        continue
+                    step_indent = len(line) - len(line.lstrip())
+                    end = len(lines)
+                    for index in range(start + 1, len(lines)):
+                        if lines[index].strip() and (
+                            len(lines[index]) - len(lines[index].lstrip())
+                        ) <= step_indent:
+                            end = index
+                            break
+                    blocks.append("\n".join(lines[start:end]))
+                return blocks
+
             declaration = workflow.split("\njobs:\n", 1)[0]
             assert "      ATTIC_PULL_TOKEN:\n" in declaration
             assert "      ATTIC_TOKEN:\n" in declaration
 
-            pull_expression = (
-                "ATTIC_TOKEN: "
-                + "$"
-                + "{{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}"
+            pull_expression = "ATTIC_TOKEN: " + "$" + "{{ secrets.ATTIC_PULL_TOKEN }}"
+            assert "secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN" not in workflow, (
+                "a missing pull token must mean no cache, never the push token"
             )
 
+            # Three jobs plus `build` and its `build-push` twin.
             auth_steps = named_steps("Authenticate nix to the private Attic cache")
-            assert len(auth_steps) == 4, f"expected four Nix pull-auth steps, got {len(auth_steps)}"
+            assert len(auth_steps) == 5, f"expected five Nix pull-auth steps, got {len(auth_steps)}"
             for step in auth_steps:
-                assert pull_expression in step, "Nix cache auth must prefer the pull-only token"
+                assert pull_expression in step, "Nix cache auth must use the pull-only token"
 
             probe_step_names = [
                 "Generate Shard Matrix",
@@ -385,7 +419,7 @@
             for name in probe_step_names:
                 steps = named_steps(name)
                 assert len(steps) == 1, f"expected one {name!r} step, got {len(steps)}"
-                assert pull_expression in steps[0], f"{name} must prefer the pull-only token"
+                assert pull_expression in steps[0], f"{name} must use the pull-only token"
 
             merge_steps = named_steps("Merge matrices")
             assert len(merge_steps) == 1
@@ -398,6 +432,85 @@
             assert "secrets.ATTIC_PULL_TOKEN" not in push_steps[0], (
                 "deployment cache publication must retain the push credential"
             )
+
+            protected_push = (
+                "github.event_name == 'push' && contains(fromJSON('[\"refs/heads/dev\","
+                + "\"refs/heads/agents\",\"refs/heads/main\",\"refs/heads/live\"]'), github.ref)"
+                + " && github.ref_protected"
+            )
+            check_push_steps = named_steps("Push check outputs to the Attic cache")
+            assert len(check_push_steps) == 1
+            for step in (push_steps[0], check_push_steps[0]):
+                assert protected_push in step, "a cache push must be kept to a protected-branch push"
+            # GitHub matches secret and context names case-insensitively.
+            token_steps = [
+                block
+                for block in named_steps_all()
+                if re.search(r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", block, re.IGNORECASE)
+            ]
+            assert len(token_steps) == 2, (
+                f"only the two push steps may read the push token, found {len(token_steps)}"
+            )
+            PY
+
+            touch "$out"
+          '';
+
+      # `build` and `build-push` are one job split in two so that only the
+      # runs that push to the Attic cache enter the `attic-push` environment.
+      # They must stay the same job: equal in everything but `if:`,
+      # `environment:` and the push steps, with `if:` conditions that are
+      # exact complements, and `results` must wait for both.
+      checks.reusable-flake-checks-build-push-split =
+        pkgs.runCommand "reusable-flake-checks-build-push-split"
+          {
+            nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+          }
+          ''
+            python3 - <<'PY'
+            import json
+            import re
+            from pathlib import Path
+
+            import yaml
+
+            jobs = yaml.safe_load(Path("${flakeChecksWorkflow}").read_text())["jobs"]
+            build, push = jobs["build"], jobs["build-push"]
+
+            def names_push_token(node):
+                # Case-insensitively, as GitHub resolves the name.
+                return re.search(
+                    r"secrets\s*(\.\s*attic_token\b|\[\s*'attic_token'\s*\])", json.dumps(node), re.IGNORECASE
+                ) is not None
+
+            assert "environment" not in build, "build must run without an environment"
+            assert not names_push_token(build), "build must never name the push token"
+            assert push["environment"] == "attic-push", push.get("environment")
+
+            push_steps = [s for s in push["steps"] if names_push_token(s)]
+            assert [s["name"] for s in push_steps] == [
+                "Push check outputs to the Attic cache",
+                "Push deployment closure caches " + "$" + "{{ matrix.name }}",
+            ], [s.get("name") for s in push_steps]
+            shared = [s for s in push["steps"] if not names_push_token(s)]
+            assert shared == build["steps"], "build-push must run exactly build's steps plus the two push steps"
+            for key in sorted(set(build) | set(push)):
+                if key in ("if", "environment", "steps"):
+                    continue
+                assert build.get(key) == push.get(key), f"build and build-push differ in {key!r}"
+
+            def unwrap(expr):
+                expr = " ".join(expr.split())
+                assert expr.startswith("$" + "{{ ") and expr.endswith(" }}"), expr
+                return expr[4:-3]
+
+            prefix = "!cancelled() && "
+            push_if, build_if = unwrap(push["if"]), unwrap(build["if"])
+            assert push_if.startswith(prefix) and build_if.startswith(prefix), (push_if, build_if)
+            assert build_if[len(prefix):] == "!(" + push_if[len(prefix):] + ")", (
+                "build must run exactly when build-push does not"
+            )
+            assert {"build", "build-push"} <= set(jobs["results"]["needs"]), jobs["results"]["needs"]
             PY
 
             touch "$out"
@@ -442,6 +555,7 @@
           ''
             python3 - <<'PY'
             import os
+            import re
             import subprocess
             import tempfile
             from pathlib import Path
@@ -455,21 +569,39 @@
                 for index, line in enumerate(lines)
                 if line.strip() == f"- name: {step_name}"
             ]
-            assert len(step_indexes) == 1, (
-                f"expected exactly one {step_name!r} step, got {len(step_indexes)}"
+            # `build` has a twin, `build-push`, that may push to the cache. Each
+            # carries this step once, with the same text.
+            job_starts = [
+                index
+                for index, line in enumerate(lines)
+                if re.fullmatch(r"  [A-Za-z0-9_-]+:", line)
+            ]
+            step_jobs = [
+                lines[max(start for start in job_starts if start < index)].strip(" :")
+                for index in step_indexes
+            ]
+            assert step_jobs == ["build", "build-push"], (
+                f"expected one {step_name!r} step in build and one in build-push, "
+                f"found it in {step_jobs}"
             )
 
             step_start = step_indexes[0]
             step_indent = len(lines[step_start]) - len(lines[step_start].lstrip())
-            step_end = len(lines)
-            for index in range(step_start + 1, len(lines)):
-                if lines[index].strip() and (
-                    len(lines[index]) - len(lines[index].lstrip())
-                ) <= step_indent:
-                    step_end = index
-                    break
-            step_lines = lines[step_start:step_end]
-            step = "\n".join(step_lines)
+
+            def step_text(start):
+                end = start + 1
+                while end < len(lines) and (
+                    not lines[end].strip()
+                    or len(lines[end]) - len(lines[end].lstrip()) > step_indent
+                ):
+                    end += 1
+                return "\n".join(lines[start:end]).rstrip()
+
+            step = step_text(step_start)
+            assert step_text(step_indexes[1]) == step, (
+                f"the {step_name!r} steps of build and build-push differ"
+            )
+            step_lines = step.split("\n")
 
             env_index = next(
                 (
@@ -497,7 +629,9 @@
                 key, separator, value = line.strip().partition(":")
                 assert separator, f"invalid S3 mirror env entry: {line!r}"
                 step_env[key] = value.strip().strip("'\"")
-                step_env_line_indexes[key] = step_start + step_line_index
+                step_env_line_indexes[key] = [
+                    start + step_line_index for start in step_indexes
+                ]
 
             compatibility_env = {
                 "AWS_REQUEST_CHECKSUM_CALCULATION": "WHEN_REQUIRED",
@@ -512,9 +646,9 @@
                     for index, line in enumerate(lines)
                     if line.strip().startswith(f"{key}:")
                 ]
-                assert occurrences == [step_env_line_indexes[key]], (
-                    f"{key} must be declared exactly once and only in the credentialed "
-                    f"S3 mirror step; found workflow lines {[index + 1 for index in occurrences]}"
+                assert occurrences == step_env_line_indexes[key], (
+                    f"{key} must be declared once in each credentialed S3 mirror step "
+                    f"and nowhere else; found workflow lines {[index + 1 for index in occurrences]}"
                 )
 
             assert "secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID" in step_env.get(
@@ -843,6 +977,43 @@
           ''
             cd ${../.}
             python3 scripts/tests/test_reusable_terraform_source_identity.py
+            touch "$out"
+          '';
+
+      # reusable-cloudflare-import.yml runs only code fixed by a commit: every
+      # remote action by full commit, Setup Nix from the verified checkout of
+      # job.workflow_sha, and the import tooling defaulting to that commit. The
+      # test also refuses a branch, a tag or a missing check in that file.
+      checks.reusable-cloudflare-import-source-identity =
+        pkgs.runCommand "reusable-cloudflare-import-source-identity"
+          {
+            # bash runs the verify step's own script against each nixos_modules_ref case.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_cloudflare_import_source_identity.py} \
+              ${../.github/workflows/reusable-cloudflare-import.yml}
+            touch "$out"
+          '';
+
+      # The apply job of reusable-cloudflare-import.yml refuses an
+      # environment_name outside its list in its first step, before anything
+      # that uses a credential.
+      checks.reusable-cloudflare-import-environment =
+        pkgs.runCommand "reusable-cloudflare-import-environment"
+          {
+            # bash runs the guard step's own script against each name.
+            nativeBuildInputs = [
+              pkgs.bash
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
+            ];
+          }
+          ''
+            python3 ${../scripts/tests/test_reusable_cloudflare_import_environment.py} \
+              ${../.github/workflows/reusable-cloudflare-import.yml}
             touch "$out"
           '';
 

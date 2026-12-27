@@ -300,9 +300,16 @@ info "init GARM + wire the App + org + scale set (max-runners=$MAX_RUNNERS, min-
 # (it ignores XDG_DATA_HOME). A stale m5-gate profile from a prior aborted run
 # makes `init` refuse ("already exists"); drop it for a clean slate.
 sudo "$GARM_CLI_BIN" profile delete m5-gate >/dev/null 2>&1 || true
+# The admin password reaches garm-cli in a 0600 file, never on argv, where
+# any local user could read it (scripts/ci/check_garm_password_argv.py).
+# --password-file needs a garm-cli built from cloudbase/garm 982e361b or
+# later; this flake's garm package is.
+admin_pw_file="$(mktemp)"
+printf '%s\n' 'M5-e2e-Adm!n-pw-2026-xZ' > "$admin_pw_file"
 sudo "$GARM_CLI_BIN" init --name m5-gate --url "$STATE_URL" \
   --username admin --email m5@example.com --full-name "M5 gate" \
-  --password 'M5-e2e-Adm!n-pw-2026-xZ' >/dev/null
+  --password-file "$admin_pw_file" >/dev/null
+rm -f "$admin_pw_file"
 sudo "$GARM_CLI_BIN" github credentials add --name mcl-app --endpoint github.com \
   --description "M5 autoscale gate App creds" \
   --auth-type app --app-id "$APP_ID" --app-installation-id "$INSTALLATION_ID" \

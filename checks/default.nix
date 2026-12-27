@@ -5,6 +5,7 @@
     ./ci-nix-diff-gc-roots.nix
     ./encrypted-s3-artifact.nix
     ./desktop-vms
+    ./desktop-vms/no-network-display.nix
     ./deployment-docs.nix
     ./dev-certificates-minting.nix
     ./deployment-cache.nix
@@ -41,8 +42,13 @@
     ./ci-runs-on-capability.nix
     ./ci-self-hosted-timeouts.nix
     ./ci-nixos-runner-hazards.nix
+    ./ci-attic-push-token-scope.nix
+    ./ci-attic-login-scope.nix
     ./garm-reconcile.nix
+    ./garm-password-argv.nix
     ./garm-repo-entities.nix
+    ./garm-repo-entity-isolation.nix
+    ./garm-scripts-list-their-tools.nix
     ./garm-job-cache-self-heal.nix
     ./garm-busy-runner-not-reaped.nix
     ./garm-deleting-capacity.nix
@@ -72,8 +78,10 @@
     ./gosti-serve-linux-deploy.nix
     ./gosti-serve-inventory-textfile.nix
     ./gosti-serve-darwin-posture.nix
+    ./gosti-serve-darwin-migration-order.nix
     ./gosti-serve-identity.nix
     ./gosti-serve-runquota-classes.nix
+    ./gosti-serve-callers.nix
     ./gosti-serve-migrate-state.nix
     ./gosti-serve-survives-incus-blip.nix
     ./gosti-serve-win-libvirt.nix
@@ -96,6 +104,7 @@
     ./pre-commit.nix
     ./git-hooks-reprobuild-handoff.nix
     ./git-hooks-explicit-install.nix
+    ./pre-commit-config-output.nix
     ./git-hooks-same-repo-git.nix
     ./secret-integration
     ./setup-nix-transfer-resilience.nix

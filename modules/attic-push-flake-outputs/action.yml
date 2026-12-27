@@ -119,7 +119,13 @@ runs:
           exit 64
         fi
 
-        attic login --set-default attic-push-flake-outputs "$INPUT_ENDPOINT" "$token"
+        # `attic login` writes the token into the client's configuration,
+        # $XDG_CONFIG_HOME/attic/config.toml. It goes into the work
+        # directory, which the trap above removes, not into $HOME, which a
+        # persistent runner keeps between jobs.
+        attic_config="$workdir/attic-config"
+        mkdir -m 700 "$attic_config"
+        XDG_CONFIG_HOME="$attic_config" attic login --set-default attic-push-flake-outputs "$INPUT_ENDPOINT" "$token"
 
         push_with_retry() {
           local output_path="$1"
@@ -129,7 +135,7 @@ runs:
 
           while true; do
             set +e
-            attic push ${INPUT_EXTRA_ATTIC_PUSH_ARGS} "$INPUT_CACHE" "$output_path"
+            XDG_CONFIG_HOME="$attic_config" attic push ${INPUT_EXTRA_ATTIC_PUSH_ARGS} "$INPUT_CACHE" "$output_path"
             status=$?
             set -e
 

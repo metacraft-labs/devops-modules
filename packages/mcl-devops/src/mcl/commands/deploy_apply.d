@@ -132,6 +132,10 @@ enum deployApplyManifestConflictExitCode = 76;
 // implementation), and the generation was installed as the boot default
 // instead. Not a failure: the deployment converges when the host reboots.
 enum deployApplyRebootRequiredExitCode = 77;
+// The nix-darwin activation was refused for want of Full Disk Access, rolled
+// back, and the rollback verified (docs/deployment/pull-agent.md, "Full Disk
+// Access Refusals").
+enum deployApplyFullDiskAccessRefusedExitCode = 78;
 
 @(Command("deploy-apply")
     .Description("Target-side signed deployment apply wrapper"))
@@ -172,6 +176,11 @@ struct DeployApplyArgs
         .Placeholder("PATH")
         .Description("system profile the activated generation is registered in (NixOS and nix-darwin)"))
     string systemProfile = "/nix/var/nix/profiles/system";
+
+    @(NamedArgument(["current-system-link"])
+        .Placeholder("PATH")
+        .Description("nix-darwin's link to the active generation, read to verify a rollback"))
+    string currentSystemLink = "/run/current-system";
 
     @(NamedArgument(["pre-switch-hook"])
         .Placeholder("PATH")
@@ -278,6 +287,9 @@ struct DeployApplyDependencies
     // Called when a transient closure-restore failure is deferred by its
     // backoff. The failure is retryable and must not consume an apply attempt.
     void delegate() onRetryableRestoreBackoff;
+    // Called with `needs-full-disk-access:<accounts>` when deploy-apply exits
+    // deployApplyFullDiskAccessRefusedExitCode.
+    void delegate(string reason) onFullDiskAccessRefused;
     // Test seams; null uses the wall clock and the kernel boot id.
     long delegate() now;
     string delegate() bootId;
@@ -704,6 +716,39 @@ ProcessResult activateDarwinGeneration(ProcessRunner runner, string generation)
     return runner([generation ~ "/activate"]);
 }
 
+/// The reason a failed nix-darwin activation is classified under, or "".
+///
+/// Only nix-darwin's EXACT refusal to create or delete accounts qualifies: its
+/// users module aborts the activation in system.checks, before any later
+/// activation step, with "error: users cannot be <create|delete> over SSH
+/// without Full Disk Access, aborting activation" and one "The user <name>
+/// could not be <create|delete> as ..." line per account (nix-darwin
+/// modules/users/default.nix, `ensurePerms`). It refuses because the write it
+/// probes is guarded by TCC (Full Disk Access) and a launchd daemon is never an
+/// Aqua session, so retrying cannot help. Anything else, a lookalike included,
+/// is "" and stays an ordinary, retryable failure
+/// (docs/deployment/pull-agent.md, "Full Disk Access Refusals").
+string darwinFullDiskAccessRefusal(string stderr)
+{
+    import std.algorithm : any, map, sort, uniq;
+    import std.array : array, join;
+    import std.regex : matchAll, matchFirst, regex, replaceAll;
+    import std.string : lineSplitter, strip;
+
+    // nix-darwin colours the first line; compare the text without the codes.
+    auto plain = stderr.replaceAll(regex("\x1b\\[[0-9;]*m"), "");
+    auto refusal = regex(`^error: users cannot be (?:create|delete) over SSH without Full Disk Access, aborting activation$`);
+    if (!plain.lineSplitter.any!(line => !line.strip.matchFirst(refusal).empty))
+        return "";
+    return "needs-full-disk-access:" ~ plain
+        .matchAll(regex(`(?m)^The user (\S+) could not be (?:create|delete) as `))
+        .map!(m => m[1].idup)
+        .array
+        .sort
+        .uniq
+        .join(",");
+}
+
 void validateDurableManifest(
     JSONValue manifest,
     string target,
@@ -889,6 +934,88 @@ private void removeClosureRestoreBackoff(string stateDir, string target)
     import std.file : exists, remove;
 
     auto path = closureRestoreBackoffPath(stateDir, target);
+    if (path.exists)
+        path.remove;
+}
+
+// THE FULL DISK ACCESS BACK-OFF (pull-agent.md, "Full Disk Access Refusals").
+// deploy-agent records the generation whose activation nix-darwin refused for
+// want of Full Disk Access, after its rollback was verified. While the desired
+// generation is that one, later polls report the refusal and run nothing. It
+// ends when the desired generation changes, when the host already runs it, or
+// when an operator clears it (`mcl-devops deploy-agent
+// --clear-full-disk-access-refusal`). The file lives in the agent's state
+// directory, which only the agent's root context writes. A manual deploy-apply
+// never reads it.
+struct FullDiskAccessRefusal
+{
+    string generation;
+    string reason;
+    long refusedAt;
+}
+
+string fullDiskAccessRefusalPath(string stateDir, string target)
+{
+    import std.path : buildPath;
+
+    return stateDir.buildPath(safeTargetName(target) ~ ".full-disk-access-refused.json");
+}
+
+Nullable!FullDiskAccessRefusal loadFullDiskAccessRefusal(string stateDir, string target)
+{
+    import std.file : exists, readText;
+    import std.json : parseJSON;
+
+    auto path = fullDiskAccessRefusalPath(stateDir, target);
+    if (!path.exists)
+        return Nullable!FullDiskAccessRefusal.init;
+    try
+    {
+        auto json = path.readText.parseJSON;
+        return Nullable!FullDiskAccessRefusal(FullDiskAccessRefusal(
+            generation: json["generation"].str,
+            reason: json["reason"].str,
+            refusedAt: json["refusedAt"].integer,
+        ));
+    }
+    catch (Exception)
+    {
+        // An unreadable record must not hold the host off forever: the next
+        // poll deploys again, and records a fresh one if nix-darwin still
+        // refuses the activation for want of Full Disk Access.
+        return Nullable!FullDiskAccessRefusal.init;
+    }
+}
+
+void writeFullDiskAccessRefusal(string stateDir, string target, FullDiskAccessRefusal refusal)
+{
+    import std.file : exists, mkdirRecurse, remove, rename, setAttributes, write;
+    import std.json : JSONOptions, JSONValue;
+    import std.path : dirName;
+    import std.uuid : randomUUID;
+
+    auto path = fullDiskAccessRefusalPath(stateDir, target);
+    mkdirRecurse(path.dirName);
+    auto temporary = path ~ ".tmp-" ~ randomUUID.toString;
+    scope(failure)
+        if (temporary.exists)
+            temporary.remove;
+    temporary.write(JSONValue([
+        "target": JSONValue(target),
+        "generation": JSONValue(refusal.generation),
+        "reason": JSONValue(refusal.reason),
+        "refusedAt": JSONValue(refusal.refusedAt),
+    ]).toString(JSONOptions.doNotEscapeSlashes));
+    version (Posix)
+        temporary.setAttributes(416);
+    temporary.rename(path);
+}
+
+void removeFullDiskAccessRefusal(string stateDir, string target)
+{
+    import std.file : exists, remove;
+
+    auto path = fullDiskAccessRefusalPath(stateDir, target);
     if (path.exists)
         path.remove;
 }
@@ -1407,6 +1534,9 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
 
     bool switchOk;
     bool stagedForReboot;
+    // Set only when the activation was refused for want of Full Disk Access AND
+    // its rollback is verified (below); everything else keeps the ordinary path.
+    string fullDiskAccessRefusal;
     string current;
     string outcome;
     string state;
@@ -1543,6 +1673,17 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
                     "failedGeneration": JSONValue(desired),
                     "systemProfile": JSONValue(args.systemProfile),
                 ]);
+            // Classified only after a rollback that is VERIFIED: the profile
+            // and the active generation both read back as the previous one.
+            // A failed or unverifiable rollback is never classified, so it
+            // keeps the ordinary failure path, its retries and its alerts.
+            auto refusal = darwinFullDiskAccessRefusal(activated.stderr);
+            if (refusal != "" && rollbackOk && current == previous)
+            {
+                auto active = queryRunner(["readlink", "-f", args.currentSystemLink]);
+                if (active.succeeded && active.stdout.strip == previous)
+                    fullDiskAccessRefusal = refusal;
+            }
         }
     }
 
@@ -1678,6 +1819,30 @@ int deployApplyImpl(DeployApplyArgs args, DeployApplyDependencies deps)
     {
         state = "failed";
         stateMessage = "Post-switch lifecycle hook failed.";
+    }
+
+    // A Full Disk Access refusal is reported as such only when the post-switch
+    // hook (which restores CI resources) also ran cleanly, so nothing is left
+    // for a retry to repair.
+    if (fullDiskAccessRefusal != "" && postHook.succeeded)
+    {
+        markDeploymentState(args.stateDir, manifest, "failed",
+            "nix-darwin refused the activation for want of Full Disk Access ("
+            ~ fullDiskAccessRefusal ~ "); rolled back to the previous generation.");
+        emit("complete", "mcl-devops deploy-apply", ["mcl-devops", "deploy-apply"],
+            "failed", deployApplyFullDiskAccessRefusedExitCode,
+            "nix-darwin refused the activation for want of Full Disk Access: "
+                ~ fullDiskAccessRefusal,
+            "needs_full_disk_access",
+            "", [
+                "previousGeneration": JSONValue(previous),
+                "newGeneration": JSONValue(current),
+                "outcome": JSONValue(outcome),
+                "reason": JSONValue(fullDiskAccessRefusal),
+            ], false);
+        if (deps.onFullDiskAccessRefused !is null)
+            deps.onFullDiskAccessRefused(fullDiskAccessRefusal);
+        return deployApplyFullDiskAccessRefusedExitCode;
     }
 
     markDeploymentState(args.stateDir, manifest, state, stateMessage);
@@ -2869,6 +3034,182 @@ unittest
     assert(commands.canFind(["nix-env", "--profile", args.systemProfile, "--set", previous]));
     assert(commands.canFind([previous ~ "/activate"]));
     assert(manifestStatePath(stateDir, "failed", "deploy-darwin-rollback").exists);
+}
+
+// nix-darwin's own refusal (modules/users/default.nix, ensurePerms), verbatim
+// including its colour codes and its "be create" grammar, as the real
+// activation prints it before aborting in system.checks.
+version (unittest) enum darwinFullDiskAccessRefusalStderr =
+    "\x1b[1;31merror: users cannot be create over SSH without Full Disk Access,"
+    ~ " aborting activation\x1b[0m\nThe user runquota could not be create as"
+    ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n";
+
+@("deployApply.darwinFullDiskAccessRefusal matches nix-darwin's exact refusal only")
+unittest
+{
+    assert(darwinFullDiskAccessRefusal(darwinFullDiskAccessRefusalStderr)
+        == "needs-full-disk-access:runquota");
+    // Deletion, several accounts, duplicates: sorted and unique.
+    assert(darwinFullDiskAccessRefusal(
+        "error: users cannot be delete over SSH without Full Disk Access, aborting activation\n"
+        ~ "The user zeta could not be delete as `darwin-rebuild` was not executed with ...\n"
+        ~ "The user alpha could not be create as `darwin-rebuild` was not executed with ...\n"
+        ~ "The user zeta could not be delete as `darwin-rebuild` was not executed with ...\n")
+        == "needs-full-disk-access:alpha,zeta");
+    // Lookalikes and partial messages are NOT the refusal: they stay retryable.
+    foreach (other; [
+        "",
+        "error: some other activation step failed\n",
+        "users cannot be create over SSH without Full Disk Access\n",
+        "error: users cannot be create over SSH without Full Disk Access\n",
+        "warning: users cannot be create over SSH without Full Disk Access, aborting activation\n",
+        "error: permission denied when trying to create user runquota, aborting activation\n",
+        "The user runquota could not be create as `darwin-rebuild` was not executed with ...\n",
+        "note: error: users cannot be create over SSH without Full Disk Access, aborting activation\n",
+    ])
+        assert(darwinFullDiskAccessRefusal(other) == "", other);
+}
+
+@("test_deploy_apply_nix_darwin_full_disk_access_refusal_rolls_back_and_is_named")
+unittest
+{
+    import std.algorithm : canFind, filter;
+    import std.array : array;
+    import std.file : rmdirRecurse;
+    import std.json : JSONOptions;
+    import mcl.utils.deploy_manifest : ManifestSigningRequest, signManifest;
+    import mcl.utils.deploy_state : manifestStatePath;
+    import mcl.utils.deployment_events : readDeploymentEvents;
+
+    // full-disk-access: the one non-retryable case. other-failure: any other
+    // activation failure. rollback-fails / rollback-unverified: the same
+    // refusal, but the rollback fails or the active generation does not read
+    // back as the previous one; a refusal is classified only after a verified
+    // rollback, so these are never classified.
+    foreach (variant; ["full-disk-access", "other-failure", "rollback-fails", "rollback-unverified"])
+    {
+        auto base = uniqueDeployStateTestPath("deploy-apply-darwin-fda-" ~ variant);
+        auto keyPath = base ~ ".ed25519";
+        auto manifestPath = base ~ ".manifest.json";
+        auto stateDir = base ~ ".state";
+        auto eventLog = base ~ ".events.jsonl";
+        scope(exit)
+        {
+            foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath, eventLog])
+                if (path.exists) path.remove;
+            if (stateDir.exists) stateDir.rmdirRecurse;
+        }
+
+        auto keygen = runProcessCapture([
+            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+        ]);
+        assert(keygen.succeeded, keygen.stderr);
+        auto desired = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-darwin-system";
+        auto previous = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-darwin-system";
+        auto manifest = signManifest(buildManifest(ManifestBuildRequest(
+            deploymentId: "deploy-darwin-fda-" ~ variant,
+            target: "m3",
+            system: "aarch64-darwin",
+            gitRevision: "0123456789abcdef0123456789abcdef01234567",
+            sequence: 1,
+            desiredSystemPath: desired,
+        )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"));
+        manifestPath.write(manifest.toString(JSONOptions.doNotEscapeSlashes));
+
+        auto refuses = variant != "other-failure";
+        string current = previous;
+        // What nix-darwin's /run/current-system names: moved only by an
+        // activation that completes (the refusal aborts before it).
+        string active = previous;
+        string[][] commands;
+        ProcessResult fakeRun(string[] command)
+        {
+            commands ~= command.dup;
+            if (command.length >= 5 && command[0] == "nix-env")
+                current = command[$ - 1];
+            // The real activation aborts in system.checks, before any later
+            // activation step; only the desired generation refuses.
+            if (command == [desired ~ "/activate"])
+                return refuses
+                    ? ProcessResult(1, "", darwinFullDiskAccessRefusalStderr)
+                    : ProcessResult(31, "", "error: some other activation step failed\n");
+            if (command == [previous ~ "/activate"])
+            {
+                if (variant == "rollback-fails")
+                    return ProcessResult(5, "", "error: the previous generation failed too\n");
+                // Reports success but the active generation stayed wrong.
+                active = variant == "rollback-unverified" ? desired : previous;
+            }
+            return ProcessResult(0, "", "");
+        }
+        ProcessResult fakeQuery(string[] command)
+        {
+            if (command == ["/bin/sh", "-c", "current-generation"])
+                return ProcessResult(0, current ~ "\n", "");
+            if (command == ["readlink", "-f", base ~ ".current-system"])
+                return ProcessResult(0, active ~ "\n", "");
+            return ProcessResult(0, "{}", "");
+        }
+
+        string refusedReason;
+        DeployApplyArgs args;
+        args.manifest = manifestPath;
+        args.target = "m3";
+        args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+        args.stateDir = stateDir;
+        args.activationMode = DeploymentActivationMode.nixDarwin;
+        args.systemProfile = base ~ ".profile";
+        args.generationCommand = "current-generation";
+        args.restoreCommand = "restore";
+        args.eventLog = eventLog;
+        args.currentSystemLink = base ~ ".current-system";
+
+        auto result = deployApplyImpl(args, DeployApplyDependencies(
+            runProcess: &fakeRun,
+            queryProcess: &fakeQuery,
+            onFullDiskAccessRefused: (string reason) { refusedReason = reason; },
+        ));
+
+        // Exactly the existing transaction and its rollback: no other
+        // invocation of the desired generation (no "check" of it).
+        assert(commands == [
+            ["/bin/sh", "-c", "restore"],
+            ["nix-env", "--profile", args.systemProfile, "--set", desired],
+            [desired ~ "/activate"],
+            ["nix-env", "--profile", args.systemProfile, "--set", previous],
+            [previous ~ "/activate"],
+        ], variant ~ ": " ~ commands.to!string);
+        // The profile is always put back; only a working rollback restores the
+        // active generation too.
+        assert(current == previous, variant);
+        assert(manifestStatePath(stateDir, "failed", "deploy-darwin-fda-" ~ variant).exists,
+            variant);
+
+        auto events = readDeploymentEvents(eventLog);
+        auto completes = events.filter!(e => e["phase"].str == "complete").array;
+        assert(completes.length == 1, variant);
+        assert(events.canFind!(e => e["phase"].str == "rollback"
+            && e["command"]["status"].str
+                == (variant == "rollback-fails" ? "failed" : "succeeded")), variant);
+        if (variant == "full-disk-access")
+        {
+            // Named, and non-retryable: ONLY this condition.
+            assert(result == deployApplyFullDiskAccessRefusedExitCode, variant);
+            assert(refusedReason == "needs-full-disk-access:runquota", refusedReason);
+            assert(completes[0]["error"]["code"].str == "needs_full_disk_access", variant);
+            assert(completes[0]["error"]["retryable"].boolean is false, variant);
+            assert(completes[0]["metadata"]["reason"].str == "needs-full-disk-access:runquota",
+                variant);
+        }
+        else
+        {
+            // Every other activation failure, and a refusal whose rollback
+            // failed or is unverified, is exactly as before: retryable.
+            assert(result == 1, variant);
+            assert(refusedReason == "", variant ~ ": " ~ refusedReason);
+            assert(completes[0]["error"]["code"].str != "needs_full_disk_access", variant);
+        }
+    }
 }
 
 @("test_deploy_apply_post_switch_restores_resources_on_success_and_failure")

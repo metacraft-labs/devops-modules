@@ -32,7 +32,9 @@ jobs:
   ci:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-flake-checks-ci-matrix.yml@dev
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      # Read access for every run; the push token only on a protected-branch push.
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      ATTIC_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && secrets.ATTIC_TOKEN || '' }}
     with:
       runners: | # json
         {
@@ -90,7 +92,7 @@ jobs:
 
 #### [`reusable-recorder-ci.yml`](.github/workflows/reusable-recorder-ci.yml)
 
-Shared lint-and-test CI for the CodeTracer recorder fleet: `setup-dev-env`, an optional recorder-specific `just` prep recipe (`prepare-recipe`), then `just lint` / `just test`, with failure logs uploaded to GitHub and mirrored to the S3 artifact store.
+Shared lint-and-test CI for the CodeTracer recorder fleet: `setup-dev-env`, an optional recorder-specific `just` prep recipe (`prepare-recipe`), then `just lint` / `just test`, with failure logs uploaded to GitHub and mirrored to the S3 artifact store. For a public repository, Linux arm64 runs as a job of its own on a GitHub-hosted runner; it names no secret, reads its siblings and flake inputs anonymously and does not mirror its logs.
 
 ```yml
 jobs:
@@ -98,6 +100,10 @@ jobs:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@dev
     secrets: inherit
 ```
+
+The CI token can read only the repositories in the `repositories` input, by default `codetracer-trace-format` and `codetracer-trace-format-nim`. A recorder whose setup clones another private repository passes the full list, one name per line. The token serves the setup steps only; it does not reach the prepare recipe, `just lint` and `just test`.
+
+A recorder whose `just lint` or `just test` calls `repro` passes `install-repro: true`; the workflow then installs the CLI before both. It is off by default, because on linux-arm64 and macOS the install can take 16 to 44 minutes.
 
 #### [`reusable-terraform-ci.yml`](.github/workflows/reusable-terraform-ci.yml)
 

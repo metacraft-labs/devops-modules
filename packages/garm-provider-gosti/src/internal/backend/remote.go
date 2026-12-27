@@ -305,12 +305,19 @@ func (b *RemoteBackend) Create(ctx context.Context, args CreateArgs) (Instance, 
 	// empty for the noop test recipe and whenever GARM supplied no tools, in
 	// which case ExecStreamWithUserData sends nothing extra (omitempty) and the
 	// daemon appends no --user-data flag.
-	code, err := b.Client.ExecStreamWithUserData(ctx, argv, string(args.Bootstrap), logToStderr("create "+args.Name))
+	_, err := retryWhileTartSlotBusy(ctx, isTartTarget(b.TargetBackend),
+		"remote Create "+args.Name, func() (struct{}, int, error) {
+			code, err := b.Client.ExecStreamWithUserData(ctx, argv, string(args.Bootstrap), logToStderr("create "+args.Name))
+			if err != nil {
+				return struct{}{}, -1, fmt.Errorf("remote Create %s: %w", args.Name, err)
+			}
+			if code != 0 {
+				return struct{}{}, code, fmt.Errorf("remote Create %s: worker exit %d", args.Name, code)
+			}
+			return struct{}{}, 0, nil
+		})
 	if err != nil {
-		return Instance{}, fmt.Errorf("remote Create %s: %w", args.Name, err)
-	}
-	if code != 0 {
-		return Instance{}, fmt.Errorf("remote Create %s: worker exit %d", args.Name, code)
+		return Instance{}, err
 	}
 	if err := b.label(ctx, args); err != nil {
 		return Instance{}, err

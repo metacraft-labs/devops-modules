@@ -15,14 +15,13 @@ import std.bitmanip : peek;
 import std.format : format;
 import std.system : nativeEndian = endian;
 
-import argparse : Command, Description, NamedArgument, Placeholder, EnvFallback, SubCommand, Default, matchCmd;
+import argparse : Command, Description, NamedArgument, Placeholder, SubCommand, Default, matchCmd;
 
 import mcl.utils.json : toJSON, fromJSON;
 import mcl.utils.process : execute, isRoot;
 import mcl.utils.number : humanReadableSize, roundToPowerOf2;
 import mcl.utils.array : uniqIfSame;
 import mcl.utils.nix : Literal;
-import mcl.utils.coda : CodaApiClient, RowValues, CodaCell;
 import mcl.commands.match_invoices : MatchInvoicesArgs, matchInvoices;
 
 version (linux)
@@ -64,17 +63,7 @@ struct HostInfoArgs
 
 @(Command("show")
     .Description("Show full host information (default)"))
-struct ShowArgs
-{
-    @(NamedArgument(["coda-api-token"])
-        .Placeholder("token")
-        .EnvFallback("CODA_API_TOKEN"))
-    string codaApiToken;
-
-    @(NamedArgument(["upload-to-coda"])
-        .Description("Upload the host info to Coda"))
-    bool uploadToCoda = false;
-}
+struct ShowArgs { }
 
 @(Command("parts")
     .Description("List purchasable hardware components for invoice matching"))
@@ -103,19 +92,6 @@ int showHostInfo(ShowArgs args)
         .toJSON(true)
         .toPrettyString(JSONOptions.doNotEscapeSlashes)
         .writeln();
-
-    if (args.uploadToCoda)
-    {
-        if (!args.codaApiToken)
-        {
-            writeln("No Coda API token specified.");
-            return 1;
-        }
-
-        writeln("Uploading results to Coda");
-        auto coda = CodaApiClient(args.codaApiToken);
-        coda.uploadHostInfo(hostInfo);
-    }
 
     return 0;
 }
@@ -333,92 +309,6 @@ Info gatherHostInfo()
     info.hardwareInfo.peripheryInfo = getPeripheryInfo();
 
     return info;
-}
-
-void uploadHostInfo(CodaApiClient coda, const(Info) info)
-{
-    auto docId = "0rz18jyJ1M";
-    auto hostTableId = "grid-b3MAjem325";
-    auto cpuTableId = "grid-mCI3x3nEIE";
-    auto memoryTableId = "grid-o7o2PeB4rz";
-    auto motherboardTableId = "grid-270PlzmA8K";
-    auto gpuTableId = "grid-ho6EPztvni";
-    auto storageTableId = "grid-JvXFbttMNz";
-    auto osTableId = "grid-ora7n98-ls";
-
-    auto hostValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Host ID", info.softwareInfo.hostid),
-        CodaCell("OpenSSH Public Keys", info.softwareInfo.opensshInfo.publicKeys.to!string),
-        CodaCell("JSON", info.toJSON(true).toPrettyString(JSONOptions.doNotEscapeSlashes))
-    ]);
-
-    coda.upsertRow(docId, hostTableId, hostValues);
-
-    auto cpuValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Vendor", info.hardwareInfo.processorInfo.vendor),
-        CodaCell("Model", info.hardwareInfo.processorInfo.model),
-        CodaCell("Architecture", info.hardwareInfo.processorInfo.architectureInfo.architecture),
-        CodaCell("Flags", info.hardwareInfo.processorInfo.architectureInfo.flags),
-    ]);
-    coda.upsertRow(docId, cpuTableId, cpuValues);
-
-    auto mem = info.hardwareInfo.memoryInfo;
-    auto memoryValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Vendor", mem.modules.map!(m => m.vendor).array.uniqIfSame.join("/")),
-        CodaCell("Part Number", mem.modules.map!(m => m.partNumber).array.uniqIfSame.join("/")),
-        CodaCell("Serial", mem.modules.map!(m => m.serial).array.uniqIfSame.join("/")),
-        CodaCell("Generation", mem.type),
-        CodaCell("Slots", mem.slots == 0 ? "Soldered" : mem.count.to!string ~ "/" ~ mem.slots.to!string),
-        CodaCell("Total", mem.totalGiB.to!string ~ " GiB"),
-        CodaCell("Speed", mem.modules.map!(m => m.speed).array.uniqIfSame.join("/")),
-    ]);
-    coda.upsertRow(docId, memoryTableId, memoryValues);
-
-    auto motherboardValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Vendor", info.hardwareInfo.motherboardInfo.vendor),
-        CodaCell("Model", info.hardwareInfo.motherboardInfo.model),
-        CodaCell("Revision", info.hardwareInfo.motherboardInfo.version_),
-        CodaCell("Serial", info.hardwareInfo.motherboardInfo.serial),
-        CodaCell("BIOS Vendor", info.hardwareInfo.motherboardInfo.biosInfo.vendor),
-        CodaCell("BIOS Version", info.hardwareInfo.motherboardInfo.biosInfo.version_),
-        CodaCell("BIOS Release", info.hardwareInfo.motherboardInfo.biosInfo.release),
-        CodaCell("BIOS Date", info.hardwareInfo.motherboardInfo.biosInfo.date)
-    ]);
-    coda.upsertRow(docId, motherboardTableId, motherboardValues);
-
-    foreach (gpu; info.hardwareInfo.graphicsProcessors)
-    {
-        auto gpuValues = RowValues([
-            CodaCell("Host Name", info.softwareInfo.hostname),
-            CodaCell("Vendor", gpu.vendor),
-            CodaCell("Model", gpu.model),
-            CodaCell("VRam", gpu.vram)
-        ]);
-        coda.upsertRow(docId, gpuTableId, gpuValues);
-    }
-
-    auto osValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Distribution", info.softwareInfo.operatingSystemInfo.distribution),
-        CodaCell("Distribution Version", info.softwareInfo.operatingSystemInfo.distributionVersion),
-        CodaCell("Kernel", info.softwareInfo.operatingSystemInfo.kernel),
-        CodaCell("Kernel Version", info.softwareInfo.operatingSystemInfo.kernelVersion)
-    ]);
-    coda.upsertRow(docId, osTableId, osValues);
-
-    auto storageValues = RowValues([
-        CodaCell("Host Name", info.softwareInfo.hostname),
-        CodaCell("Count", info.hardwareInfo.storageInfo.devices.length.to!string),
-        CodaCell("Total", info.hardwareInfo.storageInfo.total),
-        CodaCell("JSON", info.hardwareInfo.storageInfo.toJSON(true)
-                .toPrettyString(JSONOptions.doNotEscapeSlashes))
-    ]);
-    coda.upsertRow(docId, storageTableId, storageValues);
-
 }
 
 struct Info

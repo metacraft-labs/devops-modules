@@ -47,6 +47,36 @@ upstream's relative `.git/hooks` resolves to nothing in a linked worktree. In a
 repository without Reprobuild it changes nothing about how prek's hooks are
 installed or run.
 
+## Installing without a devShell
+
+Every flake that imports `nixos-modules.modules.flake.git-hooks` also exports
+its generated configuration as `packages.<system>.pre-commit-config`. One
+build then gives a checkout its commit-time hooks, with no devShell to
+evaluate:
+
+```bash
+nix build .#pre-commit-config -o .pre-commit-config.yaml
+prek install
+# In a Reprobuild-managed checkout, hand the hook slots back to Reprobuild with
+# the pinned Reprobuild (`nixos-modules.reprobuild`), then confirm the anchor:
+repro hooks ensure --vcs --re-anchor --no-write-report <checkout>
+hooks-anchor-check <checkout>   # must print OK
+```
+
+`-o` makes `.pre-commit-config.yaml` the build's own garbage-collector root.
+The file is the derivation both shells link, `devShells.pre-commit` and
+upstream's installer inside `config.mcl.gitHooks.installationScript`, built
+from the flake's full `pre-commit.settings`: the standard set plus the
+consumer's own hooks and options. In this repository
+`checks.<system>.pre-commit-config-output` asserts that it is byte-identical
+to what both shells link, and `checks.<system>.pre-commit-config-output-red`
+proves that check fails on a mutated configuration.
+
+`prek install` moves a Reprobuild dispatcher it finds to `<hook>.legacy`; the
+re-anchor puts the dispatchers back and chains prek's shim as
+`<hook>.repro-local`. In a repository without Reprobuild, stop after
+`prek install`.
+
 ## Two forms, and why both exist
 
 **Pre-commit configuration is generally managed outside flakes here, because

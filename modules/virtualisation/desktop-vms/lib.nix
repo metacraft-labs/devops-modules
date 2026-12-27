@@ -180,19 +180,42 @@ rec {
           </filesystem>''
       ) (builtins.attrNames sharedFolders);
 
-  # Generate SPICE graphics configuration
+  # Where a graphical console listens. No mode opens a port on a non-loopback
+  # address:
+  #   - "none": no listener at all. A client reaches the console through
+  #     libvirt (virt-manager, `virt-viewer --attach`), which hands it the
+  #     display's file descriptor (virDomainOpenGraphicsFD).
+  #   - "socket": a UNIX socket at `socketPath` (for clients that must connect
+  #     themselves, such as the Looking Glass client's SPICE input channel).
+  #   - "loopback": TCP on 127.0.0.1 with an automatic port. Any local process
+  #     can connect to it; kept only as an explicit, documented exception.
   # Reference: https://libvirt.org/formatdomain.html#graphical-framebuffers
+  generateGraphicsListenXml =
+    {
+      listen ? "none",
+      socketPath ? null,
+    }:
+    if listen == "none" then
+      ''<listen type="none"/>''
+    else if listen == "socket" then
+      assert socketPath != null;
+      ''<listen type="socket" socket="${socketPath}"/>''
+    else if listen == "loopback" then
+      ''<listen type="address" address="127.0.0.1"/>''
+    else
+      throw "Unknown display listen mode: ${listen}";
+
+  graphicsAutoportAttr = listen: if listen == "loopback" then ''autoport="yes"'' else "";
+
+  # Generate SPICE graphics configuration
   generateSpiceGraphicsXml =
     {
-      port ? 5900,
-      listen ? "127.0.0.1",
-      autoport ? true,
+      listen ? "none",
+      socketPath ? null,
     }:
     ''
-      <graphics type="spice" port="${toString port}" autoport="${
-        if autoport then "yes" else "no"
-      }" listen="${listen}">
-        <listen type="address" address="${listen}"/>
+      <graphics type="spice"${graphicsAutoportAttr listen}>
+        ${generateGraphicsListenXml { inherit listen socketPath; }}
         <image compression="auto_glz"/>
         <streaming mode="filter"/>
         <gl enable="no"/>
@@ -201,15 +224,12 @@ rec {
   # Generate VNC graphics configuration
   generateVncGraphicsXml =
     {
-      port ? 5900,
-      listen ? "127.0.0.1",
-      autoport ? true,
+      listen ? "none",
+      socketPath ? null,
     }:
     ''
-      <graphics type="vnc" port="${toString port}" autoport="${
-        if autoport then "yes" else "no"
-      }" listen="${listen}">
-        <listen type="address" address="${listen}"/>
+      <graphics type="vnc"${graphicsAutoportAttr listen}>
+        ${generateGraphicsListenXml { inherit listen socketPath; }}
       </graphics>'';
 
   # Generate Looking Glass shared memory configuration
@@ -417,6 +437,8 @@ rec {
       hugepages ? false,
       sharedFolders ? { },
       display ? "spice",
+      displayListen ? "none",
+      displaySocketPath ? null,
       videoModel ? "virtio",
       videoRam ? null,
       videoVram ? null,
@@ -538,15 +560,20 @@ rec {
           <suspend-to-disk enabled="no"/>
         </pm>'';
 
+      graphicsListen = {
+        listen = displayListen;
+        socketPath = displaySocketPath;
+      };
+
       # Graphics configuration
       graphicsXml =
         if display == "spice" then
-          generateSpiceGraphicsXml { }
+          generateSpiceGraphicsXml graphicsListen
         else if display == "vnc" then
-          generateVncGraphicsXml { }
+          generateVncGraphicsXml graphicsListen
         else if display == "looking-glass" then
           # Looking Glass uses SPICE for input plus shared memory
-          generateSpiceGraphicsXml { }
+          generateSpiceGraphicsXml graphicsListen
           + "\n      "
           + generateLookingGlassXml { memoryMB = lookingGlassMemoryMB; }
         else

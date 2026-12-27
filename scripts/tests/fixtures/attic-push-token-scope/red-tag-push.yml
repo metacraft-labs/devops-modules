@@ -1,0 +1,12 @@
+# RED: a tag push is not a protected-branch push.
+on:
+  push:
+    branches: [dev]
+    tags: ['v*']
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+    steps:
+      - run: true

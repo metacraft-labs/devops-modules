@@ -116,6 +116,54 @@ services.fleet-alert-routing = {
 The heartbeat sink **must not live on the monitored host** — it is what detects
 that host dying. Use a hosted Healthchecks tier or a separate box.
 
+## Copy routes
+
+`copyRoutes` delivers alerts to an extra receiver **in addition to** their usual
+one, for example an agent-dispatch webhook beside the human pager (the
+alerting methodology's rule: agent dispatch never replaces the human path). Each
+entry is an Alertmanager route. It is placed after the dead-man route and before
+the `component` subtree, and rendered with `continue: true` whatever the entry
+says, so an alert that matches it goes on to the routes after it:
+
+```nix
+services.fleet-alert-routing = {
+  enable = true;
+  deadManReceiver = "deadmanswitch";
+  copyRoutes = [
+    {
+      receiver = "agent-dispatch";
+      matchers = [ ];          # every alert that passed the dead-man route
+      group_by = [ "..." ];    # one notification per alert
+    }
+  ];
+  receivers = {
+    # …
+    agent-dispatch.webhook_configs = [ {
+      url_file = config.age.secrets."alertmanager/agent-dispatch-url".path;
+      send_resolved = true;
+    } ];
+  };
+};
+```
+
+| Alert                                  | Receivers                  |
+| -------------------------------------- | -------------------------- |
+| `severity=critical,component=<fleet>`  | the copy receiver + pager  |
+| `severity=warning,component=<fleet>`   | the copy receiver + CI-ops |
+| `severity=critical`, another component | the copy receiver + pager  |
+| `Watchdog`                             | the dead-man receiver only |
+
+Inhibited and silenced alerts reach no receiver, copy receivers included.
+
+`extraRoutes` are different: they sit **after** the `component` subtree, which
+does not continue, so alerts of the fleet's `component` never reach them. Use
+them for routing of other components ahead of the severity catch-alls.
+
+| Option        | Default | Purpose                                                                                                   |
+| ------------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| `copyRoutes`  | `[ ]`   | routes before the `component` subtree, `continue: true` forced; an alert reaches them and its usual route |
+| `extraRoutes` | `[ ]`   | routes after the `component` subtree, before the severity catch-alls                                      |
+
 ## Inhibition
 
 Two sane defaults, both overridable:
@@ -135,6 +183,15 @@ to assert `critical,garm-fleet → pager` and `warning,garm-fleet → ci-ops`, a
 a second dead-man render asserts `Watchdog → deadmanswitch` (while `critical`
 still pages) — the amtool analogue of the promtool contract `garm-fleet-alerts`
 uses (whose suite includes the always-firing `Watchdog`).
+
+A third render carries one catch-all copy route (case
+`t_fleet_alert_routing_manager_copy_route` inside the same check): the copy
+route renders second, with `continue: true`, a fleet alert reaches the copy
+receiver and its pager / CI-ops receiver, and the Watchdog reaches the dead-man
+receiver alone. Its negative controls: the renders without copy routes equal,
+byte for byte, the fixtures in `checks/fixtures/alertmanager-routing/` (the tree
+as it was before copy routes existed), and with the copy route's `continue`
+flipped the replay fails.
 
 ## Layering
 

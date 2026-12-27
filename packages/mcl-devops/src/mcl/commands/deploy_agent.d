@@ -19,7 +19,10 @@ import mcl.commands.deploy_apply : DeploymentActivationMode, DeployApplyArgs,
     DeployApplyDependencies, HookFailurePolicy, LifecycleHookPolicyArgs,
     currentGeneration, deployApplyDeferredExitCode,
     deployApplyRebootRequiredExitCode, deployApplyManifestConflictExitCode, deployApplyImpl,
-    ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest;
+    ClosureRestoreBackoff, loadClosureRestoreBackoff, validateDurableManifest,
+    deployApplyFullDiskAccessRefusedExitCode, FullDiskAccessRefusal,
+    fullDiskAccessRefusalPath, loadFullDiskAccessRefusal,
+    removeFullDiskAccessRefusal, writeFullDiskAccessRefusal;
 import mcl.utils.deploy_manifest : manifestDeploymentId, manifestDesiredSystemPath,
     manifestSequence, manifestSystem, manifestTarget, verifyManifestSignature;
 import mcl.utils.deploy_state : acquireDeployTargetStateLock,
@@ -112,6 +115,16 @@ struct DeployAgentArgs
         .Description("Timeout used when fetching HTTP(S) manifest sources"))
     ulong fetchTimeoutSeconds = 30;
 
+    @(NamedArgument(["current-system-link"])
+        .Placeholder("PATH")
+        .Description("nix-darwin's link to the active generation, read to verify a rollback"))
+    string currentSystemLink = "/run/current-system";
+
+    @(NamedArgument(["clear-full-disk-access-refusal"])
+        .Description("Operator command: remove this target's recorded Full Disk Access refusal "
+            ~ "(after fixing the cause) so the next poll deploys it again, then exit"))
+    bool clearFullDiskAccessRefusal;
+
     @(NamedArgument(["dry-run"])
         .Description("Verify and record state, but do not restore, switch, health-check, or rollback"))
     bool dryRun;
@@ -190,6 +203,51 @@ Nullable!JSONValue loadAgentStatus(string stateDir, string target)
 {
     auto path = agentStatusPath(stateDir, target);
     return path.exists ? Nullable!JSONValue(path.readText.parseJSON) : Nullable!JSONValue.init;
+}
+
+// The sequence in the last recorded agent status, or 0 when there is none or
+// it cannot be read. Used where the agent records a failure that says nothing
+// about which manifest the host is on, so that failure does not erase it.
+ulong lastKnownSequence(string stateDir, string target)
+{
+    try
+    {
+        auto status = loadAgentStatus(stateDir, target);
+        if (status.isNull || status.get.type != JSONType.object)
+            return 0;
+        auto sequence = "sequence" in status.get.object;
+        return sequence is null || sequence.type != JSONType.integer || sequence.integer < 0
+            ? 0
+            : sequence.integer.to!ulong;
+    }
+    catch (Exception)
+    {
+        return 0;
+    }
+}
+
+// Whether the saved agent status already records success for exactly this
+// deployment and sequence. False when there is none or it cannot be read.
+bool statusRecordsSuccess(string stateDir, string target, string deploymentId, ulong sequence)
+{
+    try
+    {
+        auto status = loadAgentStatus(stateDir, target);
+        if (status.isNull || status.get.type != JSONType.object)
+            return false;
+        auto object = status.get.object;
+        auto state = "currentState" in object;
+        auto id = "deploymentId" in object;
+        auto observed = "sequence" in object;
+        return state !is null && state.type == JSONType.string && state.str == "succeeded"
+            && id !is null && id.type == JSONType.string && id.str == deploymentId
+            && observed !is null && observed.type == JSONType.integer
+            && observed.integer >= 0 && observed.integer.to!ulong == sequence;
+    }
+    catch (Exception)
+    {
+        return false;
+    }
 }
 
 ulong statusAttempts(
@@ -287,6 +345,41 @@ JSONValue writeAgentStatus(
         path.dirName.mkdirRecurse;
     path.write(status.toString(JSONOptions.doNotEscapeSlashes));
     return status;
+}
+
+string fullDiskAccessRefusedMessage(string reason)
+{
+    return "nix-darwin refused the activation for want of Full Disk Access (" ~ reason
+        ~ "); it was rolled back, and is not retried until the desired generation changes "
+        ~ "or an operator runs `mcl-devops deploy-agent --target <target> "
+        ~ "--clear-full-disk-access-refusal` after fixing the cause.";
+}
+
+/// The operator command `mcl-devops deploy-agent --target T
+/// --clear-full-disk-access-refusal [--state-dir D]` (pull-agent.md, "Full
+/// Disk Access Refusals"): under the target's state lock, so it cannot race a
+/// running poll, remove the recorded refusal and say what was removed. The
+/// next poll deploys the desired generation again.
+int clearFullDiskAccessRefusalCommand(DeployAgentArgs args)
+{
+    auto stateLock = acquireDeployTargetStateLock(args.stateDir, args.target);
+    scope(exit) stateLock.release();
+    auto refusal = loadFullDiskAccessRefusal(args.stateDir, args.target);
+    auto path = fullDiskAccessRefusalPath(args.stateDir, args.target);
+    auto existed = path.exists;
+    removeFullDiskAccessRefusal(args.stateDir, args.target);
+    JSONValue[string] result = [
+        "target": JSONValue(args.target),
+        "path": JSONValue(path),
+        "cleared": JSONValue(existed),
+    ];
+    if (!refusal.isNull)
+    {
+        result["generation"] = JSONValue(refusal.get.generation);
+        result["reason"] = JSONValue(refusal.get.reason);
+    }
+    writeln(JSONValue(result).toString(JSONOptions.doNotEscapeSlashes));
+    return 0;
 }
 
 bool isUrlSource(string source)
@@ -399,6 +492,8 @@ bool isConverged(string stateDir, JSONValue manifest)
 int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
 {
     enforce(args.target != "", "--target is required.");
+    if (args.clearFullDiskAccessRefusal)
+        return clearFullDiskAccessRefusalCommand(args);
     enforce(args.trustedManifestPublicKey != "" || args.allowedSigners != "",
         "--trusted-manifest-public-key or --allowed-signers is required.");
     enforce(args.maxAttempts > 0, "--max-attempts must be greater than zero.");
@@ -420,7 +515,8 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     }
     catch (Exception e)
     {
-        auto status = writeAgentStatus(args.stateDir, args.target, "", 0, "failed", 0,
+        auto status = writeAgentStatus(args.stateDir, args.target, "",
+            lastKnownSequence(args.stateDir, args.target), "failed", 0,
             args.maxAttempts, true, e.msg, "source_read_failed");
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 1;
@@ -563,9 +659,18 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         && !loadIncompleteSwitchMarker(args.stateDir, args.target).isNull;
     if (isDurableLatest && isConverged(args.stateDir, manifest) && !switchMayBeIncomplete)
     {
-        auto status = agentStatusJson(args.target, deploymentId, sequence,
-            "succeeded", previousAttempts, args.maxAttempts, false,
-            "Deployment already converged.");
+        // A replay over a status that already records this success stays a
+        // byte-exact no-op. Any other saved status (a failure from an earlier
+        // run, say) is replaced: the status file is what the host reports, so
+        // it must not outlive a successful run. Still under the state lock
+        // taken at the top of this function.
+        auto status = statusRecordsSuccess(args.stateDir, args.target, deploymentId, sequence)
+            ? agentStatusJson(args.target, deploymentId, sequence,
+                "succeeded", previousAttempts, args.maxAttempts, false,
+                "Deployment already converged.")
+            : writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+                "succeeded", previousAttempts, args.maxAttempts, false,
+                "Deployment already converged.");
         writeln(status.toString(JSONOptions.doNotEscapeSlashes));
         return 0;
     }
@@ -595,6 +700,38 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         }
     }
 
+    // THE FULL DISK ACCESS BACK-OFF (pull-agent.md, "Full Disk Access
+    // Refusals"): a nix-darwin generation whose activation was refused for want
+    // of Full Disk Access (and verifiably rolled back) is not restored, hooked
+    // or activated again while it is still the desired one. A host that
+    // reached it some other way (an operator's switch at the Mac) is let
+    // through to deploy-apply's already-current path.
+    if (args.activationMode == DeploymentActivationMode.nixDarwin && !args.dryRun)
+    {
+        auto refused = loadFullDiskAccessRefusal(args.stateDir, args.target);
+        if (!refused.isNull)
+        {
+            DeployApplyArgs generationArgs;
+            generationArgs.activationMode = args.activationMode;
+            generationArgs.systemProfile = args.systemProfile;
+            generationArgs.generationCommand = args.generationCommand;
+            auto desiredPath = manifestDesiredSystemPath(manifest);
+            auto generation = currentGeneration(generationArgs, deps.queryProcess);
+            auto alreadySelected = generation.succeeded
+                && generation.stdout.strip == desiredPath;
+            if (refused.get.generation == desiredPath && !alreadySelected)
+            {
+                auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+                    "non-retryable", previousAttempts, args.maxAttempts, false,
+                    fullDiskAccessRefusedMessage(refused.get.reason),
+                    "needs_full_disk_access");
+                writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+                return 1;
+            }
+            removeFullDiskAccessRefusal(args.stateDir, args.target);
+        }
+    }
+
     auto temp = tempDir.buildPath("mcl-deploy-agent-" ~ randomUUID.toString);
     temp.mkdir;
     auto manifestPath = temp.buildPath("manifest.json");
@@ -609,6 +746,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     applyArgs.stateDir = args.stateDir;
     applyArgs.activationMode = args.activationMode;
     applyArgs.systemProfile = args.systemProfile;
+    applyArgs.currentSystemLink = args.currentSystemLink;
     applyArgs.preSwitchHook = args.preSwitchHook;
     applyArgs.postSwitchHook = args.postSwitchHook;
     applyArgs.alreadyCurrentRecoveryHook = args.alreadyCurrentRecoveryHook;
@@ -631,6 +769,7 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
     bool incompleteSwitch;
     bool incompleteSwitchBackoff;
     bool retryableRestoreBackoff;
+    string fullDiskAccessRefusal;
     auto result = deployApplyImpl(applyArgs, DeployApplyDependencies(
         runProcess: deps.runProcess,
         queryProcess: deps.queryProcess,
@@ -644,9 +783,33 @@ int deployAgentImpl(DeployAgentArgs args, DeployAgentDependencies deps)
         onIncompleteSwitch: { incompleteSwitch = true; },
         onIncompleteSwitchBackoff: { incompleteSwitchBackoff = true; },
         onRetryableRestoreBackoff: { retryableRestoreBackoff = true; },
+        onFullDiskAccessRefused: (string reason) { fullDiskAccessRefusal = reason; },
         now: deps.now,
         bootId: deps.bootId,
     ));
+
+    if (result == deployApplyFullDiskAccessRefusedExitCode)
+    {
+        // deploy-apply returns this only after the rollback was verified, so
+        // the host runs its previous generation. Retrying cannot succeed until
+        // an operator fixes the cause, so no attempt is spent and the refusal
+        // is recorded for later polls to back off (see above).
+        import std.datetime.systime : Clock;
+
+        writeFullDiskAccessRefusal(args.stateDir, args.target, FullDiskAccessRefusal(
+            generation: manifestDesiredSystemPath(manifest),
+            reason: fullDiskAccessRefusal,
+            refusedAt: deps.now !is null ? deps.now() : Clock.currTime.toUnixTime,
+        ));
+        auto status = writeAgentStatus(args.stateDir, args.target, deploymentId, sequence,
+            "non-retryable", previousAttempts, args.maxAttempts, false,
+            fullDiskAccessRefusedMessage(fullDiskAccessRefusal),
+            "needs_full_disk_access");
+        writeln(status.toString(JSONOptions.doNotEscapeSlashes));
+        return 1;
+    }
+    if (result == 0)
+        removeFullDiskAccessRefusal(args.stateDir, args.target);
 
     if (result == deployApplyDeferredExitCode && incompleteSwitchBackoff)
     {
@@ -1421,6 +1584,122 @@ unittest
     assert(status["errorCode"].str == "source_read_failed");
 }
 
+@("test_deploy_agent_converged_shortcut_persists_succeeded_over_stale_failure")
+unittest
+{
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-converged-persists");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto manifestPath = base ~ ".manifest.json";
+    auto eventLog = base ~ ".events.jsonl";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", manifestPath, eventLog])
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+
+    manifestPath.write(signManifest(buildManifest(ManifestBuildRequest(
+        deploymentId: "stable-deployment-id",
+        target: "target",
+        gitRevision: "0123456789abcdef0123456789abcdef01234567",
+        sequence: 11,
+        desiredSystemPath: "/nix/store/11111111111111111111111111111111-system",
+    )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+        .toString(JSONOptions.doNotEscapeSlashes));
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = [manifestPath];
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.eventLog = eventLog;
+    args.maxAttempts = 1;
+    args.dryRun = true;
+
+    uint mutations;
+    ProcessResult fatalRun(string[] command)
+    {
+        mutations++;
+        return ProcessResult(99, "", "unexpected mutating command");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        return ProcessResult(0, "{}", "");
+    }
+    auto deps = DeployAgentDependencies(runProcess: &fatalRun, queryProcess: &fakeQuery);
+
+    assert(deployAgentImpl(args, deps) == 0);
+    auto convergedEvents = eventLog.readText;
+
+    // A transient source-read failure between converged runs leaves this
+    // record behind (the shape of the failure path before it kept the last
+    // known sequence).
+    writeAgentStatus(stateDir, "target", "", 0, "failed", 0, args.maxAttempts, true,
+        "manifest fetch timed out", "source_read_failed");
+
+    // The next run takes the converged shortcut. The status it reports must
+    // also be the status on disk, or the stale failure outlives every
+    // successful run until the next real deployment.
+    assert(deployAgentImpl(args, deps) == 0);
+    auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+    assert(status["currentState"].str == "succeeded", status.toString);
+    assert(status["deploymentId"].str == "stable-deployment-id");
+    assert(status["sequence"].integer == 11);
+    assert(status["retryable"].boolean is false);
+    assert("errorCode" !in status.object);
+    assert(eventLog.readText == convergedEvents);
+    assert(mutations == 0);
+
+    // Once the success is on disk, a further replay is a byte-exact no-op again.
+    auto repairedStatus = agentStatusPath(stateDir, "target").readText;
+    assert(deployAgentImpl(args, deps) == 0);
+    assert(agentStatusPath(stateDir, "target").readText == repairedStatus);
+    assert(eventLog.readText == convergedEvents);
+    assert(mutations == 0);
+}
+
+@("test_deploy_agent_source_read_failure_keeps_last_known_sequence")
+unittest
+{
+    auto stateDir = uniqueDeployStateTestPath("deploy-agent-source-read-sequence");
+    scope(exit) if (stateDir.exists) stateDir.rmdirRecurse;
+
+    writeAgentStatus(stateDir, "target", "stable-deployment-id", 11, "succeeded", 0, 3,
+        false, "Deployment already converged.");
+
+    ProcessResult failingFetch(string[] command)
+    {
+        return ProcessResult(28, "", "curl: (28) Operation timed out");
+    }
+
+    DeployAgentArgs args;
+    args.target = "target";
+    args.manifests = ["https://cache.example.test/mcl-deployments/target/latest.json"];
+    args.trustedManifestPublicKey = "ssh-ed25519 test-key";
+    args.stateDir = stateDir;
+    args.maxAttempts = 3;
+
+    assert(deployAgentImpl(args, DeployAgentDependencies(
+        fetchProcess: &failingFetch,
+    )) == 1);
+
+    // The failure is recorded, but the sequence the agent last saw is kept:
+    // a timeout says nothing about which manifest the host is on.
+    auto status = agentStatusPath(stateDir, "target").readText.parseJSON;
+    assert(status["currentState"].str == "failed");
+    assert(status["errorCode"].str == "source_read_failed");
+    assert(status["sequence"].integer == 11, status.toString);
+}
+
 @("test_deploy_agent_bounds_failed_apply_retries")
 unittest
 {
@@ -1922,6 +2201,186 @@ unittest
             event.toString);
     }
     assert(!manifestStatePath(stateDir, "converged", "deploy-deferred").exists);
+}
+
+@("test_deploy_agent_darwin_full_disk_access_refusal_backs_off_and_only_it_is_non_retryable")
+unittest
+{
+    import std.algorithm : canFind;
+    import std.file : rmdirRecurse;
+    import mcl.utils.deploy_manifest : ManifestBuildRequest, ManifestSigningRequest,
+        buildManifest, signManifest;
+
+    auto base = uniqueDeployStateTestPath("deploy-agent-darwin-fda");
+    auto keyPath = base ~ ".ed25519";
+    auto stateDir = base ~ ".state";
+    auto manifestPaths = [base ~ ".1.json", base ~ ".2.json", base ~ ".3.json",
+        base ~ ".4.json", base ~ ".5.json"];
+    auto eventLog = base ~ ".events.jsonl";
+    scope(exit)
+    {
+        foreach (path; [base, keyPath, keyPath ~ ".pub", eventLog] ~ manifestPaths)
+            if (path.exists) path.remove;
+        if (stateDir.exists) stateDir.rmdirRecurse;
+    }
+
+    auto keygen = runProcessCapture([
+        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath,
+    ]);
+    assert(keygen.succeeded, keygen.stderr);
+    auto previous = "/nix/store/cccccccccccccccccccccccccccccccc-darwin-system";
+    auto refused = "/nix/store/dddddddddddddddddddddddddddddddd-darwin-system";
+    auto brokenOtherwise = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-darwin-system";
+    auto refusedToo = "/nix/store/ffffffffffffffffffffffffffffffff-darwin-system";
+    void writeManifest(string path, ulong sequence, string desired)
+    {
+        path.write(signManifest(buildManifest(ManifestBuildRequest(
+            deploymentId: "deploy-darwin-fda-" ~ sequence.to!string,
+            target: "m3",
+            system: "aarch64-darwin",
+            gitRevision: "0123456789abcdef0123456789abcdef01234567",
+            sequence: sequence,
+            desiredSystemPath: desired,
+        )), ManifestSigningRequest(keyPath: keyPath, keyId: "mcl-deployment"))
+            .toString(JSONOptions.doNotEscapeSlashes));
+    }
+    writeManifest(manifestPaths[0], 1, refused);
+    // A new deployment identity for the SAME generation (CI republishes often).
+    writeManifest(manifestPaths[1], 2, refused);
+
+    enum fdaRefusal = "error: users cannot be create over SSH without Full Disk Access,"
+        ~ " aborting activation\nThe user runquota could not be create as"
+        ~ " `darwin-rebuild` was not executed with Full Disk Access over SSH.\n";
+    bool refuses = true;
+    // When set, every activation except the refusing one fails: the rollback.
+    bool rollbackFails;
+    string current = previous;
+    // What nix-darwin's /run/current-system names: moved only by an activation
+    // that completes.
+    string active = previous;
+    string[][] commands;
+    ProcessResult fakeRun(string[] command)
+    {
+        commands ~= command.dup;
+        if (command.length >= 5 && command[0] == "nix-env")
+            current = command[$ - 1];
+        if (command.length == 1 && command[0].endsWith("/activate"))
+        {
+            auto generation = command[0][0 .. $ - "/activate".length];
+            if ((refuses && generation == refused) || generation == refusedToo)
+                return ProcessResult(1, "", fdaRefusal);
+            if (generation == brokenOtherwise)
+                return ProcessResult(31, "", "error: some other activation step failed\n");
+            if (rollbackFails)
+                return ProcessResult(5, "", "error: the rollback failed too\n");
+            active = generation;
+        }
+        return ProcessResult(0, "", "");
+    }
+    ProcessResult fakeQuery(string[] command)
+    {
+        if (command == ["/bin/sh", "-c", "current-generation"])
+            return ProcessResult(0, current ~ "\n", "");
+        if (command == ["readlink", "-f", base ~ ".current-system"])
+            return ProcessResult(0, active ~ "\n", "");
+        return ProcessResult(0, "{}", "");
+    }
+
+    DeployAgentArgs args;
+    args.target = "m3";
+    args.trustedManifestPublicKey = (keyPath ~ ".pub").readText.strip;
+    args.stateDir = stateDir;
+    args.maxAttempts = 3;
+    args.restoreCommand = "restore";
+    args.generationCommand = "current-generation";
+    args.activationMode = DeploymentActivationMode.nixDarwin;
+    args.systemProfile = base ~ ".profile";
+    args.currentSystemLink = base ~ ".current-system";
+    args.eventLog = eventLog;
+    int run(string manifestPath)
+    {
+        args.manifests = [manifestPath];
+        return deployAgentImpl(args, DeployAgentDependencies(
+            runProcess: &fakeRun,
+            queryProcess: &fakeQuery,
+        ));
+    }
+    JSONValue status() { return agentStatusPath(stateDir, "m3").readText.parseJSON; }
+    auto recordPath = fullDiskAccessRefusalPath(stateDir, "m3");
+
+    // 1. The real activation refuses: rolled back, named, non-retryable,
+    // no attempt spent.
+    assert(run(manifestPaths[0]) == 1);
+    assert(current == previous);
+    assert(commands.canFind([refused ~ "/activate"]));
+    assert(commands.canFind([previous ~ "/activate"]));
+    assert(status["currentState"].str == "non-retryable", status.toString);
+    assert(status["errorCode"].str == "needs_full_disk_access", status.toString);
+    assert(status["retryable"].boolean is false);
+    assert(status["attempts"].integer == 0);
+    assert(status["message"].str.canFind("needs-full-disk-access:runquota"), status.toString);
+    assert(recordPath.exists);
+
+    // 2. The same deployment, and 3. a new identity for the same generation:
+    // ZERO commands, not even a restore.
+    auto before = commands.length;
+    assert(run(manifestPaths[0]) == 1);
+    assert(run(manifestPaths[1]) == 1);
+    assert(commands.length == before, commands[before .. $].to!string);
+    assert(current == previous);
+    assert(status["errorCode"].str == "needs_full_disk_access");
+
+    // 4. The operator fixed the cause and removed the record: deployed.
+    refuses = false;
+    recordPath.remove;
+    assert(run(manifestPaths[1]) == 0, status.toString);
+    assert(current == refused);
+
+    // 5. Any OTHER activation failure is retryable exactly as before: an
+    // attempt is spent, nothing is recorded, and it is rolled back.
+    writeManifest(manifestPaths[2], 3, brokenOtherwise);
+    assert(run(manifestPaths[2]) == 1);
+    assert(current == refused);
+    assert(status["currentState"].str == "failed", status.toString);
+    assert(status["retryable"].boolean is true);
+    assert(status["attempts"].integer == 1);
+    assert(status["errorCode"].str != "needs_full_disk_access");
+    assert(!recordPath.exists);
+
+    // 6. A refusal is classified only after a verified rollback. Here the
+    // same refusal comes with a ROLLBACK that fails.
+    // Nothing is recorded that would suppress retries; it stays an ordinary,
+    // retryable, attempt-spending failure (and keeps its rollback_failed event).
+    rollbackFails = true;
+    writeManifest(manifestPaths[3], 4, refusedToo);
+    assert(run(manifestPaths[3]) == 1);
+    assert(!recordPath.exists);
+    assert(status["currentState"].str == "failed", status.toString);
+    assert(status["retryable"].boolean is true);
+    assert(status["attempts"].integer == 1);
+    assert(status["errorCode"].str != "needs_full_disk_access");
+
+    // 7. The operator command clears a recorded refusal, under the lock, and
+    // the next poll of that generation deploys it again.
+    rollbackFails = false;
+    writeManifest(manifestPaths[4], 5, refusedToo);
+    assert(run(manifestPaths[4]) == 1);
+    assert(recordPath.exists);
+    auto clear = args;
+    clear.clearFullDiskAccessRefusal = true;
+    assert(deployAgentImpl(clear, DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+    )) == 0);
+    assert(!recordPath.exists);
+    // Clearing again is harmless.
+    assert(deployAgentImpl(clear, DeployAgentDependencies(
+        runProcess: &fakeRun,
+        queryProcess: &fakeQuery,
+    )) == 0);
+    auto beforeRetry = commands.length;
+    assert(run(manifestPaths[4]) == 1);
+    assert(commands.length > beforeRetry, "the cleared generation was not tried again");
 }
 
 @("test_deploy_agent_accepts_higher_already_current_manifest_without_activation_attempt")

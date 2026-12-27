@@ -49,27 +49,35 @@ stub "$stubs/sudo" <<'EOF'
 exec "$@"
 EOF
 
-# A fake RUNNER_TEMP holding the installer the action unpacked. INSTALLER_MODE:
-# remove = a working uninstall, fail = exits 1, keep = exits 0 but leaves the
-# receipt (the trap: the action would then report a broken install as fine).
+# The pinned installer pinned-nix.sh fetch-installer verified, and its
+# SHA-256 (what the pin records). INSTALLER_MODE: remove = a working
+# uninstall, fail = exits 1, keep = exits 0 but leaves the receipt (the trap:
+# the action would then report a broken install as fine). Every run of a
+# candidate is logged with its path, so a case can tell which one ran.
+pinned="$tmp/pinned/nix-installer-x86_64-linux"
 make_installer() {
-  mkdir -p "$tmp/runner-temp/nix-installer-0000"
-  stub "$tmp/runner-temp/nix-installer-0000/nix-installer" <<'EOF'
+  mkdir -p "$tmp/pinned"
+  stub "$pinned" <<'EOF'
 echo "$*" >>"$STUB_DIR/installer.calls"
+echo "$0" >>"$STUB_DIR/installer.paths"
 case "$INSTALLER_MODE" in
   remove) rm -f "$3" ;;
   fail) exit 1 ;;
   keep) ;;
 esac
 EOF
+  pinned_sha256="$(sha256sum "$pinned" 2>/dev/null || shasum -a 256 "$pinned")"
+  pinned_sha256="${pinned_sha256%% *}"
 }
+pinned_sha256=""
 
 # $1 = subcommand; remaining args are VAR=value overrides. Output in $tmp/out.
 run() {
   local sub="$1"; shift
-  rm -f "$tmp/getent.n" "$tmp/getent.calls" "$tmp/sleeps" "$tmp/installer.calls"
+  rm -f "$tmp/getent.n" "$tmp/getent.calls" "$tmp/sleeps" "$tmp/installer.calls" "$tmp/installer.paths"
   env PATH="$stubs:$PATH" STUB_DIR="$tmp" RUNNER_TEMP="$tmp/runner-temp" \
-    SETUP_NIX_NIX_DIR="$tmp/nix" GETENT_FAILURES=0 INSTALLER_MODE=remove "$@" \
+    SETUP_NIX_NIX_DIR="$tmp/nix" GETENT_FAILURES=0 INSTALLER_MODE=remove \
+    SETUP_NIX_INSTALLER="$pinned" SETUP_NIX_INSTALLER_SHA256="$pinned_sha256" "$@" \
     bash "$script" "$sub" >"$tmp/out" 2>&1
 }
 sleeps() { tr '\n' ' ' <"$tmp/sleeps" 2>/dev/null | sed 's/ $//'; }
@@ -103,16 +111,54 @@ echo '{}' >"$tmp/nix/receipt.json"
 run recover && rc=0 || rc=$?
 [ "$rc" = 0 ] && [ ! -e "$tmp/nix/receipt.json" ] && check "recover: reverts the partial install" ok || check "recover: reverts the partial install (rc $rc)" bad
 grep -qx "uninstall --no-confirm $tmp/nix/receipt.json" "$tmp/installer.calls" 2>/dev/null \
-  && check "recover: runs the action's installer with uninstall --no-confirm <receipt>" ok \
-  || check "recover: runs the action's installer with uninstall --no-confirm <receipt>" bad
+  && check "recover: runs the pinned installer with uninstall --no-confirm <receipt>" ok \
+  || check "recover: runs the pinned installer with uninstall --no-confirm <receipt>" bad
+grep -qx "$pinned" "$tmp/installer.paths" 2>/dev/null \
+  && check "recover: the verified download is the one run" ok || check "recover: the verified download is the one run" bad
 grep -q '::group::Resolver state' "$tmp/out" && check "recover: logs resolver state" ok || check "recover: logs resolver state" bad
 
-# The installed copy, when present, is preferred over RUNNER_TEMP's.
+# The installed copy, when it hashes to the pin, serves when the download is
+# gone.
 echo '{}' >"$tmp/nix/receipt.json"
-cp "$tmp/runner-temp/nix-installer-0000/nix-installer" "$tmp/nix/nix-installer"
-run recover && rc=0 || rc=$?
-[ "$rc" = 0 ] && [ ! -e "$tmp/nix/receipt.json" ] && check "recover: uses /nix/nix-installer when present" ok || check "recover: uses /nix/nix-installer when present" bad
+cp "$pinned" "$tmp/nix/nix-installer"
+run recover SETUP_NIX_INSTALLER="$tmp/gone" && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ ! -e "$tmp/nix/receipt.json" ] && grep -qx "$tmp/nix/nix-installer" "$tmp/installer.paths" \
+  && check "recover: uses /nix/nix-installer when it hashes to the pin" ok || check "recover: uses /nix/nix-installer when it hashes to the pin" bad
 rm -f "$tmp/nix/nix-installer"
+
+# A changed hash refuses: the pinned SHA-256 is not the binary's, so neither
+# candidate runs and the retry does not happen.
+echo '{}' >"$tmp/nix/receipt.json"
+cp "$pinned" "$tmp/nix/nix-installer"
+run recover SETUP_NIX_INSTALLER_SHA256="$(printf '%064d' 0)" && rc=0 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$tmp/installer.calls" ] && [ -e "$tmp/nix/receipt.json" ] \
+  && grep -q 'hashes to .*not the pinned' "$tmp/out" \
+  && check "recover: an installer whose hash differs from the pin is never run" ok \
+  || check "recover: an installer whose hash differs from the pin is never run (rc $rc)" bad
+rm -f "$tmp/nix/nix-installer"
+
+# A swapped binary at the download path is skipped; the matching installed
+# copy is the one that runs.
+echo '{}' >"$tmp/nix/receipt.json"
+cp "$pinned" "$tmp/nix/nix-installer"
+cp "$pinned" "$tmp/pinned/original"
+printf '# swapped\n' >>"$pinned"
+run recover && rc=0 || rc=$?
+[ "$rc" = 0 ] && ! grep -qx "$pinned" "$tmp/installer.paths" && grep -qx "$tmp/nix/nix-installer" "$tmp/installer.paths" \
+  && check "recover: a swapped download is skipped for the matching copy" ok \
+  || check "recover: a swapped download is skipped for the matching copy (rc $rc)" bad
+rm -f "$tmp/nix/nix-installer"
+echo '{}' >"$tmp/nix/receipt.json"
+run recover && rc=0 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$tmp/installer.calls" ] \
+  && check "recover: a swapped download alone is never run" ok || check "recover: a swapped download alone is never run (rc $rc)" bad
+mv -f "$tmp/pinned/original" "$pinned"
+
+# No pinned hash: nothing is run.
+echo '{}' >"$tmp/nix/receipt.json"
+run recover SETUP_NIX_INSTALLER_SHA256= && rc=0 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$tmp/installer.calls" ] && grep -q 'not running an unverified installer' "$tmp/out" \
+  && check "recover: without a pinned hash nothing is run" ok || check "recover: without a pinned hash nothing is run (rc $rc)" bad
 
 echo '{}' >"$tmp/nix/receipt.json"
 run recover INSTALLER_MODE=fail && rc=0 || rc=$?
@@ -125,9 +171,8 @@ run recover INSTALLER_MODE=keep && rc=0 || rc=$?
   && check "recover: a receipt that survives the uninstall stops the retry" ok || check "recover: a receipt that survives the uninstall stops the retry (rc $rc)" bad
 
 echo '{}' >"$tmp/nix/receipt.json"
-rm -rf "${tmp:?}/runner-temp"
-run recover && rc=0 || rc=$?
-[ "$rc" = 1 ] && grep -q 'no nix-installer binary was found' "$tmp/out" \
+run recover SETUP_NIX_INSTALLER="$tmp/gone" && rc=0 || rc=$?
+[ "$rc" = 1 ] && grep -q 'no nix-installer binary that hashes to the pinned SHA-256 was found' "$tmp/out" \
   && check "recover: no installer to revert with stops the retry" ok || check "recover: no installer to revert with stops the retry (rc $rc)" bad
 
 rm -f "$tmp/nix/receipt.json"

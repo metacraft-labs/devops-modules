@@ -14,6 +14,9 @@ name: recorder-ci
 # ci-workflow-standards.md "no complex CI scripts" rule. The prep recipe may
 # export variables to later steps by appending to "$GITHUB_ENV".
 #
+# Linux arm64 is a job of its own, `lint-and-test-linux-arm64`. It runs for a
+# public calling repository, names no secret, and keeps its logs on GitHub only.
+#
 # See metacraft-dev-guidelines policies/ci-workflow-standards.md
 # (§ In-house artifact store, § Local Reproducibility).
 
@@ -24,10 +27,12 @@ on:
         description: >
           JSON array of runner values to run the lint-and-test job across, as a
           matrix. Each element is a `runs-on` value — an RC1 capability label set
-          (a JSON array of labels), or a bare label string. Defaults to the three
-          self-hosted Nix legs as minimal capability label sets.
+          (a JSON array of labels), or a bare label string. Defaults to the
+          self-hosted Linux x64 and macOS arm64 Nix legs as minimal capability
+          label sets. Linux arm64 is not named here: the job
+          lint-and-test-linux-arm64 runs it for every public repository.
         type: string
-        default: '[["self-hosted","linux","x64"], ["self-hosted","linux","arm64"], ["self-hosted","macos","arm64"]]'
+        default: '[["self-hosted","linux","x64"], ["self-hosted","macos","arm64"]]'
       prepare-recipe:
         description: >
           Optional `just` recipe run after setup-dev-env, before lint/test, for
@@ -45,20 +50,36 @@ on:
       token-owner:
         description: >
           Whitespace-separated GitHub owner(s) whose repositories the CI token
-          authenticates, forwarded to setup-dev-env's `token-owner`. A recorder
-          whose `.github/sibling-repos` names an `owner/name` sibling outside
-          `metacraft-labs` (for example `aiken-lang/stdlib`) lists that owner
-          here too: setup-dev-env refuses a sibling owner the token does not
-          cover, so without this input the recorder could not clone it at all.
+          authenticates, forwarded to setup-dev-env's `token-owner`. A public
+          sibling of another owner (for example `aiken-lang/stdlib`) needs no
+          entry: setup-dev-env clones it without a credential. Any other owner
+          is listed after `metacraft-labs`.
         type: string
         default: 'metacraft-labs'
+      repositories:
+        description: >
+          The `metacraft-labs` repositories the CI token may read: names
+          separated by newlines or commas, not empty. The token gets
+          `contents: read` on these and nothing else. Name the siblings that
+          setup-dev-env clones, and any private repository it fetches. A public
+          repository may be left out: every installation token can read it. The
+          default is the two siblings that every recorder clones. The token
+          serves the setup steps only. It does not reach the prepare recipe,
+          `just lint` and `just test`, which can fetch public repositories
+          only.
+        type: string
+        default: |
+          codetracer-trace-format
+          codetracer-trace-format-nim
       install-repro:
         description: >
           Install the `repro` CLI (setup-reprobuild) after setup-dev-env and the
-          optional prep, before lint/test. A recorder whose tests qualify against
-          a real Repro engine sets this: the nix flavor of setup-dev-env installs
-          no `repro`, and the flake dev shells do not provide one. Off by default,
-          so recorders that do not need it pay nothing.
+          optional prep, before lint/test. Set it to true in the change that
+          makes `just lint` or `just test` call `repro`: the nix flavor of
+          setup-dev-env installs none, and the flake dev shells do not provide
+          one. The prepare recipe runs before the install and cannot use it.
+          Off by default, because where no prebuilt engine exists
+          (linux-arm64, macOS) the install compiles it on every run.
         type: boolean
         default: false
     secrets:
@@ -66,7 +87,11 @@ on:
         required: true
       CI_TOKEN_PROVIDER_PRIVATE_KEY:
         required: true
+      ATTIC_PULL_TOKEN:
+        description: 'Read-only Attic token for the private substituters in vars.SUBSTITUTERS. Without it the private cache is not used.'
+        required: false
       ATTIC_TOKEN:
+        description: 'Unused: never read. Accepted so callers that still pass it stay valid. Pass ATTIC_PULL_TOKEN; without it the private cache is not used.'
         required: false
       MCL_S3_ARTIFACTS_ACCESS_KEY_ID:
         required: false
@@ -82,26 +107,42 @@ jobs:
         runner: ${{ fromJSON(inputs.runners) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Refuse an empty repository list
+        # create-github-app-token reads an empty list as every repository the
+        # App can read.
+        shell: bash
+        env:
+          REPOSITORIES: ${{ inputs.repositories }}
+        run: |
+          if [[ "$REPOSITORIES" != *[A-Za-z0-9]* ]]; then
+            echo "::error::reusable-recorder-ci: repositories must name at least one repository"
+            exit 1
+          fi
 
       - name: Generate CI token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: ${{ inputs.repositories }}
+          permission-contents: read
 
       - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
         with:
           env-flavor: ${{ inputs.env-flavor }}
           gh-token: ${{ steps.app-token.outputs.token }}
+          # setup-dev-env refuses a gh-token that reads anything outside this
+          # list, or that can write. It uses the token for its own steps only.
+          repositories: ${{ inputs.repositories }}
           token-owner: ${{ inputs.token-owner }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Prepare (recorder-specific)
@@ -109,24 +150,95 @@ jobs:
         run: dev-exec just ${{ inputs.prepare-recipe }}
 
       - name: Install the repro CLI
-        # Opt-in (`install-repro`). Some recorders' `just lint` / `just test`
-        # qualify their managed-hook code against a real, selected Repro engine
-        # and deliberately fail without one rather than skipping. The recorder
-        # flakes' dev shells do not provide `repro` (locally the operator's own
-        # engine is used, the one that services their managed hooks), and the
-        # nix flavor of setup-dev-env installs none, so install it here with the
-        # same action and default release (`latest`) that setup-dev-env uses for
-        # ci-reprobuild.yml. It prepends the CLI to PATH for later steps, and
-        # `dev-exec` (`nix develop --command`) keeps that PATH.
+        # Opt-in (`install-repro`). A recipe that calls `repro` stops with exit
+        # 127 without it. The nix flavor of setup-dev-env installs none, and the
+        # recorder flakes' dev shells do not provide one (locally the operator's
+        # own engine is used, the one that services their managed hooks). The
+        # Reprobuild revision is the one pinned in metacraft-github-actions at
+        # the commit below. The action prepends the CLI to PATH for later steps,
+        # and `dev-exec` (`nix develop --command`) keeps that PATH.
         if: inputs.install-repro
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
         with:
           gh-token: ${{ steps.app-token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Lint
+        run: dev-exec just lint
+
+      - name: Test
+        # The only step that builds and tests the recorder: `just test` builds
+        # what it tests, and the prepare recipe only what it needs itself. Do
+        # not add a cargo or `just build` step beside it.
+        run: dev-exec just test
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ join(matrix.runner, '-') }}
+          path: ${{ inputs.log-path }}
+          retention-days: 1
+
+      - name: Mirror test logs to S3 (non-blocking)
+        if: failure()
+        continue-on-error: true
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-26
+        with:
+          path: ${{ inputs.log-path }}
+          prefix: test-logs-${{ join(matrix.runner, '-') }}/${{ github.run_id }}
+          endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
+          region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
+          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  # Linux arm64 runs on GitHub's own ARM runners: for a public repository the
+  # called workflow always picks the hosted runner.
+  choose-linux-arm64:
+    if: github.event.repository.visibility == 'public'
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
+  # `lint-and-test` on Linux arm64. It names no secret, and the job's own token
+  # can only read. It is given no private substituter and no log mirror.
+  lint-and-test-linux-arm64:
+    name: Lint and test (linux-arm64)
+    if: github.event.repository.visibility == 'public'
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    # timeout-justify: lint-and-test-linux-arm64 (install-repro compiles the engine here, which alone can take an hour)
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup dev env
+        # Without a token the action's fetches are anonymous: the siblings and
+        # flake inputs of a public recorder are public. It refuses the job's
+        # own token, which reads the calling repository and not the siblings.
+        # Anonymous reads can meet GitHub's rate limit (HTTP 403 or 429): then
+        # run the job again, do not give it a token.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
+        with:
+          env-flavor: ${{ inputs.env-flavor }}
+          token-owner: ${{ inputs.token-owner }}
+
+      - name: Prepare (recorder-specific)
+        if: inputs.prepare-recipe != ''
+        run: dev-exec just ${{ inputs.prepare-recipe }}
+
+      - name: Install the repro CLI
+        if: inputs.install-repro
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents on 2026-12-26
 
       - name: Lint
         run: dev-exec just lint
@@ -136,21 +248,8 @@ jobs:
 
       - name: Upload test logs on failure
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-${{ join(matrix.runner, '-') }}
+          name: test-logs-linux-arm64
           path: ${{ inputs.log-path }}
           retention-days: 1
-
-      - name: Mirror test logs to S3 (non-blocking)
-        if: failure()
-        continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
-        with:
-          path: ${{ inputs.log-path }}
-          prefix: test-logs-${{ join(matrix.runner, '-') }}/${{ github.run_id }}
-          endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
-          bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
-          region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}

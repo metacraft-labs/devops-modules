@@ -116,4 +116,20 @@
       statsInterval = 10;
     };
   };
+
+  # Looking Glass VM whose SPICE console is a UNIX socket (no TCP listener)
+  socket-console = {
+    name = "test-socket";
+    uuid = "00000000-0000-0000-0000-000000000006";
+    memory = "8G";
+    vcpus = 4;
+    diskVolume = "test-socket.qcow2";
+    osType = "windows";
+    ovmfCodePath = "/nix/store/placeholder-ovmf/FV/OVMF_CODE.fd";
+    ovmfVarsPath = "/nix/store/placeholder-ovmf/FV/OVMF_VARS.fd";
+    nvramPath = "/var/lib/libvirt/qemu/nvram/test-socket_VARS.fd";
+    display = "looking-glass";
+    displayListen = "socket";
+    displaySocketPath = "/run/libvirt-display/test-socket.sock";
+  };
 }

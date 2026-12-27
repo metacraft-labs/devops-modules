@@ -421,7 +421,7 @@ rec {
         --os-variant win11 \
         --boot uefi \
         --network network=default,model=virtio \
-        --graphics spice,listen=127.0.0.1 \
+        --graphics spice,listen=none \
         --video virtio \
         --controller type=scsi,model=virtio-scsi \
         --tpm backend.type=emulator,backend.version=2.0,model=tpm-crb \
@@ -438,7 +438,7 @@ rec {
       echo "VM $VM_NAME created successfully"
       echo ""
       echo "To start:   virsh start $VM_NAME"
-      echo "To view:    virt-viewer --connect qemu:///system $VM_NAME"
+      echo "To view:    virt-viewer --connect qemu:///system --attach $VM_NAME"
       echo "To console: virsh console $VM_NAME"
     '';
 }

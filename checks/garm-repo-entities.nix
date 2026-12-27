@@ -309,7 +309,9 @@ top@{ ... }:
 
             # --- (7) a rotated PAT is pushed on the next run ------------------
             controller.succeed("chmod 0600 ${patPath} && printf '%s\\n' '${patV2}' > ${patPath}")
-            # garm.service's ExecStartPre stages the token; restart it to re-stage.
+            # dotfiles-pat is repository-only, so `garm-credential-dotfiles-pat`
+            # (wanted by the reconcile) re-stages it on the rerun. garm.service
+            # is restarted too, to show that a daemon restart is harmless.
             controller.succeed("systemctl restart garm.service")
             controller.wait_for_open_port(9997)
             rerun()

@@ -1,0 +1,2 @@
+# GREEN: out of scope, nothing in this file names the runner manager.
+az login --service-principal --username "$id" --password "$secret"

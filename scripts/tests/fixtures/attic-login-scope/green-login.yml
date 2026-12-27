@@ -1,0 +1,33 @@
+# GREEN: every Attic client command of a script that logs in uses a private
+# directory under RUNNER_TEMP or one an EXIT trap removes.
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: array-under-runner-temp
+        run: |
+          attic_config="$(mktemp -d "${RUNNER_TEMP:-/tmp}/attic-config.XXXXXXXX")"
+          attic=(nix shell nixpkgs#attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)
+          "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+          "${attic[@]}" push ci:cache ./result
+      - name: trapped-workdir
+        run: |
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          attic_config="$workdir/attic-config"
+          XDG_CONFIG_HOME="$attic_config" attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+          XDG_CONFIG_HOME="$attic_config" attic push ci:cache ./result
+      - name: env-continued
+        run: |
+          dir="$(mktemp -d "$RUNNER_TEMP/attic-config.XXXXXXXX")"
+          env XDG_CONFIG_HOME="$dir" nix shell nixpkgs#attic-client -c \
+            attic login --set-default deployment "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+      - name: push-without-login
+        run: attic push ci:cache ./result
+      - name: quoted-label
+        run: |
+          dir="$(mktemp -d "$RUNNER_TEMP/attic-config.XXXXXXXX")"
+          run_logged "attic login" \
+            env XDG_CONFIG_HOME="$dir" nix shell nixpkgs#attic-client -c \
+              attic login --set-default deployment "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"

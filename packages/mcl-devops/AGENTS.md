@@ -59,8 +59,7 @@ dub --root ./packages/mcl-devops/ build
 ### Run All Tests
 
 ```bash
-# Exclude coda tests (requires auth token)
-dub --root ./packages/mcl-devops/ test -- -e coda
+dub --root ./packages/mcl-devops/ test
 ```
 
 ### Run Specific Tests

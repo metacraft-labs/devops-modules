@@ -1,0 +1,3 @@
+# RED: the shape the reconcile once used.
+pw="$(cat "$CREDENTIALS_DIRECTORY/reconcile-admin-password")"
+garm-cli profile login reconcile --username admin --password "$pw"

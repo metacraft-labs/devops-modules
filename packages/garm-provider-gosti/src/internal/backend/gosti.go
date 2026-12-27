@@ -309,29 +309,42 @@ func (b *GostiRunBackend) Create(ctx context.Context, args CreateArgs) (Instance
 			cmdArgs = append([]string{"asuser", uid, b.GostiPath}, argv...)
 		}
 	}
-	cmd := exec.Command(cmdPath, cmdArgs...)
-	if runAsConsoleUser {
-		// GARM's service working directory is deliberately root-only. A child
-		// after setuid cannot even resolve that inherited cwd, and Nim calls
-		// getCurrentDir before launching Tart. The per-instance output directory
-		// was just chowned to the console user and is otherwise self-contained.
-		cmd.Dir = outDir
-	}
-	cmd.Env = gostiChildEnv(b.BackendID)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	logFile, err := os.OpenFile(filepath.Join(dir, "gosti.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return Instance{}, err
-	}
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Start(); err != nil {
+	launch := func() (*exec.Cmd, int, error) {
+		cmd := exec.Command(cmdPath, cmdArgs...)
+		if runAsConsoleUser {
+			// GARM's service working directory is deliberately root-only. A
+			// child after setuid cannot even resolve that inherited cwd, and
+			// Nim calls getCurrentDir before launching Tart. The per-instance
+			// output directory was just chowned to the console user and is
+			// otherwise self-contained.
+			cmd.Dir = outDir
+		}
+		cmd.Env = gostiChildEnv(b.BackendID)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		logFile, err := os.OpenFile(filepath.Join(dir, "gosti.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, -1, err
+		}
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			return nil, -1, err
+		}
 		_ = logFile.Close()
-		return Instance{}, err
+		if err := waitPastStartup(cmd.Process.Pid, filepath.Join(dir, "gosti.log")); err != nil {
+			var exited *startupExitError
+			if errors.As(err, &exited) {
+				return nil, exited.code(), err
+			}
+			return nil, -1, err
+		}
+		return cmd, 0, nil
 	}
-	_ = logFile.Close()
-
-	if err := waitPastStartup(cmd.Process.Pid, filepath.Join(dir, "gosti.log")); err != nil {
+	// Only a Tart target has a host-wide guest slot to wait for.
+	cmd, err := retryWhileTartSlotBusy(ctx, ephemeralPrefix != "",
+		"gosti Create "+args.Name, launch)
+	if err != nil {
 		return Instance{}, err
 	}
 
@@ -400,15 +413,32 @@ func waitPastStartup(pid int, logPath string) error {
 			return nil
 		}
 		if wpid == pid {
-			return fmt.Errorf(
-				"gosti exited during startup (%s): %s",
-				describeWaitStatus(ws), tailFile(logPath, 2048))
+			return &startupExitError{status: ws, logTail: tailFile(logPath, 2048)}
 		}
 		if !time.Now().Before(deadline) {
 			return nil
 		}
 		time.Sleep(startupPollInterval)
 	}
+}
+
+// startupExitError is a gosti that exited inside the startup grace window.
+type startupExitError struct {
+	status  syscall.WaitStatus
+	logTail string
+}
+
+func (e *startupExitError) Error() string {
+	return fmt.Sprintf("gosti exited during startup (%s): %s",
+		describeWaitStatus(e.status), e.logTail)
+}
+
+// code is the exit status, or -1 when gosti was killed by a signal.
+func (e *startupExitError) code() int {
+	if e.status.Signaled() {
+		return -1
+	}
+	return e.status.ExitStatus()
 }
 
 func describeWaitStatus(ws syscall.WaitStatus) string {

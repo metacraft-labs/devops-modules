@@ -58,8 +58,13 @@ for system in x86_64-linux aarch64-darwin; do
 done
 good_linux="$(sha256_of "$mirror/nix-9.9.9/nix-9.9.9-x86_64-linux.tar.xz")"
 good_darwin="$(sha256_of "$mirror/nix-9.9.9/nix-9.9.9-aarch64-darwin.tar.xz")"
+# The nix-installer release v9.9.9, laid out as GitHub serves release assets.
+installers="$tmp/installers"
+mkdir -p "$installers/v9.9.9"
+printf '#!/bin/sh\necho nix-installer 9.9.9\n' >"$installers/v9.9.9/nix-installer-x86_64-linux"
+good_installer="$(sha256_of "$installers/v9.9.9/nix-installer-x86_64-linux")"
 
-# write_pin <file> <version> <x86_64-linux sha> [tool] [schema]
+# write_pin <file> <version> <x86_64-linux sha> [tool] [schema] [installer sha]
 write_pin() {
   cat >"$1" <<EOF
 {
@@ -75,6 +80,10 @@ write_pin() {
   "tarballs": {
     "x86_64-linux": "$3",
     "aarch64-darwin": "$good_darwin"
+  },
+  "installer": {
+    "tag": "v9.9.9",
+    "nix-installer-x86_64-linux": "${6:-$good_installer}"
   }
 }
 EOF
@@ -92,6 +101,7 @@ run() {
   env PATH="$stubs:$PATH" STUB_DIR="$tmp" RUNNER_TEMP="$tmp/runner" \
     GITHUB_OUTPUT="$tmp/runner/output" SETUP_NIX_NIX_PIN="$2" \
     SETUP_NIX_SYSTEM="${3:-x86_64-linux}" SETUP_NIX_PINNED_NIX_BASE_URL="file://$mirror" \
+    SETUP_NIX_PINNED_INSTALLER_BASE_URL="file://$installers" \
     SETUP_NIX_PINNED_NIX_ATTEMPTS=3 SETUP_NIX_PINNED_NIX_DELAY=1 \
     bash "$script" "$1" >"$tmp/out" 2>&1 || rc=$?
 }
@@ -174,6 +184,64 @@ PATH="$tmp/nixbin:$PATH" STUB_NIX_VERSION=9.9.8 run report "$tmp/good.json"
 PATH="$tmp/nixbin:$PATH" STUB_NIX_VERSION=9.9.9 run report "$tmp/missing.json"
 [ "$rc" -eq 0 ] && grep -q '::warning::' "$tmp/out" && check "report: an unreadable pin warns and succeeds" ok || check "report: an unreadable pin warns and succeeds" bad
 
+# 8b. The installer binary: verified before it is made executable.
+installer="$tmp/runner/setup-nix-pinned-installer/nix-installer-x86_64-linux"
+run describe-installer "$tmp/good.json"
+[ "$rc" -eq 0 ] && [ "$(cat "$tmp/out")" = "v9.9.9 x86_64-linux $good_installer file://$installers/v9.9.9/nix-installer-x86_64-linux" ] \
+  && check "describe-installer: tag, system, hash and URL" ok || { check "describe-installer: tag, system, hash and URL" bad; cat "$tmp/out"; }
+[ ! -e "$tmp/runner/setup-nix-pinned-installer" ] && check "describe-installer: downloads nothing" ok || check "describe-installer: downloads nothing" bad
+run fetch-installer "$tmp/good.json"
+[ "$rc" -eq 0 ] && cmp -s "$installer" "$installers/v9.9.9/nix-installer-x86_64-linux" && [ -x "$installer" ] \
+  && check "fetch-installer: the pinned binary is downloaded and executable" ok || { check "fetch-installer: the pinned binary is downloaded and executable" bad; cat "$tmp/out"; }
+[ "$(output root)" = "$tmp/runner/setup-nix-pinned-installer" ] && [ "$(output installer)" = "$installer" ] && [ "$(output installer-sha256)" = "$good_installer" ] \
+  && check "fetch-installer: root, installer and installer-sha256 are output" ok || check "fetch-installer: root, installer and installer-sha256 are output" bad
+# A changed hash refuses: the pin names another binary than the release serves.
+write_pin "$tmp/bad-installer.json" 9.9.9 "$good_linux" nix 1 "$(printf '%064d' 0)"
+run fetch-installer "$tmp/bad-installer.json"
+[ "$rc" -ne 0 ] && grep -q "hashes to $good_installer, but the pin says 0\{64\} for x86_64-linux; refusing to run it" "$tmp/out" \
+  && check "fetch-installer: a binary that hashes otherwise fails" ok || { check "fetch-installer: a binary that hashes otherwise fails" bad; cat "$tmp/out"; }
+[ -z "$(ls -A "$tmp/runner/setup-nix-pinned-installer" 2>/dev/null)" ] && [ -z "$(output root)" ] \
+  && check "fetch-installer: a wrong hash leaves no file and no output" ok || check "fetch-installer: a wrong hash leaves no file and no output" bad
+# The same refusal when the served binary changed under an unchanged pin.
+cp "$installers/v9.9.9/nix-installer-x86_64-linux" "$tmp/installer.orig"
+printf '# swapped\n' >>"$installers/v9.9.9/nix-installer-x86_64-linux"
+run fetch-installer "$tmp/good.json"
+[ "$rc" -ne 0 ] && [ ! -e "$installer" ] && grep -q 'refusing to run it' "$tmp/out" \
+  && check "fetch-installer: a swapped release binary fails" ok || check "fetch-installer: a swapped release binary fails" bad
+mv -f "$tmp/installer.orig" "$installers/v9.9.9/nix-installer-x86_64-linux"
+run fetch-installer "$tmp/good.json" aarch64-darwin
+[ "$rc" -ne 0 ] && grep -q 'no nix-installer SHA-256 for aarch64-darwin' "$tmp/out" \
+  && check "fetch-installer: a system the pin lacks fails" ok || check "fetch-installer: a system the pin lacks fails" bad
+sed '/"installer"/,/^  }/d; s/"aarch64-darwin": "\([0-9a-f]*\)"$/"aarch64-darwin": "\1"/' "$tmp/good.json" | sed 's/^  },$/  }/' >"$tmp/no-installer.json"
+run fetch-installer "$tmp/no-installer.json"
+[ "$rc" -ne 0 ] && grep -q 'names no nix-installer' "$tmp/out" \
+  && check "fetch-installer: a pin with no installer fails" ok || { check "fetch-installer: a pin with no installer fails" bad; cat "$tmp/out"; }
+run fetch-installer "$tmp/good.json"
+PATH="$tmp/nixbin:$PATH" STUB_NIX_VERSION=9.9.9 env RUNNER_TEMP="$tmp/runner" SETUP_NIX_NIX_PIN="$tmp/good.json" SETUP_NIX_SYSTEM=x86_64-linux bash "$script" check >/dev/null 2>&1 && rc=0 || rc=$?
+[ "$rc" -eq 0 ] && [ ! -e "$tmp/runner/setup-nix-pinned-installer" ] \
+  && check "check: the installer download is removed" ok || check "check: the installer download is removed" bad
+
+# 8c. The locked Nixpkgs every fallback builds from: printed only when it is a
+#     commit with a narHash; a branch, a missing narHash or no fleet refuses.
+locked_ref="github:NixOS/nixpkgs/$(printf 'a%.0s' {1..40})?narHash=sha256-$(printf 'B%.0s' {1..43})="
+with_fleet() { # with_fleet <in> <out> <nixpkgs value>
+  sed 's/^  "kind": "tag",$/  "kind": "tag", "fleet": {"nixpkgs": "'"${3//\//\\/}"'", "attr": "nixVersions.stable"},/' "$1" >"$2"
+}
+with_fleet "$tmp/good.json" "$tmp/fleet.json" "$locked_ref"
+rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/fleet.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+[ "$rc" -eq 0 ] && [ "$line" = "$locked_ref" ] \
+  && check "nixpkgs: prints the locked Nixpkgs" ok || { check "nixpkgs: prints the locked Nixpkgs" bad; echo "$line"; cat "$tmp/out"; }
+for unlocked in "github:NixOS/nixpkgs/nixos-26.05" "github:NixOS/nixpkgs/$(printf 'a%.0s' {1..40})" \
+  "nixpkgs" "flake:nixpkgs" "github:someone/nixpkgs/$(printf 'a%.0s' {1..40})?narHash=sha256-$(printf 'B%.0s' {1..43})="; do
+  with_fleet "$tmp/good.json" "$tmp/unlocked.json" "$unlocked"
+  rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/unlocked.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+  [ "$rc" -ne 0 ] && [ -z "$line" ] && grep -q 'locks no Nixpkgs' "$tmp/out" \
+    && check "nixpkgs: refuses $unlocked" ok || { check "nixpkgs: refuses $unlocked" bad; echo "$line"; cat "$tmp/out"; }
+done
+rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/good.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+[ "$rc" -ne 0 ] && [ -z "$line" ] && grep -q 'locks no Nixpkgs' "$tmp/out" \
+  && check "nixpkgs: a pin with no fleet refuses" ok || check "nixpkgs: a pin with no fleet refuses" bad
+
 # 9. Usage.
 run bogus "$tmp/good.json"
 [ "$rc" -eq 2 ] && check "an unknown mode is a usage error" ok || check "an unknown mode is a usage error" bad
@@ -185,7 +253,15 @@ if [ -n "${SETUP_NIX_REAL_PIN:-}" ]; then
     line="$(env SETUP_NIX_NIX_PIN="$SETUP_NIX_REAL_PIN" SETUP_NIX_SYSTEM="$system" bash "$script" describe 2>&1)" || rc=$?
     re="^[0-9]+\.[0-9]+\.[0-9]+ $system [0-9a-f]{64} https://releases\.nixos\.org/nix/nix-[0-9.]+/nix-[0-9.]+-$system\.tar\.xz$"
     [ "$rc" -eq 0 ] && [[ $line =~ $re ]] && check "the real pin names a tarball for $system" ok || { check "the real pin names a tarball for $system" bad; echo "$line"; }
+    rc=0
+    line="$(env SETUP_NIX_NIX_PIN="$SETUP_NIX_REAL_PIN" SETUP_NIX_SYSTEM="$system" bash "$script" describe-installer 2>&1)" || rc=$?
+    re="^v[0-9]+\.[0-9]+\.[0-9]+ $system [0-9a-f]{64} https://github\.com/DeterminateSystems/nix-installer/releases/download/v[0-9.]+/nix-installer-$system$"
+    [ "$rc" -eq 0 ] && [[ $line =~ $re ]] && check "the real pin names a nix-installer for $system" ok || { check "the real pin names a nix-installer for $system" bad; echo "$line"; }
   done
+  rc=0
+  line="$(env SETUP_NIX_NIX_PIN="$SETUP_NIX_REAL_PIN" bash "$script" nixpkgs 2>&1)" || rc=$?
+  re='^github:NixOS/nixpkgs/[0-9a-f]{40}\?narHash=sha256-[A-Za-z0-9+/]{43}=$'
+  [ "$rc" -eq 0 ] && [[ $line =~ $re ]] && check "the real pin locks the fleet's Nixpkgs" ok || { check "the real pin locks the fleet's Nixpkgs" bad; echo "$line"; }
 fi
 
 # 11. The action runs the script around its install, in that order.
@@ -196,5 +272,21 @@ check_at="$(grep -n 'pinned-nix.sh" check' "$action" | head -1 | cut -d: -f1)"
 [ -n "$fetch_at" ] && [ -n "$install_at" ] && [ -n "$check_at" ] && [ "$fetch_at" -lt "$install_at" ] && [ "$install_at" -lt "$check_at" ] && check "action.yml fetches before the install and checks after it" ok || check "action.yml fetches before the install and checks after it" bad
 [ "$(grep -c 'nix-package-url: ${{ steps.pinned-nix.outputs.path }}' "$action")" -eq 2 ] && check "action.yml hands the tarball to the install and its retry" ok || check "action.yml hands the tarball to the install and its retry" bad
 grep -q 'pinned-nix.sh" report' "$action" && check "action.yml reports a preinstalled Nix against the pin" ok || check "action.yml reports a preinstalled Nix against the pin" bad
+# The installer the action runs is the verified one, on both attempts, and the
+# action is held to a commit, not a movable tag.
+fetch_installer_at="$(grep -n 'pinned-nix.sh" fetch-installer' "$action" | head -1 | cut -d: -f1)"
+[ -n "$fetch_installer_at" ] && [ "$fetch_installer_at" -lt "$install_at" ] \
+  && check "action.yml fetches the installer before the install" ok || check "action.yml fetches the installer before the install" bad
+[ "$(grep -c 'local-root: ${{ steps.pinned-installer.outputs.root }}' "$action")" -eq 2 ] \
+  && check "action.yml hands the verified installer to the install and its retry" ok || check "action.yml hands the verified installer to the install and its retry" bad
+[ "$(grep -c 'SETUP_NIX_INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}' "$action")" -eq 1 ] \
+  && check "action.yml gives the revert the pinned installer hash" ok || check "action.yml gives the revert the pinned installer hash" bad
+# The attic client comes from the locked Nixpkgs, never the registry's.
+grep -q 'nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"' "$action" \
+  && grep -q '"$nixpkgs#attic-client"' "$action" && ! grep -q ' nixpkgs#' "$action" \
+  && check "action.yml takes attic-client from the locked Nixpkgs" ok || check "action.yml takes attic-client from the locked Nixpkgs" bad
+uses_re='uses: DeterminateSystems/nix-installer-action@[0-9a-f]{40} # v[0-9]+'
+[ "$(grep -cE "$uses_re" "$action")" -eq 2 ] && [ "$(grep -c 'uses: DeterminateSystems/nix-installer-action@' "$action")" -eq 2 ] \
+  && check "action.yml pins the installer action to a commit" ok || check "action.yml pins the installer action to a commit" bad
 
 exit "$fail"

@@ -78,6 +78,8 @@
       credName = "token";
       # $CREDENTIALS_DIRECTORY is exposed to the unit as %d.
       tokenCredPath = "%d/${credName}";
+      # Named callers (`--caller`), each staged as its own credential.
+      callersLib = import ./callers.nix lib;
       # RA6 enrollment secret (the per-host HMAC key the signed /v1/manifest keyId
       # derives from), staged the same LoadCredential way as the bearer token.
       enrollCredName = "enroll-secret";
@@ -369,7 +371,7 @@
       };
     in
     {
-      options.services.gosti-serve = {
+      options.services.gosti-serve = callersLib.options // {
         enable = mkEnableOption ''
           the `gosti serve` remoting daemon — an authenticated network
           front-end exposing this host's VM/container lifecycle ops to a remote
@@ -429,7 +431,12 @@
             secret, e.g. `config.age.secrets."gosti-serve/token".path`). It
             is handed to the daemon via systemd `LoadCredential`, so the token is
             copied into the unit's private credentials store and never placed in
-            the world-readable Nix store. Required when {option}`enable` is true.
+            the world-readable Nix store. Required when {option}`enable` is true
+            and {option}`callers` is empty.
+
+            This is the LEGACY single token (the caller `legacy`); prefer one
+            token per client in {option}`callers`. Whether it is still
+            accepted once callers exist is {option}`legacyToken`.
           '';
         };
 
@@ -839,15 +846,10 @@
       };
 
       config = mkIf cfg.enable {
-        assertions = [
-          {
-            assertion = cfg.authTokenFile != null;
-            message = ''
-              services.gosti-serve.authTokenFile must be set — the daemon
-              refuses to start without a bearer token, and it must arrive via a
-              LoadCredential-mounted file (an agenix secret), never the store.
-            '';
-          }
+        # A credential (the legacy token or a caller) is required; see
+        # callers.nix.
+        warnings = callersLib.warnings cfg;
+        assertions = callersLib.assertions cfg ++ [
           {
             assertion = cfg.listenAddress != "0.0.0.0" && cfg.listenAddress != "::";
             message = ''
@@ -956,9 +958,11 @@
                 "serve"
                 "--listen ${cfg.listenAddress}:${toString cfg.port}"
                 "--backend ${cfg.backend}"
-                "--auth-token-file ${tokenCredPath}"
-                "--port-file ${portFile}"
               ]
+              # The legacy token, when there is one. Same position as before,
+              # so a unit without callers is byte-identical.
+              ++ optional (cfg.authTokenFile != null) "--auth-token-file ${tokenCredPath}"
+              ++ [ "--port-file ${portFile}" ]
               # RA6: sign /v1/manifest when an enrollment secret is provided.
               ++ optional (cfg.enrollSecretFile != null) "--enroll-secret-file ${enrollCredPath}"
               ++ optional (cfg.identityTtlSec != null) "--identity-ttl-sec ${toString cfg.identityTtlSec}"
@@ -967,11 +971,14 @@
               # default, leaving the daemon's own documented defaults in force.
               ++ optional (cfg.serveThreads != null) "--serve-threads ${toString cfg.serveThreads}"
               ++ optional (cfg.execDeadlineSec != null) "--exec-deadline-sec ${toString cfg.execDeadlineSec}"
+              # Named callers, each reading its own LoadCredential, and the
+              # legacy-token mode. Nothing when unset.
+              ++ callersLib.args cfg (name: "%d/${callersLib.credName name}")
             );
-            LoadCredential = [
-              "${credName}:${toString cfg.authTokenFile}"
-            ]
-            ++ optional (cfg.enrollSecretFile != null) "${enrollCredName}:${toString cfg.enrollSecretFile}";
+            LoadCredential =
+              optional (cfg.authTokenFile != null) "${credName}:${toString cfg.authTokenFile}"
+              ++ optional (cfg.enrollSecretFile != null) "${enrollCredName}:${toString cfg.enrollSecretFile}"
+              ++ callersLib.credentials cfg;
             # Fail fast + loud if the agenix secret is missing at start.
             # (unitConfig below.)
 
@@ -1069,7 +1076,9 @@
             ReadOnlyPaths = cfg.readOnlyPaths;
           };
 
-          unitConfig.AssertPathExists = [ (toString cfg.authTokenFile) ];
+          unitConfig.AssertPathExists =
+            optional (cfg.authTokenFile != null) (toString cfg.authTokenFile)
+            ++ lib.mapAttrsToList (_: c: toString c.tokenFile) cfg.callers;
         };
 
         # ---- MA12 SERVE-LISTENER WATCHDOG: health-check service + timer ----

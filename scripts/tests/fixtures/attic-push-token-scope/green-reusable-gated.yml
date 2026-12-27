@@ -1,0 +1,15 @@
+# GREEN: a reusable workflow whose token job pins a protected push itself.
+on:
+  workflow_call:
+    secrets:
+      ATTIC_TOKEN:
+        required: false
+jobs:
+  publish:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.ref_protected
+    runs-on: ubuntu-latest
+    environment: attic-push
+    steps:
+      - run: true
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
