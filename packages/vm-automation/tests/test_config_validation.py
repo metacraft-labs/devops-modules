@@ -3,22 +3,17 @@
 
 `packages/vm-automation/configs/YAML-AUTOMATION-SCHEMA.md`, "Schema
 Validation", requires the runner to refuse a config in which a command
-carries a field its type does not define, or a hotkey names a modifier
-outside the schema's list ("Hotkeys", "Modifier names"). Today
+carries a field its type does not define (rule 3), or a hotkey names a
+modifier outside the schema's list (rule 6; "Hotkeys", "Modifier names").
 `UnattendedSetup.parse_command` (`packages/vm-automation/automation_engine.py`)
-ignores unknown fields, so `click: {text: ..., xoffset: 50}` clicks the text
-centre with no offset and nothing fails, and it passes any modifier name on
-to the VNC client.
+raises `ValueError` for both: a top-level `click: {text: ..., xoffset: 50}`
+would otherwise click the text centre with no offset and nothing would fail,
+and an unknown modifier name would go on to the VNC client.
 
 Every structured command type is covered (`click` and its `offset`,
-`wait`, `click_at`, `hotkey`, `move_mouse`), so the check cannot stay green
-while any one of them still drops an undefined field.
-
-STATUS: expected failure. The defect cases carry
-`unittest.expectedFailure`, which reports an unexpected success as a
-failure, so the suite turns red once the runner validates: remove the
-decorators then. The control (the schema's own forms parse) is checked in
-`setUpClass`, where a failure is an error rather than an expected failure.
+`wait`, `click_at`, `hotkey`, `move_mouse`), so the check turns red if any
+one of them stops refusing an undefined field. The control (the schema's own
+forms parse, values carried through) is checked in `setUpClass`.
 
 Not covered: that validation happens for the whole config before the first
 command runs (it needs a VNC server to observe the first command).
@@ -82,19 +77,16 @@ class RunnerRefusesWhatTheSchemaDoesNotDefine(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._temp.cleanup()
 
-    @unittest.expectedFailure
     def test_a_field_the_command_does_not_define_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             self.setup.parse_command(
                 {"click": {"text": "Agree", "xoffset": 50, "yoffset": 0}}
             )
 
-    @unittest.expectedFailure
     def test_a_modifier_outside_the_schema_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             self.setup.parse_command({"hotkey": {"modifiers": ["win"], "key": "r"}})
 
-    @unittest.expectedFailure
     def test_a_modifier_that_is_not_a_listed_name_is_refused(self) -> None:
         # Names match exactly, in lowercase, as the schema lists them.
         for modifiers in (["Shift"], ["CMD"], [1], ["shift", None]):
@@ -103,7 +95,6 @@ class RunnerRefusesWhatTheSchemaDoesNotDefine(unittest.TestCase):
                     {"hotkey": {"modifiers": modifiers, "key": "r"}}
                 )
 
-    @unittest.expectedFailure
     def test_every_command_type_refuses_a_field_it_does_not_define(self) -> None:
         for cmd in UNDEFINED_FIELD_CASES:
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
