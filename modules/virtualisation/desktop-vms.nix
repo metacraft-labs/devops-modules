@@ -1156,7 +1156,13 @@
                   echo "VM ${name} forcefully stopped"
                   ;;
                 view)
-                  virt-viewer --connect qemu:///system ${name} &
+                  # --attach: libvirt hands virt-viewer a connected socket
+                  # (virDomainOpenGraphicsFD), so the console opens whatever
+                  # `displayListen` is. A console without a listener ("none",
+                  # the default) can only be reached this way; for "socket"
+                  # and "loopback" virt-viewer falls back to the socket or
+                  # 127.0.0.1 if attaching fails (virt-viewer(1), -a).
+                  virt-viewer --connect qemu:///system --attach ${name} &
                   ;;
                 console)
                   virsh console ${name}

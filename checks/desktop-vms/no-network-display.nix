@@ -14,7 +14,11 @@ top@{ ... }:
   #     socket to the group only;
   #   * the Windows create script asks virt-install for `listen=none`;
   #   * an explicit `displayListen = "loopback"` is the only way to get a TCP
-  #     console, and it warns.
+  #     console, and it warns;
+  #   * `vm-<name> view`, and the viewer command the Windows create script
+  #     prints, start virt-viewer with `--attach`, the only way to open a
+  #     console that has no listener (the default); for each of the three
+  #     `displayListen` settings.
   perSystem =
     { pkgs, lib, ... }:
     let
@@ -67,6 +71,14 @@ top@{ ... }:
       warnsLoopback = lib.any (lib.hasInfix "displayListen = \"loopback\"") loop.warnings;
       socketDir = lib.elem "d /run/libvirt-display 0750 root libvirtd -" c.systemd.tmpfiles.rules;
       hook = c.virtualisation.libvirtd.hooks.qemu.desktop-vms-display-socket or null;
+      # The `vm-<name>` management script the module installs for a VM.
+      vmScript =
+        cfg: name:
+        let
+          pkg = lib.findFirst (p: (p.name or "") == "vm-${name}") null cfg.environment.systemPackages;
+        in
+        assert lib.assertMsg (pkg != null) "no vm-${name} management script";
+        "${pkg}/bin/vm-${name}";
 
     in
     {
@@ -82,6 +94,9 @@ top@{ ... }:
               lin = c.systemd.services.lin.serviceConfig.ExecStart;
               win = c.systemd.services.win.serviceConfig.ExecStart;
               lb = loop.systemd.services.lb.serviceConfig.ExecStart;
+              linView = vmScript c "lin";
+              winView = vmScript c "win";
+              lbView = vmScript loop "lb";
               inherit hook;
               windowsNix = ../../modules/virtualisation/desktop-vms/windows.nix;
             }
@@ -103,6 +118,22 @@ top@{ ... }:
               grep -q 'chmod 0660' "$hook" && grep -q 'chown root:libvirtd' "$hook" || { echo "FAIL: hook does not restrict the socket"; exit 1; }
               grep -q -- '--graphics spice,listen=none' "$windowsNix" || { echo "FAIL: Windows create script keeps a listener"; exit 1; }
               if grep -Eq -- '--graphics [a-z]+,listen=(127|0\.0\.0\.0)' "$windowsNix"; then echo "FAIL: Windows create script listens on TCP"; exit 1; fi
+              # A console without a listener opens only through libvirt, so
+              # every virt-viewer the scripts start or print needs --attach.
+              for vm in lin win lb; do
+                eval script=\$''${vm}View
+                view=$(sed -n '/^ *view)/,/;;/p' "$script")
+                printf '%s\n' "$view" | grep -v '^ *#' | grep -q 'virt-viewer' || { echo "FAIL: vm-$vm view starts no virt-viewer"; exit 1; }
+                # Shell comments are skipped: they start nothing.
+                calls=$(grep -v '^ *#' "$script" | grep 'virt-viewer' || true)
+                if printf '%s\n' "$calls" | grep 'virt-viewer' | grep -vq -- '--attach'; then
+                  echo "FAIL: vm-$vm starts virt-viewer without --attach:"; printf '%s\n' "$calls"; exit 1
+                fi
+              done
+              grep -q 'virt-viewer' "$windowsNix" || { echo "FAIL: Windows create script names no viewer"; exit 1; }
+              if grep 'virt-viewer' "$windowsNix" | grep -vq -- '--attach'; then
+                echo "FAIL: Windows create script prints virt-viewer without --attach"; exit 1
+              fi
               echo "ok: no desktop VM console listens on a network address" > $out
             '';
       };

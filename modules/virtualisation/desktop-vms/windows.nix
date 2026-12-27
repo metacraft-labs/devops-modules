@@ -438,7 +438,7 @@ rec {
       echo "VM $VM_NAME created successfully"
       echo ""
       echo "To start:   virsh start $VM_NAME"
-      echo "To view:    virt-viewer --connect qemu:///system $VM_NAME"
+      echo "To view:    virt-viewer --connect qemu:///system --attach $VM_NAME"
       echo "To console: virsh console $VM_NAME"
     '';
 }
