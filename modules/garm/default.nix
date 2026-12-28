@@ -1683,8 +1683,8 @@
               # staged key, or a key GARM refuses (it requires a PKCS#1 RSA
               # PEM), costs this credential and the repositories that use it.
               # It is recorded and the run goes on to the organisations. The
-              # organisations' own credentials keep the unguarded path below,
-              # so they still fail closed.
+              # organisations' own credentials keep the path below: a refused
+              # add still stops the run; a refused update is recorded.
               if [ ! -s "$cpem" ]; then
                 entity_failed "credential '$cname'" "app" "staged key '$cpem' is missing or empty (see $(echo "$c" | jq -r '.stagingUnit // "garm.service"'))$(repo_only_tag "$c")"
                 continue
@@ -4163,8 +4163,9 @@
                 via LoadCredential like `appKeyFile` and never in the Nix store.
                 Surrounding whitespace is stripped. The reconcile registers it
                 through GARM's API with the token in the request BODY (never on
-                a command line) and re-sends it on every run, so rotating the
-                file and restarting `garm.service` is the whole rotation.
+                a command line) and re-sends it on every run. To rotate it,
+                replace the file, restart `garm.service` if that unit stages
+                it, then restart `garm-reconcile`.
                 Required when `authType = "pat"`.
               '';
             };

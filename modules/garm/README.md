@@ -344,10 +344,11 @@ and hostile pool `extra_specs` cannot change the remote create command.
   file under `stateDir`) but gets **no** `[[github]]` block, since that block
   would have to carry the token itself. `garm-reconcile` registers it through
   GARM's API (`POST`/`PUT /api/v1/github/credentials`) with the token in the
-  request body, never on a command line, and re-sends it on every run. Where
-  `garm.service` stages it, rotating the file and restarting `garm.service` is
-  the whole rotation; for a repository-only credential (below) it is
-  restarting `garm-reconcile`. A credential's
+  request body, never on a command line, and re-sends it on every run. To
+  rotate a credential of either type, replace the file and restart
+  `garm-reconcile`; where `garm.service` stages the file (every credential
+  that is not repository-only, see below), restart `garm.service` first,
+  because that alone does not run the reconcile again. A credential's
   auth type cannot change in place; declaring an existing name with the other
   type fails the reconcile (exit 3) naming the credential.
 
@@ -497,8 +498,10 @@ retryable), the reconcile exits 3
 restart `garm-reconcile`. A credential GARM already holds is kept as it was
 last registered, so a broken rotation does not take down runners that work.
 A credential an organisation uses keeps the fatal path: `garm.service` still
-asserts and loads it, and the reconcile still stops on a refused org App key,
-so the organisations fail closed exactly as before. Proven by
+asserts and loads it, and the reconcile still stops when GARM refuses to add
+an org App key. A refused UPDATE is recorded instead and fails the run at its
+end: GARM keeps the key it holds, and the other organisations converge. GARM
+checks a key's format, not whether GitHub accepts it. Proven by
 `t_garm_repo_entity_isolation` (`checks/garm-repo-entity-isolation.nix`).
 
 **Every script lists its tools.** Each shell script of this module finds every
