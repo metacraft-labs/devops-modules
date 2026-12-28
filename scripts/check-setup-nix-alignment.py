@@ -41,6 +41,17 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
      steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES;
      an input listed there must still be the same on a side's install and
      its retry.
+     The installer binary is pinned the same way: both download and verify it
+     with pinned-nix.sh fetch-installer before the install, hand it to the
+     install and its retry as `local-root`, and give the revert between them
+     that binary and its SHA-256.
+     Each of these steps runs exactly that one command, on the condition of
+     the install (or of the retry, for the revert), without
+     continue-on-error: with an empty `local-root` the installer action
+     would download an installer of its own. No other step names the
+     installer action. A step takes a package only from the Nixpkgs the pin
+     locks: --inputs-from falls back to the registry when the caller's flake
+     has no such input. The installer steps name no token.
      pinned-nix.sh and its suite are byte-identical.
 
 Usage:
@@ -93,12 +104,6 @@ INTENTIONAL_WITH_DIFFERENCES = {
     "extra-conf": (
         "devops-modules adds allow-symlinked-store when the runner's /nix is a "
         "symlink; metacraft-github-actions has no such case"
-    ),
-    "github-token": (
-        "devops-modules gives the installer an empty token, which "
-        "checks.setup-nix-installer-token requires; metacraft-github-actions "
-        "has the input on its agents branch, not on dev, and quotes the value "
-        "differently"
     ),
 }
 
@@ -209,6 +214,9 @@ def preflight(action: str, label: str, problems: list[str]) -> str | None:
     return default
 
 
+# How a step gets the Nixpkgs it takes a package from.
+LOCKED_NIXPKGS = 'nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"'
+
 INSTALLER_USES = re.compile(
     r"^      uses: (DeterminateSystems/nix-installer-action@\S+)(?:[ \t]+#[ \t]*(\S+))?[ \t]*$", re.M
 )
@@ -248,7 +256,27 @@ def installer_tag(ref: str, comment: str | None, label: str, problems: list[str]
 
 
 def steps(action: str) -> list[str]:
-    return ["    - name: " + s for s in action.split("\n    - name: ")[1:]]
+    """The action's steps, whatever key each starts with, without comment lines."""
+    body = action.split("\n  steps:\n", 1)[-1]
+    kept = "".join(line for line in body.splitlines(keepends=True) if not line.lstrip().startswith("#"))
+    return re.split(r"^(?=    - )", kept, flags=re.M)[1:]
+
+
+def field(step: str, key: str) -> str | None:
+    """A one-line value of the step's own mapping, or None without that key."""
+    match = re.search(rf"^    (?:- |  ){re.escape(key)}:[ \t]*(.*?)[ \t]*$", step, re.M)
+    return match.group(1) if match else None
+
+
+def exact_step(step: str, what: str, command: str, condition: str | None, label: str, problems: list[str]) -> None:
+    """The step runs exactly this command, on this condition, and its failure counts."""
+    want = 'bash "${{ github.action_path }}/%s' % command
+    if field(step, "run") != want:
+        problems.append(f"{label}: the {what} step does not run exactly {want}")
+    if field(step, "continue-on-error") is not None:
+        problems.append(f"{label}: the {what} step sets continue-on-error, which hides its failure")
+    if condition is not None and field(step, "if") != condition:
+        problems.append(f"{label}: the {what} step's condition is {field(step, 'if')!r}, not {condition!r}")
 
 
 def install_retry(action: str, label: str, problems: list[str]) -> str | None:
@@ -259,6 +287,10 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
         problems.append(f"{label}: expected two nix-installer-action steps (an install and its one retry), found {len(installs)}")
         return None
     first, second = (all_steps[i] for i in installs)
+    if len(re.findall(r"nix-installer-action@", "".join(all_steps), re.I)) != 2:
+        problems.append(f"{label}: a step besides the install and its retry names the installer action")
+    if sum("install-nix-resilience.sh" in s for s in all_steps) != 2:
+        problems.append(f"{label}: install-nix-resilience.sh must run in two steps, one wait and one recover")
     uses = {INSTALLER_USES.search(s).groups() for s in (first, second)}
     if len(uses) != 1:
         problems.append(f"{label}: the install and its retry use different installer actions: {sorted(map(str, uses))}")
@@ -267,11 +299,16 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
     id_match = re.search(r"^      id: (\S+)$", first, re.M)
     before = all_steps[: installs[0]]
     between = all_steps[installs[0] + 1 : installs[1]]
-    if not any('install-nix-resilience.sh" wait' in s for s in before):
+    wait = [s for s in before if 'install-nix-resilience.sh" wait' in s]
+    if not wait:
         problems.append(f"{label}: no install-nix-resilience.sh wait step before the Nix install")
+    else:
+        exact_step(wait[0], "wait", 'install-nix-resilience.sh" wait', field(first, "if"), label, problems)
     recover = [s for s in between if 'install-nix-resilience.sh" recover' in s]
     if not recover:
         problems.append(f"{label}: no install-nix-resilience.sh recover step between the install and its retry")
+    else:
+        exact_step(recover[0], "recover", 'install-nix-resilience.sh" recover', field(second, "if"), label, problems)
     if not id_match:
         problems.append(f"{label}: the first install step has no id for the retry to test")
     else:
@@ -288,11 +325,16 @@ def install_retry(action: str, label: str, problems: list[str]) -> str | None:
 
 
 def step_block(step: str, name: str) -> dict[str, str]:
-    """The `name:` mapping (`with:` or `env:`) of a step, as key to raw value."""
-    block = re.search(rf"^      {name}:\n((?:        .*(?:\n|$))+)", step, re.M)
+    """The `name:` mapping (`with:` or `env:`) of a step, as key to raw value.
+
+    A single-quoted value is returned in double quotes: the two repositories'
+    formatters quote differently. A key with no value stays apart from `""`.
+    """
+    block = re.search(rf"^      {name}:\n((?:        .*(?:\n|$)|[ \t]*\n)+)", step, re.M)
     if not block:
         return {}
-    return dict(re.findall(r"^        ([A-Za-z0-9_-]+):[ \t]*(.*?)[ \t]*$", block.group(1), re.M))
+    pairs = re.findall(r"^        ([A-Za-z0-9_-]+):[ \t]*(.*?)[ \t]*$", block.group(1), re.M)
+    return {key: re.sub(r"^'([^'\"\\]*)'$", r'"\1"', value) for key, value in pairs}
 
 
 def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, str]]:
@@ -307,6 +349,29 @@ def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, s
         return [i for i, s in enumerate(all_steps) if mode_re.search(s)]
 
     fetch, check, report = running("fetch"), running("check"), running("report")
+    fetch_installer = running("fetch-installer")
+    condition = field(all_steps[installs[0]], "if") if installs else None
+    for mode, found, when in (
+        ("fetch", fetch, condition),
+        ("fetch-installer", fetch_installer, condition),
+        ("check", check, condition),
+        ("report", report, condition and condition.replace("!=", "==")),
+    ):
+        for i in found:
+            exact_step(all_steps[i], f"pinned-nix.sh {mode}", f'pinned-nix.sh" {mode}', when, label, problems)
+    if installs and condition is None:
+        problems.append(f"{label}: the first install step has no condition, so it runs on a runner that has Nix")
+    for i, inputs in zip(installs, withs):
+        for key, value in inputs.items():
+            if value[:1] in ("|", ">"):
+                problems.append(f"{label}: an installer step's {key} is a block, which this check does not read")
+        if re.search(r"access-tokens|github\.token|secrets\.", all_steps[i]):
+            problems.append(f"{label}: an installer step names a token")
+    for line in "".join(all_steps).splitlines():
+        if re.match(r"\s*nixpkgs=", line) and line.strip() != LOCKED_NIXPKGS:
+            problems.append(f"{label}: nixpkgs is not the pin's locked one: {line.strip()}")
+        if re.search(r"(?<!\$)\bnixpkgs(?:[/?][^\s\"'#]*)?#", line, re.I):
+            problems.append(f"{label}: a package comes from an unlocked nixpkgs: {line.strip()}")
     if len(fetch) != 1:
         problems.append(f"{label}: expected exactly one pinned-nix.sh fetch step, found {len(fetch)}")
     else:
@@ -321,12 +386,34 @@ def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, s
                 if inputs.get("nix-package-url") != want:
                     problems.append(f"{label}: the {name} step does not install the pinned tarball"
                                     f" (nix-package-url: {want})")
+    if len(fetch_installer) != 1:
+        problems.append(f"{label}: expected exactly one pinned-nix.sh fetch-installer step, found {len(fetch_installer)}")
+    else:
+        if installs and fetch_installer[0] > installs[0]:
+            problems.append(f"{label}: the pinned nix-installer is downloaded after the install")
+        installer_id = re.search(r"^      id: (\S+)$", all_steps[fetch_installer[0]], re.M)
+        if not installer_id:
+            problems.append(f"{label}: the pinned-nix.sh fetch-installer step has no id for the install to read")
+        else:
+            output = "${{ steps.%s.outputs.%s }}"
+            want = output % (installer_id.group(1), "root")
+            for name, inputs in zip(("install", "retry"), withs):
+                if inputs.get("local-root") != want:
+                    problems.append(f"{label}: the {name} step does not run the pinned nix-installer (local-root: {want})")
+            for step in all_steps:
+                if 'install-nix-resilience.sh" recover' not in step:
+                    continue
+                env = step_block(step, "env")
+                for key, name in (("SETUP_NIX_INSTALLER", "installer"), ("SETUP_NIX_INSTALLER_SHA256", "installer-sha256")):
+                    want = output % (installer_id.group(1), name)
+                    if env.get(key) != want:
+                        problems.append(f"{label}: the recover step is not given the pinned nix-installer ({key}: {want})")
     if len(check) != 1 or (installs and check[0] < installs[-1]):
         problems.append(f"{label}: no single pinned-nix.sh check step after the install and its retry")
     if len(report) != 1:
         problems.append(f"{label}: no single pinned-nix.sh report step for a runner that already has Nix")
 
-    sources = {step_block(all_steps[i], "env").get("SETUP_NIX_NIX_PIN") for i in fetch + check + report}
+    sources = {step_block(all_steps[i], "env").get("SETUP_NIX_NIX_PIN") for i in fetch + fetch_installer + check + report}
     if len(sources) > 1:
         problems.append(f"{label}: the pinned-nix.sh steps read different pins: {sorted(map(str, sources))}")
     source = next(iter(sources)) if len(sources) == 1 else None
@@ -341,8 +428,8 @@ def pinned_nix(action: str, label: str, problems: list[str]) -> list[dict[str, s
             if not reader or PIN_SOURCE_SCRIPT[label] not in all_steps[reader[0]]:
                 problems.append(f"{label}: the pin comes from step {match.group(1)!r}, which does not"
                                 f" run {PIN_SOURCE_SCRIPT[label]}")
-            elif fetch and reader[0] > fetch[0]:
-                problems.append(f"{label}: the pin is read after the pinned Nix is downloaded")
+            elif any(reader[0] > i for i in fetch + fetch_installer):
+                problems.append(f"{label}: the pin is read after a download that needs it")
     return withs
 
 
