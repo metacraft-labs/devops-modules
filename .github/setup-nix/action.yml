@@ -336,13 +336,16 @@ runs:
     # so it moves with that lock (read-locked-nix-pin.sh). A runner that
     # already has Nix keeps it: that Nix belongs to the host's configuration,
     # so a different version is a warning, not a failure (pinned-nix.sh).
+    # There an unreadable pin is a warning too, unless the Attic or the
+    # DevShell step below runs: both build their tool from the Nixpkgs the pin
+    # locks, so without the pin this step fails and says why.
     # Same steps as metacraft-github-actions `setup-nix`, which reads the pin
     # from its own checkout.
     - name: Read the pinned Nix
       id: nix-pin
       shell: bash
       env:
-        SETUP_NIX_PIN_OPTIONAL: ${{ steps.check-nix.outputs.has_nix }}
+        SETUP_NIX_PIN_OPTIONAL: ${{ steps.check-nix.outputs.has_nix == 'true' && (inputs.attic-token == '' || inputs.attic-cache == '') && inputs.devshell == '' && !fromJSON(inputs.use-direnv || 'false') }}
       run: bash "${{ github.action_path }}/read-locked-nix-pin.sh"
 
     - name: Compare the runner's Nix with the pinned Nix

@@ -19,8 +19,9 @@
 #
 # Writes `file` (the downloaded pin) and `rev` (the revision read) to
 # GITHUB_OUTPUT. When SETUP_NIX_PIN_OPTIONAL is `true` (the runner already has
-# Nix, so the pin is only compared with it), a failure is a warning and the
-# step succeeds with an empty `file`; otherwise it fails the step.
+# Nix and no later step builds a tool from the pin's Nixpkgs, so the pin is
+# only compared with that Nix), a failure is a warning and the step succeeds
+# with an empty `file`; otherwise it fails the step.
 #
 # Inputs: SETUP_NIX_FLAKE_LOCK (default: the flake.lock two levels above this
 # script), SETUP_NIX_PIN_INPUT (default metacraft-github-actions),

@@ -198,6 +198,29 @@ if [ "$have_python3" = true ]; then
   [ "$rc" -eq 0 ] && grep -q 'read with python3' "$tmp/out" && check "python3 on PATH is used by default" ok || check "python3 on PATH is used by default" bad
 fi
 
+# 4c. The action makes the pin optional only when no later step needs it: the
+# steps that take the pin's Nixpkgs are the two whose conditions the
+# expression negates. A third such step, or a changed condition, fails here.
+action="$here/../action.yml"
+# shellcheck disable=SC2016 # GitHub's ${{ ... }}, not the shell's.
+want_optional="        SETUP_NIX_PIN_OPTIONAL: \${{ steps.check-nix.outputs.has_nix == 'true' && (inputs.attic-token == '' || inputs.attic-cache == '') && inputs.devshell == '' && !fromJSON(inputs.use-direnv || 'false') }}"
+[ "$(sed -n '/^      id: nix-pin$/,/^      run: /p' "$action" | grep -cxF -- "$want_optional")" = 1 ] && [ "$(grep -c 'SETUP_NIX_PIN_OPTIONAL:' "$action")" = 1 ] &&
+  check "action.yml: the pin is optional only when no later step needs it" ok || check "action.yml: the pin is optional only when no later step needs it" bad
+name="" cond="" users=""
+while IFS= read -r line; do
+  trimmed="${line#"${line%%[![:space:]]*}"}"
+  case "$line" in
+    "    - "*) name="${line#    - name: }" cond="" ;;
+    "      if: "*) cond="${line#      if: }" ;;
+    *'pinned-nix.sh" nixpkgs'* | *'pinned-nix.sh nixpkgs'*) [ "${trimmed#\#}" = "$trimmed" ] && users="$users$name: $cond"$'\n' ;;
+  esac
+done <"$action"
+# shellcheck disable=SC2016
+want_users='Start Attic watch-store: ${{ inputs.attic-token != '"''"' && inputs.attic-cache != '"''"' }}
+Activate the Nix DevShell: ${{ fromJSON(inputs.use-direnv || '"'false'"') || inputs.devshell != '"''"' }}
+'
+[ "$users" = "$want_users" ] && check "action.yml: the steps that need the pin are the two it is required for" ok || { check "action.yml: the steps that need the pin are the two it is required for" bad; printf '%s' "$users"; }
+
 # 5. This repository's own flake.lock locks metacraft-github-actions so.
 repo_lock="$here/../../../flake.lock"
 if [ -r "$repo_lock" ]; then
