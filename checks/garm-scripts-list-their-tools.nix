@@ -51,8 +51,8 @@
       # healthcheck, db backup and restore.
       scripts = lib.unique (
         map toString (
-          isoServices.garm.serviceConfig.ExecStartPre
-          ++ isoServices.garm.serviceConfig.ExecStartPost
+          lib.toList isoServices.garm.serviceConfig.ExecStartPre
+          ++ lib.toList isoServices.garm.serviceConfig.ExecStartPost
           ++ [
             isoServices.garm-reconcile.serviceConfig.ExecStart
             isoServices.garm-credential-dotfiles-pat.serviceConfig.ExecStart
