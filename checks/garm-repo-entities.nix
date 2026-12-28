@@ -17,7 +17,10 @@ top@{ ... }:
   #      under the REPOSITORY (`pool add --repo`), with the declared/derived
   #      label arrays, and NOT under the org;
   #  (5) still creates the org entity and its pool beside them (coexistence);
-  #  (6) is idempotent: a second run duplicates no repo, credential or pool;
+  #  (6) is idempotent: a second run duplicates no repo, credential or pool,
+  #      and it re-applies an App credential: the organisation's and a
+  #      repository-only one, each changed in GARM behind its back, are
+  #      restored (garm-cli updates a credential by ID, never by name);
   #  (7) re-reads the PAT on every run: a rotated token file is pushed to GARM
   #      (the credential's update path runs and the run still succeeds);
   #  (8) fails loudly when a declared credential name already exists with the
@@ -162,6 +165,12 @@ top@{ ... }:
                   installationId = 222;
                   appKeyFile = appPem;
                 };
+                # (6) an App credential that only a repository entity uses.
+                github.app-only = {
+                  appId = 555;
+                  installationId = 666;
+                  appKeyFile = appPem;
+                };
                 github.dotfiles-pat = {
                   authType = "pat";
                   tokenFile = patPath;
@@ -197,6 +206,19 @@ top@{ ... }:
                       "arm64"
                     ];
                     policyLabels = [ "repo:zah/dotfiles" ];
+                    maxRunners = 1;
+                  };
+                  # (6) a repository entity on an App credential of its own.
+                  app-only-linux = {
+                    provider = "m3";
+                    repo = "zah/app-only";
+                    credentials = "app-only";
+                    osType = "linux";
+                    labels = [
+                      "self-hosted"
+                      "linux"
+                      "x64"
+                    ];
                     maxRunners = 1;
                   };
                   # (3) an App-backed repository entity.
@@ -237,13 +259,18 @@ top@{ ... }:
             start_all()
             controller.wait_for_unit("garm.service")
             controller.wait_for_open_port(9997)
+            # The reconcile really ran to its end. (Before its first start the
+            # unit already reads Result=success and inactive, so wait for its
+            # last line first.)
+            controller.wait_until_succeeds(
+                "journalctl -u garm-reconcile.service --no-pager | grep -F 'reconcile complete'",
+                timeout=180,
+            )
             controller.wait_until_succeeds(
                 "test \"$(systemctl show -p Result --value garm-reconcile.service)\" = success "
                 "&& test \"$(systemctl show -p ActiveState --value garm-reconcile.service)\" != activating",
-                timeout=180,
+                timeout=60,
             )
-            # Vacuity guard: the reconcile really ran to its end.
-            controller.succeed("journalctl -u garm-reconcile.service --no-pager | grep -F 'reconcile complete'")
 
             def gcli(args):
                 return J.loads(controller.succeed(
@@ -271,7 +298,7 @@ top@{ ... }:
             # --- (3) repository entities -------------------------------------
             repos = gcli("repository list")
             by_name = {f"{r['owner']}/{r['name']}": r for r in repos}
-            assert set(by_name) == {"zah/dotfiles", "zah/app-backed"}, f"repos: {repos}"
+            assert set(by_name) == {"zah/dotfiles", "zah/app-backed", "zah/app-only"}, f"repos: {repos}"
             assert by_name["zah/dotfiles"].get("credentials_name") == "dotfiles-pat", by_name["zah/dotfiles"]
             assert by_name["zah/app-backed"].get("credentials_name") == "mcl-app", by_name["zah/app-backed"]
             print("[repos] zah/dotfiles (PAT) and zah/app-backed (App) registered")
@@ -307,6 +334,18 @@ top@{ ... }:
                     timeout=120,
                 )
 
+            # --- (6b) an App credential is re-applied on every run ------------
+            for n in ("mcl-app", "app-only"):
+                gcli(f"github credentials update {creds[n]['id']} --description drifted")
+            drifted = {c["name"]: c for c in gcli("github credentials list --long")}
+            assert all(drifted[n]["description"] == "drifted" for n in ("mcl-app", "app-only")), drifted
+            rerun()
+            restored = {c["name"]: c for c in gcli("github credentials list --long")}
+            for n in ("mcl-app", "app-only"):
+                assert restored[n]["id"] == creds[n]["id"], f"{n} was recreated: {restored[n]}"
+                assert restored[n]["description"] == creds[n]["description"], f"{n} was not re-applied: {restored[n]}"
+            print("[app] the organisation's and the repository-only App credential are re-applied")
+
             # --- (7) a rotated PAT is pushed on the next run ------------------
             controller.succeed("chmod 0600 ${patPath} && printf '%s\\n' '${patV2}' > ${patPath}")
             # dotfiles-pat is repository-only, so `garm-credential-dotfiles-pat`
@@ -319,7 +358,7 @@ top@{ ... }:
                 "journalctl -u garm-reconcile.service --no-pager | grep -F \"credential 'dotfiles-pat' present (updated, auth-type=pat)\""
             )
             controller.fail("journalctl --no-pager | grep -F '${patV2}'")
-            assert len(gcli("repository list")) == 2
+            assert len(gcli("repository list")) == 3
             assert len(gcli("github credentials list")) == len(creds)
             assert len(gcli(f"pool list --repo {rid}")) == 2
             assert len(gcli(f"pool list --org {orgs[0]['id']}")) == 1

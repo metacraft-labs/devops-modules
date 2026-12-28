@@ -460,6 +460,17 @@ top@{ ... }:
                 # The reconcile oneshot is wanted by multi-user.target.
                 node.wait_for_unit("garm-reconcile.service")
 
+            # The reconcile re-sends an App key on every run, because GARM never
+            # returns it to compare: only the update time may change, and it
+            # must, or the key was not sent. (rate_limit is GARM's last reading
+            # from the forge, not stored state.)
+            def assert_reapplied(before, after, what):
+                def stable(cs):
+                    return [{k: v for k, v in c.items() if k not in ("updated_at", "rate_limit")} for c in cs]
+                assert stable(before) == stable(after), f"{what} changed credentials: {before} -> {after}"
+                for b, a in zip(before, after):
+                    assert a["updated_at"] != b["updated_at"], f"{what} did not re-apply {a['name']}: {a}"
+
             with subtest("(a0) STARTUP-RESTART: reconcile spans GARM's recovered first start"):
                 pruneon.succeed("test -e /var/lib/garm/test-failed-initial-start")
                 injected_failures = int(pruneon.succeed(
@@ -557,7 +568,7 @@ top@{ ... }:
                 assert incus_after["id"] == before_id, "idempotency changed the scale-set id"
                 assert incus_after["max_runners"] == 4, "idempotency changed maxRunners"
                 creds_after = gcli(node, "github credentials list")
-                assert J.loads(creds_before) == J.loads(creds_after), "idempotency changed credentials"
+                assert_reapplied(J.loads(creds_before), J.loads(creds_after), "idempotency")
 
             with subtest("(c) DRIFT: mutate the DB, re-run, declared state restored"):
                 node = pruneoff
@@ -676,7 +687,7 @@ top@{ ... }:
                 node.succeed(
                     "sudo -u garm env HOME=/var/lib/garm garm-cli github credentials add "
                     "--name mcl-app --endpoint mock-github --auth-type app "
-                    "--description 'mcl-app' --app-id 111 --app-installation-id 222 "
+                    "--description 'GARM GitHub App credentials (mcl-app)' --app-id 111 --app-installation-id 222 "
                     f"--private-key-path {pem}"
                 )
                 # (3) The org + BOTH scale sets, matching the declared config
@@ -738,7 +749,7 @@ top@{ ... }:
                 assert after_ss["incus-disabled"].get("enabled", False) is False, \
                     "adopt enabled the declared-disabled set"
                 after_creds = J.loads(gcli(node, "github credentials list"))
-                assert before_creds == after_creds, "adopt changed the credentials"
+                assert_reapplied(before_creds, after_creds, "adopt")
                 # The reconcile log should show 'already converged', never 'created'.
                 # NB: don't shadow the driver's built-in `log` (AbstractLogger).
                 journal = node.succeed("journalctl -u garm-reconcile.service --no-pager")

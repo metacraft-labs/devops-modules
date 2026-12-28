@@ -1645,13 +1645,14 @@
                 "declared auth-type=$ctype but GARM holds it as auth-type=$have_type; delete it (garm-cli github credentials delete) or rename the declaration [declaration error]"
               continue
             fi
+            # garm-cli and the API update a credential by ID, never by name.
+            cid="$(echo "$existing_creds" | jq -r --arg n "$cname" 'first(.[]?|select(.name==$n)|.id) // empty')"
             if [ "$ctype" = "pat" ]; then
               ctok="$(echo "$c" | jq -r '.tokenPath')"
               if [ ! -s "$ctok" ]; then
                 entity_failed "credential '$cname'" "pat" "staged token '$ctok' is missing or empty (see $(echo "$c" | jq -r '.stagingUnit // "garm.service"'))$(repo_only_tag "$c")"
                 continue
               fi
-              cid="$(echo "$existing_creds" | jq -r --arg n "$cname" 'first(.[]?|select(.name==$n)|.id) // empty')"
               errf="$(mktemp)"
               if [ -n "$cid" ]; then
                 # Re-send the token every run: GARM never returns it, so a
@@ -1690,7 +1691,7 @@
               fi
               errf="$(mktemp)"
               if [ -n "$have_type" ]; then
-                if garm-cli github credentials update --name "$cname" \
+                if garm-cli github credentials update "$cid" --name "$cname" \
                   --description "$cdesc" --app-id "$capp" \
                   --app-installation-id "$cinst" --private-key-path "$cpem" \
                   >/dev/null 2>"$errf"; then
@@ -1713,11 +1714,18 @@
             fi
             if [ -n "$have_type" ]; then
               # Present — reconcile app/installation ids + description + key.
-              garm-cli github credentials update --name "$cname" \
+              # A failed update leaves GARM on the credential it holds, so it
+              # is recorded and the run goes on to the organisations.
+              errf="$(mktemp)"
+              if garm-cli github credentials update "$cid" --name "$cname" \
                 --description "$cdesc" --app-id "$capp" \
                 --app-installation-id "$cinst" --private-key-path "$cpem" \
-                >/dev/null 2>&1 || true
-              log "credential '$cname' present (updated app-id=$capp inst=$cinst)"
+                >/dev/null 2>"$errf"; then
+                log "credential '$cname' present (updated app-id=$capp inst=$cinst)"
+              else
+                entity_failed "credential '$cname'" "update" "$(cat "$errf")$(key_refusal_tag "$errf")"
+              fi
+              rm -f "$errf"
             else
               garm-cli github credentials add --name "$cname" \
                 --endpoint "$endpoint_name" --auth-type app --description "$cdesc" \
