@@ -125,7 +125,7 @@ _: {
               [ "$(grep -c '^ALS' "m-$name.err")" = "$count" ] || { cat "m-$name.err" >&2; fail "mutation $name: expected $count findings"; }
             }
             mutate setup-nix 2 github/setup-nix/action.yml \
-              'attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)' 'attic-client -c attic)' \
+              'attic-client" -c env "XDG_CONFIG_HOME=$attic_config" attic)' 'attic-client" -c attic)' \
               "step \`Start Attic watch-store\` runs \`attic login\`"
             mutate check-push 2 github/workflows/reusable-flake-checks-ci-matrix.yml \
               'attic-client -c env "XDG_CONFIG_HOME=$attic_config" attic)' 'attic-client -c attic)' \
