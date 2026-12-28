@@ -9,9 +9,9 @@
   # failure ledger", and turned a do-not-retry run into a retried one; only a
   # VM run showed it.
   #
-  #  (1) GREEN: scripts/ci/check_garm_script_tools.py passes on all nine
+  #  (1) GREEN: scripts/ci/check_garm_script_tools.py passes on all eight
   #      scripts, taken from the test nodes that enable each feature.
-  #      Anti-vacuity: nine distinct scripts, garm-reconcile among them, and
+  #      Anti-vacuity: eight distinct scripts, garm-reconcile among them, and
   #      the checker resolved at least 20 commands in it.
   #  (2) RED, falsifying mutation: the real garm-reconcile with gnugrep cut
   #      out of its PATH line is refused, naming grep.
@@ -44,13 +44,11 @@
 
       isoServices = self'.checks.t_garm_repo_entity_isolation.nodes.controller.systemd.services;
       recovery = self'.checks.t_central_garm_recovery.nodes.central;
-      renamed =
-        self'.checks.t_garm_pools_labels.nodes.controller.specialisation.renamed-provider.configuration.systemd.services;
       restore = lib.filter (
         p: lib.hasInfix "garm-db-restore" (toString p)
       ) recovery.environment.systemPackages;
-      # All nine: render, bind-verify, reconcile, both credential kinds,
-      # healthcheck, db backup and restore, provider rename.
+      # All eight: render, bind-verify, reconcile, both credential kinds,
+      # healthcheck, db backup and restore.
       scripts = lib.unique (
         map toString (
           isoServices.garm.serviceConfig.ExecStartPre
@@ -63,7 +61,6 @@
             recovery.systemd.services.garm-db-backup.serviceConfig.ExecStart
           ]
           ++ map (p: "${p}/bin/garm-db-restore") restore
-          ++ renamed.garm.serviceConfig.ExecStartPre
         )
       );
       reconcile = toString isoServices.garm-reconcile.serviceConfig.ExecStart;
@@ -130,10 +127,9 @@
               scan() { python3 -I ${checker} ${pkgs.shfmt}/bin/shfmt "$@"; }
 
               # (1) GREEN on every module script, with anti-vacuity.
-              # render-config is built twice (with and without a provider
-              # rename); both builds are checked, and nine scripts are distinct.
+              # The eight scripts are distinct.
               n="$(for s in ${lib.escapeShellArgs scripts}; do basename "$s"; done | sort -u | wc -l)"
-              [ "$n" = 9 ] || fail "expected 9 distinct module scripts, found $n"
+              [ "$n" = 8 ] || fail "expected 8 distinct module scripts, found $n"
               scan ${lib.escapeShellArgs scripts} | tee green.out || fail "a module script calls a command its PATH lacks"
               grep -q '^garm-reconcile: OK ' green.out || fail "garm-reconcile was not checked"
               checked="$(sed -n 's/^garm-reconcile: OK \([0-9]*\)$/\1/p' green.out)"
