@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Keep a transient DNS failure from failing the Nix install.
 #
-# The installer action needs two names: cf.install.determinate.systems (the
-# installer binary, unless the Actions cache serves it) and releases.nixos.org
-# (the Nix tarball, which the installer fetches itself). On 2026-11-25 infra
-# #2480's eval shard 05 failed on runner garm-s6s02y3sz2ix with
+# The install needs three names: releases.nixos.org (the Nix tarball), and
+# github.com and release-assets.githubusercontent.com (the installer binary: a
+# GitHub release download, and the host it redirects to). pinned-nix.sh fetches
+# both files. On 2026-11-25 a Nix install failed with
 #
 #   error sending request for url (https://releases.nixos.org/nix/nix-2.35.6/...)
 #   dns error: failed to lookup address information: Try again
 #
-# 11 s after api.github.com and cf.install.determinate.systems had resolved on
-# the same runner: a transient resolver failure (EAI_AGAIN), not a missing
-# resolver. The caller's fail-fast then cancelled 22 sibling shards.
+# 11 s after other names had resolved on the same runner: a transient resolver
+# failure (EAI_AGAIN), not a missing resolver.
 #
-#   wait     Before the install. Wait, bounded, until both names resolve.
-#            Never fails the step: the install that follows is the real test.
+#   wait     Before the install. Wait, bounded, until all of them resolve.
+#            Never fails the step: the downloads that follow are the real test.
 #   recover  After a failed install. Log the resolver state, revert the
 #            partial install, and wait again, so the action can run once more.
 #
@@ -35,8 +34,10 @@
 #
 # Bounds: SETUP_NIX_DNS_ATTEMPTS lookups (default 5), SETUP_NIX_DNS_DELAY
 # seconds before the second (default 4), doubling: 4+8+16+32 = 60 s of sleep,
-# and each lookup is capped at SETUP_NIX_DNS_LOOKUP_TIMEOUT seconds (default
-# 8). About two minutes at worst per call.
+# and each host's lookup is capped at SETUP_NIX_DNS_LOOKUP_TIMEOUT seconds
+# (default 8): 5 x 3 x 8 = 120 s for the three hosts. About three minutes at
+# worst per call, plus the resolver diagnosis, logged once (about half a minute
+# at worst).
 #
 # This file is kept byte-identical in metacraft-labs/devops-modules
 # (.github/setup-nix) and metacraft-labs/metacraft-github-actions (setup-nix);
@@ -44,7 +45,7 @@
 
 set -uo pipefail
 
-read -r -a hosts <<<"${SETUP_NIX_DNS_HOSTS:-releases.nixos.org cf.install.determinate.systems}"
+read -r -a hosts <<<"${SETUP_NIX_DNS_HOSTS:-releases.nixos.org github.com release-assets.githubusercontent.com}"
 attempts="${SETUP_NIX_DNS_ATTEMPTS:-5}"
 first_delay="${SETUP_NIX_DNS_DELAY:-4}"
 lookup_timeout="${SETUP_NIX_DNS_LOOKUP_TIMEOUT:-8}"

@@ -84,13 +84,13 @@ sleeps() { tr '\n' ' ' <"$tmp/sleeps" 2>/dev/null | sed 's/ $//'; }
 
 # --- wait -------------------------------------------------------------------
 run wait && rc=0 || rc=$?
-[ "$rc" = 0 ] && [ ! -e "$tmp/sleeps" ] && grep -q 'Resolved releases.nixos.org cf.install.determinate.systems (attempt 1 of 5)' "$tmp/out" \
-  && check "wait: both names resolve at once, no sleep" ok || check "wait: both names resolve at once, no sleep" bad
-[ "$(wc -l <"$tmp/getent.calls")" -eq 2 ] && check "wait: asks for each name" ok || check "wait: asks for each name" bad
+[ "$rc" = 0 ] && [ ! -e "$tmp/sleeps" ] && grep -q 'Resolved releases.nixos.org github.com release-assets.githubusercontent.com (attempt 1 of 5)' "$tmp/out" \
+  && check "wait: all names resolve at once, no sleep" ok || check "wait: all names resolve at once, no sleep" bad
+[ "$(cat "$tmp/getent.calls")" = "$(printf 'hosts %s\n' releases.nixos.org github.com release-assets.githubusercontent.com)" ] && check "wait: asks for each name" ok || check "wait: asks for each name" bad
 
-# Transient: the first three lookups fail (attempt 1 both names, attempt 2 the
-# first), then everything answers.
-run wait GETENT_FAILURES=3 && rc=0 || rc=$?
+# Transient: the first four lookups fail (attempt 1 all three names, attempt 2
+# the first), then everything answers.
+run wait GETENT_FAILURES=4 && rc=0 || rc=$?
 [ "$rc" = 0 ] && [ "$(sleeps)" = "4 8" ] && grep -q '(attempt 3 of 5)' "$tmp/out" \
   && check "wait: transient failure is retried with backoff 4 8" ok || check "wait: transient failure is retried with backoff 4 8 (got '$(sleeps)')" bad
 [ "$(grep -c '::group::Resolver state' "$tmp/out")" -eq 1 ] \
