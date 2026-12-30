@@ -168,9 +168,11 @@
                 with tempfile.TemporaryDirectory() as temp:
                     out = Path(temp) / "gh-output.env"
                     out.write_text("")
+                    source = Path(temp) / "source-build-matrix.json"
+                    source.write_text(json.dumps({"include": packages}))
                     env = os.environ.copy()
                     env.update({
-                        "SOURCE_BUILD_MATRIX": json.dumps({"include": packages}),
+                        "SOURCE_BUILD_MATRIX_FILE": str(source),
                         "BUILD_MAX_JOBS": json.dumps(max_jobs),
                         "BUILD_SYSTEMS": systems,
                         "NOOP_RUNNER": json.dumps(["eph-linux-x64"]),
@@ -262,6 +264,90 @@
                 "inputs.build-systems != '''" in workflow,
                 "plan-build-matrix must run whenever build-systems is set",
             )
+
+            # -- A2. A source matrix over Linux's 131072-byte per-string limit --
+            # (MAX_ARG_STRLEN) must still reach the planner. 2026-12-30 an infra
+            # head had 308 outputs to build, 153395 bytes of matrix, and the
+            # runner could not even start the step's shell ("Argument list too
+            # long") because the matrix travelled in `env:`. Render the step the
+            # way the runner does -- every `env:` value that names a matrix output
+            # gets the matrix, every expression in the script gets its value --
+            # and run it with the real bash, so the kernel's limit is what judges.
+            import re
+            plan_start, plan_end = step_bounds("- name: Group flake outputs into build jobs")
+            env_values = {}
+            in_env = False
+            current = None
+            for line in lines[plan_start:plan_end]:
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                if stripped == "env:":
+                    in_env = True
+                    env_indent = len(line) - len(line.lstrip()) + 2
+                    continue
+                if in_env:
+                    if stripped and len(line) - len(line.lstrip()) < env_indent:
+                        in_env = False
+                    elif stripped and len(line) - len(line.lstrip()) == env_indent and ":" in stripped:
+                        current = stripped.split(":", 1)[0]
+                        env_values[current] = stripped.split(":", 1)[1].strip()
+                    elif stripped and current:
+                        env_values[current] += " " + stripped
+            big_packages = [package("big-output-%04d-%s" % (n, "x" * 400), system="x86_64-linux") for n in range(320)]
+            big_matrix = json.dumps({"include": big_packages}, separators=(",", ":"))
+            check(len(big_matrix.encode()) > 131072, "the fixture must exceed 131072 bytes")
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp) / "gh-output.env"
+                out.write_text("")
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "HOME": temp,
+                    "RUNNER_TEMP": temp,
+                    "GITHUB_OUTPUT": str(out),
+                    "GITHUB_STEP_SUMMARY": str(Path(temp) / "summary.md"),
+                }
+                simple = {
+                    "BUILD_MAX_JOBS": json.dumps({}),
+                    "BUILD_SYSTEMS": "",
+                    "NOOP_RUNNER": json.dumps(["eph-linux-x64"]),
+                    "FOUNDRY_DARWIN_BOOTSTRAP_RUNNER": "",
+                    "PUSH_DEPLOYMENT_CACHES": "false",
+                }
+                names_matrix = re.compile(r"(outputs|steps)\.[A-Za-z0-9_.-]*matrix")
+                for key, template in env_values.items():
+                    env[key] = big_matrix if names_matrix.search(template) else simple.get(key, "")
+                expression = re.compile(r"\$\{\{.*?\}\}", re.S)
+                script = expression.sub(
+                    lambda m: big_matrix if names_matrix.search(m.group(0)) else "",
+                    planner_shell,
+                )
+                script_path = Path(temp) / "plan-step.sh"
+                script_path.write_text(script)
+                try:
+                    proc = subprocess.run(
+                        [bash_bin, "--noprofile", "--norc", "-e", "-o", "pipefail", str(script_path)],
+                        env=env, capture_output=True, text=True,
+                    )
+                    started, detail = True, proc.stderr[-400:]
+                except OSError as error:
+                    started, detail, proc = False, str(error), None
+                check(
+                    started,
+                    "the plan step's shell must start with a source matrix over 131072 "
+                    "bytes; it may not travel in env (" + detail + ")",
+                )
+                emitted = None
+                if started:
+                    for line in out.read_text().splitlines():
+                        if line.startswith("build_matrix="):
+                            emitted = json.loads(line[len("build_matrix="):])
+                check(
+                    started and proc.returncode == 0 and emitted is not None
+                    and outputs_of(emitted) == population(big_packages),
+                    "the plan step must plan every output of an over-limit matrix ("
+                    + (detail if started else "not started") + ")",
+                )
 
             # -- B. No cap for the system: one job per output, unchanged. -----
             unplanned = plan(fifty_one, {})
