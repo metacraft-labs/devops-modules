@@ -610,25 +610,26 @@ jobs:
         id: plan
         shell: bash
         env:
-          # Same precedence the `build` job applies when picking its matrix:
-          # the merged matrix when `merge-matrices` succeeded, otherwise the
-          # shard matrix. Empty means "nothing to plan" and `build` falls back.
-          SOURCE_BUILD_MATRIX: >-
-            ${{
-              (
-                needs.merge-matrices.result == 'success' &&
-                needs.merge-matrices.outputs.build_matrix
-              ) ||
-              needs.shard-matrix.outputs.build_matrix ||
-              ''
-            }}
           BUILD_MAX_JOBS: ${{ inputs.build-max-jobs }}
           BUILD_SYSTEMS: ${{ inputs.build-systems }}
           NOOP_RUNNER: ${{ toJSON(fromJSON(inputs.runners).x86_64-linux) }}
           FOUNDRY_DARWIN_BOOTSTRAP_RUNNER: ${{ inputs.foundry-darwin-bootstrap-runner }}
           PUSH_DEPLOYMENT_CACHES: ${{ inputs.push-deployment-caches }}
+        # The source matrix is passed as a FILE (SOURCE_BUILD_MATRIX_FILE), the
+        # same way as print-table's PRECALC_MATRIX. In `env:` it outgrew Linux's
+        # 131072-byte per-string limit (153395 bytes, 308 outputs, 2026-12-30)
+        # and the runner failed to start the step's shell ("Argument list too
+        # long"). Same precedence the `build` job applies when picking its
+        # matrix: the merged matrix when `merge-matrices` succeeded, otherwise
+        # the shard matrix. Empty means "nothing to plan" and `build` falls back.
         run: |
           set -euo pipefail
+
+          SOURCE_BUILD_MATRIX_FILE="$RUNNER_TEMP/plan-source-build-matrix.json"
+          export SOURCE_BUILD_MATRIX_FILE
+          cat > "$SOURCE_BUILD_MATRIX_FILE" <<'MCL_PLAN_SOURCE_MATRIX_EOF'
+          ${{ (needs.merge-matrices.result == 'success' && needs.merge-matrices.outputs.build_matrix) || needs.shard-matrix.outputs.build_matrix || '' }}
+          MCL_PLAN_SOURCE_MATRIX_EOF
 
           run_python() {
             if command -v python3 >/dev/null 2>&1; then
@@ -648,7 +649,8 @@ jobs:
           import os
           import sys
 
-          raw = os.environ.get("SOURCE_BUILD_MATRIX", "").strip()
+          with open(os.environ["SOURCE_BUILD_MATRIX_FILE"], encoding="utf-8") as handle:
+              raw = handle.read().strip()
           raw_max_jobs = os.environ.get("BUILD_MAX_JOBS", "").strip() or "{}"
           foundry_override = os.environ.get("FOUNDRY_DARWIN_BOOTSTRAP_RUNNER", "").strip()
           push_deployment_caches = (
