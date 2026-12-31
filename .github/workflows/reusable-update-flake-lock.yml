@@ -116,11 +116,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FLAKE_INPUT: ${{ inputs.flake-input }}
 
-      - uses: tibdex/github-app-token@v2.1.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: generate-token
         with:
-          app_id: ${{ secrets.CREATE_PR_APP_ID }}
-          private_key: ${{ secrets.CREATE_PR_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.CREATE_PR_APP_ID }}
+          private-key: ${{ secrets.CREATE_PR_APP_PRIVATE_KEY }}
+          # No owner/repositories: the token covers this repository only.
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Create Pull Request
         id: create-pr
