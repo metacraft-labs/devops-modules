@@ -373,6 +373,23 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
 
+    # The installer binary is pinned too, by release tag and SHA-256
+    # (pins/nix.json `installer`), and verified before it is made executable.
+    # Without `local-root` the action downloads the newest nix-installer, or
+    # runs one from its tool cache, and runs it as root unverified. The
+    # action itself is held to the commit of its v22 tag.
+    - name: Download the pinned nix-installer
+      id: pinned-installer
+      if: steps.check-nix.outputs.has_nix != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch-installer
+
+    # Both install steps give the action an empty `github-token`: a value that is
+    # not empty is written to /etc/nix/nix.conf, where every later step of the
+    # job can read it. The input's default is the job's token. A caller that
+    # needs authenticated fetches passes `nix-github-token`.
     - name: Install Nix
       id: install-nix
       uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
@@ -381,12 +398,17 @@ runs:
       continue-on-error: true
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: Revert the failed Nix install before retrying
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       shell: bash
+      env:
+        SETUP_NIX_INSTALLER: ${{ steps.pinned-installer.outputs.installer }}
+        SETUP_NIX_INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
@@ -394,7 +416,9 @@ runs:
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ''
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
     - name: The installed Nix is the pinned Nix

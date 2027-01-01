@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Keep a transient DNS failure from failing the Nix install.
 #
-# The installer action needs two names: cf.install.determinate.systems (the
-# installer binary, unless the Actions cache serves it) and releases.nixos.org
-# (the Nix tarball, which the installer fetches itself). On 2026-11-25 infra
-# #2480's eval shard 05 failed on runner garm-s6s02y3sz2ix with
+# The install needs three names: releases.nixos.org (the Nix tarball), and
+# github.com and release-assets.githubusercontent.com (the installer binary: a
+# GitHub release download, and the host it redirects to). pinned-nix.sh fetches
+# both files. On 2026-11-25 a Nix install failed with
 #
 #   error sending request for url (https://releases.nixos.org/nix/nix-2.35.6/...)
 #   dns error: failed to lookup address information: Try again
 #
-# 11 s after api.github.com and cf.install.determinate.systems had resolved on
-# the same runner: a transient resolver failure (EAI_AGAIN), not a missing
-# resolver. The caller's fail-fast then cancelled 22 sibling shards.
+# 11 s after other names had resolved on the same runner: a transient resolver
+# failure (EAI_AGAIN), not a missing resolver.
 #
-#   wait     Before the install. Wait, bounded, until both names resolve.
-#            Never fails the step: the install that follows is the real test.
+#   wait     Before the install. Wait, bounded, until all of them resolve.
+#            Never fails the step: the downloads that follow are the real test.
 #   recover  After a failed install. Log the resolver state, revert the
 #            partial install, and wait again, so the action can run once more.
 #
@@ -25,10 +24,20 @@
 # receipt cannot be removed, `recover` fails, and the second attempt does not
 # run.
 #
+# The revert runs an installer binary as root, so it runs only the pinned one:
+# SETUP_NIX_INSTALLER is the binary pinned-nix.sh fetch-installer verified and
+# SETUP_NIX_INSTALLER_SHA256 its pinned SHA-256. The candidates (that binary,
+# then the copy the install placed at /nix/nix-installer) are each hashed
+# immediately before use, and one that does not hash to the pin is never
+# executed. With no pinned hash, or no candidate that matches it, nothing is
+# executed, `recover` fails, and the second attempt does not run.
+#
 # Bounds: SETUP_NIX_DNS_ATTEMPTS lookups (default 5), SETUP_NIX_DNS_DELAY
 # seconds before the second (default 4), doubling: 4+8+16+32 = 60 s of sleep,
-# and each lookup is capped at SETUP_NIX_DNS_LOOKUP_TIMEOUT seconds (default
-# 8). About two minutes at worst per call.
+# and each host's lookup is capped at SETUP_NIX_DNS_LOOKUP_TIMEOUT seconds
+# (default 8): 5 x 3 x 8 = 120 s for the three hosts. About three minutes at
+# worst per call, plus the resolver diagnosis, logged once (about half a minute
+# at worst).
 #
 # This file is kept byte-identical in metacraft-labs/devops-modules
 # (.github/setup-nix) and metacraft-labs/metacraft-github-actions (setup-nix);
@@ -36,7 +45,7 @@
 
 set -uo pipefail
 
-read -r -a hosts <<<"${SETUP_NIX_DNS_HOSTS:-releases.nixos.org cf.install.determinate.systems}"
+read -r -a hosts <<<"${SETUP_NIX_DNS_HOSTS:-releases.nixos.org github.com release-assets.githubusercontent.com}"
 attempts="${SETUP_NIX_DNS_ATTEMPTS:-5}"
 first_delay="${SETUP_NIX_DNS_DELAY:-4}"
 lookup_timeout="${SETUP_NIX_DNS_LOOKUP_TIMEOUT:-8}"
@@ -121,21 +130,43 @@ wait_for_hosts() {
   done
 }
 
-# The installer binary that wrote the receipt: the installed copy if the
-# install got that far, else the one the action unpacked into RUNNER_TEMP.
-find_installer() {
-  if [ -x "$nix_dir/nix-installer" ]; then
-    echo "$nix_dir/nix-installer"
-    return 0
+sha256_of() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum "$1")" || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 "$1")" || return 1
+  elif command -v openssl >/dev/null 2>&1; then
+    out="$(openssl dgst -sha256 -r "$1")" || return 1
+  else
+    return 1
   fi
-  local candidate newest=""
-  for candidate in "${RUNNER_TEMP:-/nonexistent}"/nix-installer-*/nix-installer; do
-    [ -x "$candidate" ] || continue
-    if [ -z "$newest" ] || [ "$candidate" -nt "$newest" ]; then
-      newest="$candidate"
+  printf '%s\n' "${out%% *}"
+}
+
+# The pinned installer binary to revert with: the verified download, else the
+# copy the install placed in $nix_dir. Each is hashed here, just before use;
+# one that does not hash to SETUP_NIX_INSTALLER_SHA256 is reported and skipped.
+find_installer() {
+  local want="${SETUP_NIX_INSTALLER_SHA256:-}" candidate got
+  if [[ ! $want =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::No pinned nix-installer SHA-256 (SETUP_NIX_INSTALLER_SHA256) was given; not running an unverified installer as root." >&2
+    return 1
+  fi
+  for candidate in "${SETUP_NIX_INSTALLER:-}" "$nix_dir/nix-installer"; do
+    [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    if ! got="$(sha256_of "$candidate")"; then
+      echo "::warning::Cannot hash $candidate; not running it." >&2
+      continue
     fi
+    if [ "$got" != "$want" ]; then
+      echo "::warning::$candidate hashes to $got, not the pinned $want; not running it." >&2
+      continue
+    fi
+    echo "$candidate"
+    return 0
   done
-  [ -n "$newest" ] && echo "$newest"
+  return 1
 }
 
 revert_partial_install() {
@@ -143,10 +174,10 @@ revert_partial_install() {
     echo "No $receipt: the failed attempt left no install to revert."
     return 0
   fi
-  local installer sudo=()
-  installer="$(find_installer)"
+  local installer="" sudo=()
+  installer="$(find_installer)" || installer=""
   if [ -z "$installer" ]; then
-    echo "::error::The failed Nix install left $receipt, and no nix-installer binary was found to revert it (looked in $nix_dir and ${RUNNER_TEMP:-RUNNER_TEMP}/nix-installer-*). Not retrying: the action would read the receipt as a working install."
+    echo "::error::The failed Nix install left $receipt, and no nix-installer binary that hashes to the pinned SHA-256 was found to revert it (looked at ${SETUP_NIX_INSTALLER:-SETUP_NIX_INSTALLER} and $nix_dir/nix-installer). Not retrying: the action would read the receipt as a working install."
     return 1
   fi
   [ "$(id -u)" -eq 0 ] || sudo=(sudo)
