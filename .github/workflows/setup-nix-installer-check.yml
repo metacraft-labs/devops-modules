@@ -1,0 +1,104 @@
+# Installs Nix with this repository's setup-nix, named by commit as a caller
+# names it, and checks on the machine which installer ran and that Nix's
+# configuration holds no access token.
+name: setup-nix installer check
+
+on:
+  push:
+    branches: [check/setup-nix-installer]
+
+permissions: {}
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            sha256: 3feff37da1ddc2b08c814706b7e595aca661639a42b96643c7011a08fb3c376c
+          - runner: macos-15
+            sha256: 275c0a23ecad306d7a27628c6668b9470d6db1d22220180d1b39cbfb0d8231ab
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: The machine has no Nix yet
+        run: |
+          if [ -e /nix ] || command -v nix; then
+            echo "::error::Nix is already here, so nothing would be installed"
+            exit 1
+          fi
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@8b7c02d2e9d9f0f03bc440d60c20ca312b393264
+
+      - name: The pinned installer ran
+        env:
+          WANT: ${{ matrix.sha256 }}
+        run: |
+          got="$(shasum -a 256 /nix/nix-installer)"
+          echo "installer on this machine: $got"
+          [ "${got%% *}" = "$WANT" ]
+          nix --version | tee /dev/stderr | grep -qF ' 2.34.8'
+
+      - name: No access token is stored
+        run: |
+          shopt -s nullglob
+          files=(/etc/nix /nix/receipt.json "$HOME"/.config/nix "$RUNNER_TEMP"/*nix*)
+          sudo ls -ld "${files[@]}"
+          sudo test -r /etc/nix/nix.conf
+          sudo test -r /nix/receipt.json
+          # grep: 0 found, 1 not found, 2 could not read.
+          status=0
+          sudo grep -RlE 'access-tokens[[:space:]]*=|gh[a-z]_[A-Za-z0-9]|github_pat_' "${files[@]}" || status=$?
+          [ "$status" -eq 1 ]
+          shown="$(nix config show access-tokens)"
+          [ -z "$shown" ]
+          echo "no access token in Nix's configuration or the install receipt"
+
+  # The download serves another file than the pin names: setup-nix must stop
+  # before anything runs or is installed.
+  refuse:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+          - runner: macos-15
+            system: aarch64-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Serve another installer
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          [ ! -e /nix ]
+          mkdir -p "$RUNNER_TEMP/other/v3.25.0"
+          printf '#!/bin/sh\ntouch "%s"\n' "$RUNNER_TEMP/it-ran" > "$RUNNER_TEMP/other/v3.25.0/nix-installer-$SYSTEM"
+          echo "SETUP_NIX_PINNED_INSTALLER_BASE_URL=file://$RUNNER_TEMP/other" >> "$GITHUB_ENV"
+
+      - name: Setup Nix
+        id: setup
+        continue-on-error: true
+        uses: metacraft-labs/devops-modules/.github/setup-nix@8b7c02d2e9d9f0f03bc440d60c20ca312b393264
+
+      - name: It was refused
+        env:
+          OUTCOME: ${{ steps.setup.outcome }}
+        run: |
+          echo "setup-nix: $OUTCOME"
+          [ "$OUTCOME" = failure ]
+          [ ! -e "$RUNNER_TEMP/it-ran" ]
+          [ ! -e /nix ]
+          [ -d "$RUNNER_TEMP/setup-nix-pinned-installer" ]
+          [ -z "$(ls -A "$RUNNER_TEMP/setup-nix-pinned-installer")" ]
+          # The same download once more, to see that the sum is the reason.
+          action="$RUNNER_TEMP/../_actions/metacraft-labs/devops-modules/8b7c02d2e9d9f0f03bc440d60c20ca312b393264/.github/setup-nix"
+          if SETUP_NIX_NIX_PIN="$RUNNER_TEMP/setup-nix-nix-pin/nix.json" \
+            bash "$action/pinned-nix.sh" fetch-installer > "$RUNNER_TEMP/said" 2>&1; then
+            exit 1
+          fi
+          sed 's/^::error::/refused: /' "$RUNNER_TEMP/said"
+          grep -qF 'refusing to run it' "$RUNNER_TEMP/said"
