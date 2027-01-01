@@ -25,6 +25,13 @@ trap 'rm -rf "$work"' EXIT
 
 terranix "${src}/default.nix" > "${work}/config.tf.json"
 jq . "${work}/config.tf.json" >/dev/null
+# Only the managed environment secret is rendered, and only under its own type.
+jq -e '(.resource.github_actions_environment_secret | keys) == ["secret_example-org_infra_package-publishing_REPO_SECRET"]
+  and (.resource.github_actions_secret | keys) == ["secret_example-org_infra_REPO_SECRET"]' \
+  "${work}/config.tf.json" >/dev/null || {
+  echo "FAIL: the environment secret must render once, as github_actions_environment_secret only" >&2
+  exit 1
+}
 cp "${src}"/*.tftest.hcl "${work}/"
 
 ( cd "$work" && tofu init -input=false -backend=false >/dev/null && tofu test )
@@ -49,6 +56,13 @@ for fact in expected_aws_account_id aws_region github_access_check_repository; d
     exit 1
   fi
 done
+
+# A root without environment secrets renders nothing about them.
+if jq -e '(.resource | has("github_actions_environment_secret")) or (.output | has("managed_environment_secret_count"))' \
+  "${repo_only_work}/config.tf.json" >/dev/null; then
+  echo "FAIL: a root without environment secrets must render exactly as before" >&2
+  exit 1
+fi
 
 missing_value="$(jq -r '.output | to_entries[] | select(.value | has("value") | not) | .key' "${repo_only_work}/config.tf.json")"
 if [ -n "$missing_value" ]; then

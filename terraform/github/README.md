@@ -628,8 +628,12 @@ then runs render → reviewed governance plan/apply.
 
 ## `actions-secrets.nix` — standalone Actions-secrets engine
 
-Emits only `github_actions_secret` resources from rendered, GitHub-encrypted
-payloads — no repos, no teams, no org settings. Two distinct uses:
+Emits only Actions secrets from rendered, GitHub-encrypted payloads
+(`github_actions_secret`, `github_actions_organization_secret` and
+`github_actions_environment_secret`) — no repos, no teams, no org settings. An
+environment secret's Environment is declared in the governance root and must
+exist before the secret is rendered, since the value is encrypted with the
+Environment's own public key. Two distinct uses:
 
 - as a **managed** root (`terraform/github/secrets-<name>-prod`, `credential_mode:
 github-app`) for ordinary per-repo application secrets, which are

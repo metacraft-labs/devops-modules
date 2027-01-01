@@ -42,7 +42,34 @@ run "t_actions_secrets_org_scope" {
     error_message = "repository secret must still render github_actions_secret bound to its repository"
   }
 
-  # (3) the count outputs reflect both scopes.
+  # (2b) an environment-scoped secret is bound to its environment, and does not
+  # leak into the repository's secrets although the name is the same.
+  assert {
+    condition     = github_actions_environment_secret.secret_example-org_infra_package-publishing_REPO_SECRET.environment == "package-publishing"
+    error_message = "environment secret must render github_actions_environment_secret bound to its environment"
+  }
+  assert {
+    condition     = github_actions_environment_secret.secret_example-org_infra_package-publishing_REPO_SECRET.repository == "infra"
+    error_message = "environment secret must be bound to its repository"
+  }
+  assert {
+    condition     = github_actions_environment_secret.secret_example-org_infra_package-publishing_REPO_SECRET.secret_name == "REPO_SECRET"
+    error_message = "environment secret must carry its secret_name"
+  }
+  assert {
+    condition     = github_actions_environment_secret.secret_example-org_infra_package-publishing_REPO_SECRET.key_id == "4444444444444444444"
+    error_message = "environment secret must carry key_id from the rendered payload"
+  }
+  assert {
+    condition     = github_actions_environment_secret.secret_example-org_infra_package-publishing_REPO_SECRET.value_encrypted == "ZW52LWVuY3J5cHRlZC1wbGFjZWhvbGRlcg=="
+    error_message = "environment secret must carry its own encrypted value"
+  }
+  assert {
+    condition     = output.managed_environment_secret_count == 1
+    error_message = "managed_environment_secret_count must count exactly the one managed environment secret"
+  }
+
+  # (3) the repository and organization counts are not changed by it.
   assert {
     condition     = output.managed_secret_count == 1
     error_message = "managed_secret_count must count exactly the one repository secret"

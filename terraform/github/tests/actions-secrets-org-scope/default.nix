@@ -3,9 +3,11 @@
 #
 # Feeds actions-secrets.nix a managed+payload doc containing one organization
 # secret with visibility "all", one organization secret with visibility
-# "selected" (carrying a repository id list), and one repository secret — plus
-# the AWS/GitHub deployment-fact params — so `actions-secrets.tftest.hcl` can
-# prove org-scoped secrets are emitted and the deployment facts are present.
+# "selected" (carrying a repository id list), one repository secret and one
+# environment secret that shares the repository secret's name — plus the
+# AWS/GitHub deployment-fact params — so `actions-secrets.tftest.hcl` can prove
+# every scope is emitted and the deployment facts are present. A second
+# environment payload is rendered but not listed as managed: it must not appear.
 #
 # The encrypted values are throwaway placeholders; nothing here is a real secret.
 import ../../actions-secrets.nix {
@@ -20,6 +22,7 @@ import ../../actions-secrets.nix {
       "example-org/infra:REPO_SECRET"
       "example-org/ORG_SECRET_ALL"
       "example-org/ORG_SECRET_SELECTED"
+      "example-org/infra/package-publishing:REPO_SECRET"
     ];
   };
   payloadDoc = {
@@ -61,6 +64,30 @@ import ../../actions-secrets.nix {
         ];
         keyId = "3333333333333333333";
         valueEncrypted = "b3JnLXNlbGVjdGVkLWVuY3J5cHRlZC1wbGFjZWhvbGRlcg==";
+      };
+      "example-org/infra/package-publishing:REPO_SECRET" = {
+        version = 1;
+        providerId = "example-org/infra/package-publishing:REPO_SECRET";
+        providerResource = "github_actions_environment_secret";
+        scope = "environment";
+        owner = "example-org";
+        name = "REPO_SECRET";
+        repository = "infra";
+        environment = "package-publishing";
+        keyId = "4444444444444444444";
+        valueEncrypted = "ZW52LWVuY3J5cHRlZC1wbGFjZWhvbGRlcg==";
+      };
+      "example-org/infra/package-publishing:UNMANAGED" = {
+        version = 1;
+        providerId = "example-org/infra/package-publishing:UNMANAGED";
+        providerResource = "github_actions_environment_secret";
+        scope = "environment";
+        owner = "example-org";
+        name = "UNMANAGED";
+        repository = "infra";
+        environment = "package-publishing";
+        keyId = "4444444444444444444";
+        valueEncrypted = "dW5tYW5hZ2VkLXBsYWNlaG9sZGVy";
       };
     };
   };

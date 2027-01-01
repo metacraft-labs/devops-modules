@@ -15,10 +15,15 @@
 #
 # Consumers supply their reviewed manifest + rendered managedDoc/payloadDoc; this
 # emits the github provider, the S3 backend, and one secret resource per managed,
-# rendered payload: github_actions_secret for repository-scoped payloads and
-# github_actions_organization_secret for organization-scoped ones. Attribute
+# rendered payload: github_actions_secret for repository-scoped payloads,
+# github_actions_organization_secret for organization-scoped ones and
+# github_actions_environment_secret for environment-scoped ones. Attribute
 # shape matches governance.nix exactly (key_id + value_encrypted, and for org
 # secrets visibility + optional selected_repository_ids) so state is compatible.
+#
+# The Environment itself is declared elsewhere (the governance root) and must
+# exist before the secret is rendered, because the value is encrypted with the
+# Environment's own public key. Its deployment branch rule protects the secret.
 #
 # The AWS/GitHub deployment-fact params are OPTIONAL (null defaults) so existing
 # callers that pass only githubOwner + stateKey keep evaluating unchanged. They
@@ -60,9 +65,10 @@ let
   payloads = payloadDoc.payloads or { };
 
   # Enforced-managed payloads, split by provider resource. Repository-scoped
-  # github_actions_secret and organization-scoped github_actions_organization_secret
-  # are both handled here; environment/dependabot secrets and the Layer-0
-  # bootstrap secrets stay with their respective roots.
+  # github_actions_secret, organization-scoped github_actions_organization_secret
+  # and environment-scoped github_actions_environment_secret are handled here;
+  # dependabot secrets and the Layer-0 bootstrap secrets stay with their
+  # respective roots.
   managedPayloads = filter (p: elem p.providerId managedIds) (attrValues payloads);
 
   wantedRepository = filter (
@@ -74,6 +80,12 @@ let
     p:
     (p.providerResource or "") == "github_actions_organization_secret"
     && (p.scope or "") == "organization"
+  ) managedPayloads;
+
+  wantedEnvironment = filter (
+    p:
+    (p.providerResource or "") == "github_actions_environment_secret"
+    && (p.scope or "") == "environment"
   ) managedPayloads;
 
   repositorySecretResources = listToAttrs (
@@ -105,6 +117,19 @@ let
       };
     }) wantedOrganization
   );
+
+  environmentSecretResources = listToAttrs (
+    map (p: {
+      name = resourceKey p.providerId;
+      value = {
+        repository = p.repository;
+        environment = p.environment;
+        secret_name = p.name;
+        key_id = p.keyId;
+        value_encrypted = p.valueEncrypted;
+      };
+    }) wantedEnvironment
+  );
 in
 {
   terraform = {
@@ -122,8 +147,15 @@ in
   # minted per-run by the reusable-terraform-ci workflow. No token in config.
   provider.github = [ { owner = githubOwner; } ];
 
-  resource.github_actions_secret = repositorySecretResources;
-  resource.github_actions_organization_secret = organizationSecretResources;
+  # The environment entry (and its count output below) appears only when there is
+  # such a secret, so every root without one renders exactly as before.
+  resource = {
+    github_actions_secret = repositorySecretResources;
+    github_actions_organization_secret = organizationSecretResources;
+  }
+  // optionalAttrs (environmentSecretResources != { }) {
+    github_actions_environment_secret = environmentSecretResources;
+  };
 
   # Deployment facts required by `github-bootstrap` (plan/apply refuses a config
   # whose expected_aws_account_id / aws_region / github_access_check_repository
@@ -181,6 +213,12 @@ in
       managed_org_secret_count = {
         value = builtins.length wantedOrganization;
         description = "Number of organization Actions secrets managed by this root.";
+      };
+    }
+    // optionalAttrs (environmentSecretResources != { }) {
+      managed_environment_secret_count = {
+        value = builtins.length wantedEnvironment;
+        description = "Number of environment Actions secrets managed by this root.";
       };
     };
 }
