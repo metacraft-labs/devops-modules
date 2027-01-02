@@ -47,7 +47,7 @@
           repro
         ];
         text = ''
-          exec python3 ${../tests/git-hooks-explicit-integration.py} \
+          exec python3 -I ${../tests/git-hooks-explicit-integration.py} \
             --installer ${installer}/bin/mcl-install-own-hooks \
             --creator-git ${pkgs.git}/bin/git --repro ${repro}/bin/repro \
             --nix-store ${pkgs.nix}/bin/nix-store "$@"
@@ -80,7 +80,7 @@
               git add flake.nix; git commit -qm seed
             }
             inventory() {
-              python3 - "$PWD" <<'PY'
+              python3 -I - "$PWD" <<'PY'
             import hashlib,json,os,pathlib,stat,subprocess,sys
             root=pathlib.Path(sys.argv[1])
             common=subprocess.check_output(['git','rev-parse','--path-format=absolute','--git-common-dir'],text=True).strip()
@@ -117,6 +117,34 @@
             inventory > "$TMPDIR/twice"
             cmp "$TMPDIR/once" "$TMPDIR/twice"
 
+            # A PYTHONPATH carrying another pre-commit (as a dev shell with
+            # pre-commit among its inputs exports) must not change the hook
+            # the installer writes: the guard compares it with nativeHooks
+            # byte for byte. The decoy is the declared package's module with a
+            # marked template.
+            decoy="$TMPDIR/decoy-site"
+            mkdir -p "$decoy"
+            cp -r ${preCommit.config.package}/${pkgs.python3.sitePackages}/pre_commit "$decoy/"
+            chmod -R u+w "$decoy"
+            printf '# decoy template\n' >> "$decoy/pre_commit/resources/hook-tmpl"
+            # Control: the decoy does reach a plain `pre-commit install`, so
+            # the case below would catch an installer that let it through.
+            mkdir "$TMPDIR/decoy-control"
+            (
+              cd "$TMPDIR/decoy-control"
+              git init -q
+              ln -s ${preCommit.config.configFile} .pre-commit-config.yaml
+              PYTHONPATH="$decoy" ${pkgs.lib.getExe preCommit.config.package} install -c .pre-commit-config.yaml -t pre-commit > /dev/null
+              grep -q '^# decoy template' .git/hooks/pre-commit
+            ) || fail "the decoy PYTHONPATH did not reach pre-commit; the case below proves nothing"
+            new_repo "$TMPDIR/foreign-pythonpath"
+            PYTHONPATH="$decoy" ${pureInstaller}/bin/mcl-install-own-hooks \
+              || fail "an ambient PYTHONPATH changed the native hook the installer writes"
+            if grep -q 'decoy template' .git/hooks/pre-commit; then fail "the decoy template was installed"; fi
+            : > "$HOOK_TEST_RAN"
+            echo one > f; git add f; git commit -qm one
+            test "$(cat "$HOOK_TEST_RAN")" = native
+
             new_repo "$TMPDIR/managed"
             export REPROBUILD_REPRO=${repro}/bin/repro
             "$REPROBUILD_REPRO" hooks ensure --vcs "$PWD"
@@ -129,7 +157,7 @@
             # The REAL matching CLI must reject an unsupported managed token
             # before native mutation, independently of constructor availability.
             cp .git/hooks/pre-commit.repro-managed "$TMPDIR/original-managed"
-            python3 - <<'PYTOKEN'
+            python3 -I - <<'PYTOKEN'
             from pathlib import Path
             import re
             p=Path('.git/hooks/pre-commit.repro-managed')

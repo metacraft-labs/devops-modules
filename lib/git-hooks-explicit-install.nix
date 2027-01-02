@@ -85,6 +85,18 @@ pkgs.writeShellApplication {
         ''
     }
     export REPROBUILD_REPRO
+    # The native installer must write the hook `nativeHooks` was built from,
+    # because the guard compares the two byte for byte. pre-commit writes its
+    # shim from the `pre_commit` module Python imports, and that module's
+    # template names its own bash and pre-commit. A PYTHONPATH that carries
+    # another pre-commit, as a dev shell with pre-commit among its inputs
+    # does, makes the declared package import that one instead. The chained
+    # `<hook>.repro-local` then differs from `nativeHooks`, and the guard
+    # refuses it as "Unknown active hook or incompatible dispatcher".
+    # The guard runs under `python3 -I`, but pre-commit is started through
+    # its own wrapper, which `-I` cannot reach, so the unset is what keeps
+    # the installer's module set declared.
+    unset PYTHONPATH PYTHONHOME
     ${repoGuard}
     ${handoff}
     if ! _mcl_hooks_same_repo; then
@@ -94,11 +106,11 @@ pkgs.writeShellApplication {
     root="$(git rev-parse --show-toplevel)"
     receipt="$(mktemp)"
     trap 'rm -f "$receipt"' EXIT
-    python3 ${./git-hooks-explicit-guard.py} "$root" ${nativeHooks} before "$receipt" \
+    python3 -I ${./git-hooks-explicit-guard.py} "$root" ${nativeHooks} before "$receipt" \
       ${pkgs.lib.escapeShellArg preCommit.config.configPath} ${preCommit.config.configFile}
     ${pkgs.bash}/bin/bash ${installer}
     _mcl_hooks_reprobuild_handoff
-    python3 ${./git-hooks-explicit-guard.py} "$root" ${nativeHooks} after "$receipt" \
+    python3 -I ${./git-hooks-explicit-guard.py} "$root" ${nativeHooks} after "$receipt" \
       ${pkgs.lib.escapeShellArg preCommit.config.configPath} ${preCommit.config.configFile}
   '';
 }
