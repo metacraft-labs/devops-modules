@@ -37,9 +37,11 @@
 #
 #     prek install --install-hooks
 #
-# Pin `rev:` to a devops-modules commit sha or tag. Do not track a branch: a
-# hook set that changes under a repo without a commit in that repo is a hook
-# set nobody can bisect.
+# Pin every remote `rev:` to a commit sha, with the tag it came from in a
+# trailing comment (`rev: <sha>  # frozen: <tag>`); `prek autoupdate --freeze`
+# writes that form. Do not track a branch: a hook set that changes under a repo
+# without a commit in that repo is a hook set nobody can bisect. A tag is
+# movable too, which is why the sha is what gets pinned.
 #
 # ------------------------------------------------------------------------
 # WHAT BOTH COMMITTED-BINARY HOOKS HAVE IN COMMON
@@ -64,7 +66,7 @@ minimum_pre_commit_version: '3.0.0'
 repos:
   # --- The committed-binaries tier. Mandatory, strict by default. ---------
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
       # 1024 KB, passed explicitly because UPSTREAM'S DEFAULT IS 500 KB. This
       # is a deliberate loosening to the 1 MB the requirements document asks
@@ -75,8 +77,9 @@ repos:
       - id: end-of-file-fixer
 
   - repo: https://github.com/metacraft-labs/devops-modules
-    # Pin to a sha or tag. `dev` is shown only so the block is readable.
-    rev: dev
+    # Replace the placeholder with a devops-modules commit sha (40 hex
+    # digits), never a branch such as `dev`. See HOW A REPO ADOPTS IT above.
+    rev: DEVOPS_MODULES_COMMIT_SHA
     hooks:
       - id: ban-added-ct-recordings
 
