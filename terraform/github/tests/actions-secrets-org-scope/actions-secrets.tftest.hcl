@@ -1,11 +1,14 @@
-# Offline mock-provider gate for milestone G3: the standalone Actions-secrets
+# Mock-provider gate for milestone G3: the standalone Actions-secrets
 # engine must emit organization-scoped secrets (not just repository-scoped ones)
 # and must carry the deployment-fact outputs a secrets-only Layer-0 root needs to
 # be planned/applied by `github-bootstrap`.
 #
 # The config under test is the terranix render of ./default.nix (produced into
 # this directory as config.tf.json by test-actions-secrets-org-scope.sh before
-# `tofu test` runs). No credentials, no network: mock_provider + command = plan.
+# `tofu test` runs). No credentials and no GitHub API calls: mock_provider +
+# command = plan. The mock does not supply the provider executable: the gate's
+# `tofu init` installs integrations/github from registry.opentofu.org over the
+# network unless the OpenTofu CLI configuration names a provider mirror.
 mock_provider "github" {}
 
 run "t_actions_secrets_org_scope" {

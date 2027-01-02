@@ -1,5 +1,5 @@
 { ... }:
-# Offline gate fixture for the standalone Actions-secrets engine (milestone G3).
+# Mock-provider fixture for the standalone Actions-secrets engine (milestone G3).
 #
 # Feeds actions-secrets.nix a managed+payload doc containing one organization
 # secret with visibility "all", one organization secret with visibility
