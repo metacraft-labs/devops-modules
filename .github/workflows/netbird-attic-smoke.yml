@@ -27,35 +27,34 @@ jobs:
           netbird-setup-key: ${{ secrets.NETBIRD_SETUP_KEY }}
           substituters: ${{ env.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ env.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: metacraft-private-infrastructure
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Authenticate nix to the private Attic cache
         shell: bash
         env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$ATTIC_TOKEN"
+          echo "::add-mask::$ATTIC_PULL_TOKEN"
           h="${ATTIC_SUBSTITUTER#http://}"; h="${h#https://}"; h="${h%%/*}"
           mkdir -p "$HOME/.config/nix"
           touch "$HOME/.config/nix/netrc"
           chmod 0600 "$HOME/.config/nix/netrc"
           grep -q "^machine $h " "$HOME/.config/nix/netrc" 2>/dev/null || \
-            printf 'machine %s password %s\n' "$h" "$ATTIC_TOKEN" >> "$HOME/.config/nix/netrc"
+            printf 'machine %s password %s\n' "$h" "$ATTIC_PULL_TOKEN" >> "$HOME/.config/nix/netrc"
 
       - name: Verify an authenticated read of the private cache
         shell: bash
         env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$ATTIC_TOKEN"
+          echo "::add-mask::$ATTIC_PULL_TOKEN"
           # Authed read must succeed (200). The identical endpoint WITHOUT a
           # token is 401 — that is the defence-in-depth invariant.
           for attempt in $(seq 1 30); do
             if curl -fsS --connect-timeout 2 --max-time 5 \
-                -H "Authorization: Bearer $ATTIC_TOKEN" \
+                -H "Authorization: Bearer $ATTIC_PULL_TOKEN" \
                 "$ATTIC_SUBSTITUTER/nix-cache-info" >/dev/null; then
               echo "authenticated read of $ATTIC_SUBSTITUTER succeeded"
               break
@@ -63,7 +62,7 @@ jobs:
             echo "waiting for NetBird route to the private cache ($attempt/30)..."
             sleep 2
           done
-          curl -fsS -H "Authorization: Bearer $ATTIC_TOKEN" \
+          curl -fsS -H "Authorization: Bearer $ATTIC_PULL_TOKEN" \
             "$ATTIC_SUBSTITUTER/nix-cache-info"
           nix --extra-experimental-features 'nix-command flakes' store info \
             --store "$ATTIC_SUBSTITUTER"

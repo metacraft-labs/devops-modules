@@ -1,0 +1,30 @@
+# GREEN: PR-triggered workflow; the token job is gated to a protected push,
+# and the PR job reads the cache with the pull token only.
+on:
+  pull_request:
+  push:
+    branches: [dev, feature/*]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/setup-nix
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+  publish:
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' &&
+          contains(fromJSON('["refs/heads/dev","refs/heads/live"]'), github.ref) }}
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+  publish-main:
+    if: ${{ 'push' == github.event_name && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}

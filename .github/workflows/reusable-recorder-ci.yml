@@ -66,7 +66,11 @@ on:
         required: true
       CI_TOKEN_PROVIDER_PRIVATE_KEY:
         required: true
+      ATTIC_PULL_TOKEN:
+        description: 'Read-only Attic token for the private substituters in vars.SUBSTITUTERS. Without it the private cache is not used.'
+        required: false
       ATTIC_TOKEN:
+        description: 'Unused: never read. Accepted so callers that still pass it stay valid. Pass ATTIC_PULL_TOKEN; without it the private cache is not used.'
         required: false
       MCL_S3_ARTIFACTS_ACCESS_KEY_ID:
         required: false
@@ -100,8 +104,7 @@ jobs:
           token-owner: ${{ inputs.token-owner }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Prepare (recorder-specific)
@@ -124,8 +127,7 @@ jobs:
           gh-token: ${{ steps.app-token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Lint

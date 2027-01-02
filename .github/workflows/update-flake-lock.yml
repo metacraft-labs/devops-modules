@@ -19,7 +19,6 @@ jobs:
       # This caller lists its secrets explicitly rather than inheriting, so the
       # read-only Attic token has to be named here to reach `setup-nix`.
       ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
     with:
       runner: '["self-hosted", "linux", "x64"]'
       sign-commits: true

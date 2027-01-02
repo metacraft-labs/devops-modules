@@ -18,9 +18,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Secrets are named rather than inherited: this workflow runs on pull
+  # requests, so it passes the read-only Attic token and never the push one.
   lint:
     uses: ./.github/workflows/reusable-lint.yml
-    secrets: inherit
+    secrets:
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      GH_READ_METACRAFT_PRIVATE_REPOS: ${{ secrets.GH_READ_METACRAFT_PRIVATE_REPOS }}
+      NIX_GITLAB_TOKEN: ${{ secrets.NIX_GITLAB_TOKEN }}
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
   test-mcl:
     # Measured over the last 100 CI runs: successful runs take 2-3 minutes.
@@ -41,7 +49,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           devshell: default
 
       - name: Build and test the `mcl-devops` command
@@ -92,7 +100,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           # The fixture resolves github:NixOS/nixpkgs/nixos-unstable through the
           # GitHub API. Unauthenticated that is 60 requests/hour per egress IP,
           # shared by the whole runner fleet, and it failed this job with HTTP
@@ -143,7 +151,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           # The fixture resolves github:NixOS/nixpkgs/nixos-unstable through the
           # GitHub API. Unauthenticated that is 60 requests/hour per egress IP,
           # shared by the whole runner fleet, and it failed this job with HTTP
@@ -201,7 +209,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Confirm the requested features are usable without extra flags
         shell: bash
@@ -320,7 +328,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           devshell: default
 
       - name: The `image` recipe's build is bounded by a RunQuota lease
@@ -347,7 +355,7 @@ jobs:
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
 
       - name: Run mcl-devops secret integration tests
         run: nix run .#checks.x86_64-linux.secret-integration
@@ -358,7 +366,15 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    secrets: inherit
+    # Named, not inherited, for the reason given at `lint`. This workflow has
+    # no push trigger, so the cache push steps never run here.
+    secrets:
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+      GH_READ_METACRAFT_PRIVATE_REPOS: ${{ secrets.GH_READ_METACRAFT_PRIVATE_REPOS }}
+      NIX_GITLAB_TOKEN: ${{ secrets.NIX_GITLAB_TOKEN }}
+      MCL_S3_ARTIFACTS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+      MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
     with:
       # Foundry takes longer than gosti's currently deployed 600-second
       # default. Remove this override after this PR's provider fix is deployed.
@@ -397,16 +413,17 @@ jobs:
         }
 
   # The `just act lint` step builds `ci-image` and runs the lint workflow inside
-  # it via `act`, i.e. it needs nested Docker. Every `eph-linux-x64` container
-  # now provides it: the runner-image consolidation folded the retired
-  # `gosti-nested` provider's capability into the single `gosti` provider
-  # and `gosti-linux-runner` image (nested Docker + nested KVM), so the separate
-  # `eph-linux-x64-nested` class is a transitional alias for the same container
-  # and carries no extra capability.
+  # it via `act`, i.e. it needs nested Docker. The ephemeral GARM capability
+  # pools provide it and advertise it as `nested`; they are also the pools that
+  # carry `ephemeral`. The single-name `eph-linux-x64` and
+  # `eph-linux-x64-nested` classes are retired and no runner carries them, so a
+  # job that names one stays queued. checks/ci-runs-on-capability.nix holds
+  # this job to both labels.
+  # `nested`: the act step runs Docker inside the job's own container.
   test-act:
     # Successful runs: at most 26 minutes (last 100 CI runs).
     timeout-minutes: 60
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ephemeral, nested]
     steps:
       - name: Checkout first to use locally defined actions
         uses: actions/checkout@v7
@@ -414,16 +431,20 @@ jobs:
       - name: Setup Nix
         uses: ./.github/setup-nix
         with:
-          push-to-cache: true
+          push-to-cache: false
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           # vars.SUBSTITUTERS is the PRIVATE Attic cache: without a token Nix
           # reads it anonymously, gets 401, and builds from source on any
           # runner whose host netrc does not already carry the credential.
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           devshell: default
 
-      - name: Create `.gh-vars.env` and `.gh-secrets.env` files
+      # `act` runs the lint workflow's steps, third-party actions included,
+      # so it gets no secrets: `.gh-secrets.env` is created empty (`just act`
+      # requires the file). Without a token the lint run reads only public
+      # caches; setup-nix drops the private one with a warning.
+      - name: Create `.gh-vars.env` and an empty `.gh-secrets.env`
         run: |
           {
             echo 'ATTIC_ENDPOINT=${{ vars.ATTIC_ENDPOINT }}'
@@ -434,9 +455,7 @@ jobs:
             echo 'TRUSTED_PUBLIC_KEYS=${{ vars.TRUSTED_PUBLIC_KEYS }}'
           } > .gh-vars.env
 
-          {
-            echo 'ATTIC_TOKEN=${{ secrets.ATTIC_TOKEN }}'
-          } > .gh-secrets.env
+          : > .gh-secrets.env
 
       - name: Build `ci-image` and run the `lint` workflow inside it with `act`
         run: just act lint
