@@ -194,6 +194,67 @@ def main() -> int:
         assert result.returncode == 1 and "which does not run read-locked-nix-pin.sh" in result.stdout, result.stdout
         print("ok   devops-modules reads the pin through read-locked-nix-pin.sh")
 
+    # The installer action pinned by commit. This side pins it as
+    # `@<commit> # v22` while the fixture still says `@v22`; the aligned case
+    # above is that pair. Each case below rewrites this side's two install
+    # steps.
+    pinned = "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22"
+
+    def devops_installer(new: str, needle: str | None, name: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_mga(root)
+            devops = root / "devops"
+            shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
+            action = devops / ".github/setup-nix/action.yml"
+            text = action.read_text()
+            assert text.count(pinned) == 2, f"{name}: expected this side to pin the installer as {pinned!r} twice"
+            action.write_text(text.replace(pinned, new))
+            result = run(root, devops)
+            if needle is None:
+                assert result.returncode == 0, f"{name}: expected aligned, got:\n{result.stdout}{result.stderr}"
+            else:
+                assert result.returncode == 1 and needle in result.stdout, f"{name}: expected {needle!r} in:\n{result.stdout}"
+            print(f"ok   {name}")
+
+    devops_installer(pinned, None, "the right commit with `# v22` is aligned with the other side's @v22")
+    devops_installer(
+        "DeterminateSystems/nix-installer-action@0000000000000000000000000000000000000000 # v22",
+        "but v22 is recorded as ef8a148080ab6020fd15196c2084a2eea5ff2d25",
+        "a wrong commit under the right `# v22` comment is refused",
+    )
+    devops_installer(
+        "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25",
+        "with no `# <tag>` comment",
+        "a commit with no tag comment is refused",
+    )
+    devops_installer(
+        "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v21",
+        "which has no recorded commit",
+        "a comment naming a tag with no recorded commit is refused",
+    )
+    devops_installer("DeterminateSystems/nix-installer-action@v22", None, "the tag itself is still aligned")
+    devops_installer("DeterminateSystems/nix-installer-action@v21", "installer action differs", "a different tag still differs")
+
+    # An input the two sides may set differently must still be the same on a
+    # side's install and its retry.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        make_mga(root)
+        devops = root / "devops"
+        shutil.copytree(DEVOPS_SETUP_NIX, devops / ".github/setup-nix", copy_function=shutil.copyfile)
+        action = devops / ".github/setup-nix/action.yml"
+        lines = [line for line in action.read_text().splitlines(keepends=True) if not line.startswith("        source-tag: ")]
+        text = "".join(lines)
+        anchor = "        determinate: false\n"
+        assert text.count(anchor) == 2, "expected this side's install and retry to set determinate: false"
+        first, second = text.split(anchor, 2)[0:2], text.split(anchor, 2)[2]
+        text = first[0] + anchor + "        source-tag: v3.25.0\n" + first[1] + anchor + "        source-tag: v0.0.0\n" + second
+        action.write_text(text)
+        result = run(root, devops)
+        assert result.returncode == 1 and "the install and its retry set source-tag differently" in result.stdout, result.stdout
+        print("ok   the install and its retry pin the same installer release")
+
     # Caller-supplied extras are interpolated differently on each side
     # (`${{ inputs.substituters }}` vs `$EXTRA_SUBSTITUTERS`); that alone is
     # not drift, which the aligned case above already proves.

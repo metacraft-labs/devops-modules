@@ -375,12 +375,18 @@ runs:
 
     - name: Install Nix
       id: install-nix
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true'
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
       with:
         determinate: false
+        # The nix-installer release to run. Unset, the action downloads the
+        # newest stable release, which moves without a change here. v3.25.0
+        # was stable on 2026-12-21 (the same binary for x86_64-linux,
+        # aarch64-linux and aarch64-darwin). The Nix it installs is the pinned
+        # tarball below, not the one the release bundles.
+        source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
@@ -390,10 +396,16 @@ runs:
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
 
     - name: Install Nix (second attempt)
-      uses: DeterminateSystems/nix-installer-action@v22
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
       with:
         determinate: false
+        # The nix-installer release to run. Unset, the action downloads the
+        # newest stable release, which moves without a change here. v3.25.0
+        # was stable on 2026-12-21 (the same binary for x86_64-linux,
+        # aarch64-linux and aarch64-darwin). The Nix it installs is the pinned
+        # tarball below, not the one the release bundles.
+        source-tag: v3.25.0
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
 
@@ -727,7 +739,7 @@ runs:
         rm -rf "$cache_dir"/gitv3 "$cache_dir"/tarballs
 
     - name: Restore/Save Nix Store GHA Cache
-      uses: nix-community/cache-nix-action@v7
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7 (= v7.0.2)
       if: ${{ fromJSON(inputs.use-nix-cache || 'false') }}
       with:
         primary-key: ${{ inputs.nix-cache-key }}
